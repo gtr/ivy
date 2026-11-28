@@ -639,6 +639,31 @@ mod interpreter_tests {
                     sumTo(500000, 0);";
         assert!(matches!(eval(code), Ok(Value::Int(125000250000))));
     }
+
+    #[test]
+    fn test_utf8_string_length_and_substring() {
+        assert!(matches!(eval_no_prelude("__strLength(\"café\");"), Ok(Value::Int(4))));
+        assert!(matches!(
+            eval_no_prelude("__strSubstring(\"café\", 3, 4);"),
+            Ok(Value::String(s)) if s == "é"
+        ));
+        assert!(matches!(
+            eval_no_prelude("__strSubstring(\"🦀abc\", 0, 1);"),
+            Ok(Value::String(s)) if s == "🦀"
+        ));
+        assert!(matches!(
+            eval_no_prelude("__strSubstring(\"abc\", -1, 2);"),
+            Ok(Value::String(s)) if s.is_empty()
+        ));
+    }
+
+    #[test]
+    fn test_random_empty_range_returns_error() {
+        assert!(matches!(
+            eval_no_prelude("__random(10, 5);"),
+            Err(e) if e.contains("ValueError")
+        ));
+    }
 }
 
 #[cfg(test)]

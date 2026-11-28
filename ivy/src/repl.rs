@@ -584,7 +584,10 @@ impl Completer for IvyHelper {
             return Ok((start, candidates));
         }
 
-        let start = prefix.rfind(|c: char| !is_ident_char(c)).map_or(0, |i| i + 1);
+        let start = prefix
+            .char_indices()
+            .rfind(|&(_, c)| !is_ident_char(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let word = &prefix[start..];
         if word.is_empty() {
             return Ok((pos, Vec::new()));
@@ -613,3 +616,21 @@ impl Highlighter for IvyHelper {}
 impl Validator for IvyHelper {}
 
 impl Helper for IvyHelper {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyline::history::DefaultHistory;
+
+    #[test]
+    fn test_complete_after_multibyte_char() {
+        let mut helper = IvyHelper::new();
+        helper.set_names(vec!["foo".to_string(), "foobar".to_string()]);
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let line = "→fo";
+        let (start, pairs) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(&line[start..], "fo");
+        assert_eq!(pairs.len(), 2);
+    }
+}

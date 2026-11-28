@@ -583,6 +583,12 @@ fn builtin_round(args: &[Value]) -> EvalResult<Value> {
 fn builtin_random(args: &[Value]) -> EvalResult<Value> {
     match (&args[0], &args[1]) {
         (Value::Int(min), Value::Int(max)) => {
+            if min > max {
+                return Err(EvalError::ValueError {
+                    message: format!("random range is empty: {}..={}", min, max),
+                    span: Span::default(),
+                });
+            }
             let mut rng = rand::thread_rng();
             Ok(Value::Int(rng.gen_range(*min..=*max)))
         }
@@ -768,7 +774,7 @@ fn builtin_int_to_char(args: &[Value]) -> EvalResult<Value> {
 
 fn builtin_str_length(args: &[Value]) -> EvalResult<Value> {
     match &args[0] {
-        Value::String(s) => Ok(Value::Int(s.len() as i64)),
+        Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
         v => Err(EvalError::TypeError {
             expected: "String".to_string(),
             found: v.type_name(),
@@ -802,12 +808,14 @@ fn builtin_str_contains(args: &[Value]) -> EvalResult<Value> {
 fn builtin_str_substring(args: &[Value]) -> EvalResult<Value> {
     match (&args[0], &args[1], &args[2]) {
         (Value::String(s), Value::Int(start), Value::Int(end)) => {
-            let start = *start as usize;
-            let end = *end as usize;
-            if start > s.len() || end > s.len() || start > end {
+            let (Ok(start), Ok(end)) = (usize::try_from(*start), usize::try_from(*end)) else {
+                return Ok(Value::String(String::new()));
+            };
+            let char_len = s.chars().count();
+            if start > char_len || end > char_len || start > end {
                 Ok(Value::String(String::new()))
             } else {
-                Ok(Value::String(s[start..end].to_string()))
+                Ok(Value::String(s.chars().skip(start).take(end - start).collect()))
             }
         }
         _ => Err(EvalError::TypeError {
