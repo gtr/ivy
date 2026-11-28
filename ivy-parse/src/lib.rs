@@ -12,4 +12,4 @@ pub mod token;
 
 pub use error::{ParseError, ParseResult};
 pub use loader::{ModuleLoadError, ModuleLoader, ParsedModule};
-pub use parser::parse;
+pub use parser::{parse, parse_type};

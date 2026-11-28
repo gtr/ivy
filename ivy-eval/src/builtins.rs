@@ -9,79 +9,129 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use crate::error::{EvalError, EvalResult};
-use crate::value::{vec_to_list, BuiltinFn, Value};
-use ivy_syntax::Span;
+use crate::value::{vec_to_list, Value};
+use ivy_syntax::{Builtin, Span};
 use rand::Rng;
 
-pub static BUILTIN_PRINT: BuiltinFn = BuiltinFn {
-    name: "__print",
-    arity: 1,
-    func: builtin_print,
-};
-
-pub static BUILTIN_PRINTLN: BuiltinFn = BuiltinFn {
-    name: "__println",
-    arity: 1,
-    func: builtin_println,
-};
-
-pub static BUILTIN_INT_TO_STRING: BuiltinFn = BuiltinFn {
-    name: "__intToString",
-    arity: 1,
-    func: builtin_int_to_string,
-};
-
-pub static BUILTIN_CHAR_TO_STRING: BuiltinFn = BuiltinFn {
-    name: "__charToString",
-    arity: 1,
-    func: |args| match &args[0] {
-        Value::Char(c) => Ok(Value::String(c.to_string())),
-        v => Err(EvalError::TypeError {
-            expected: "Char".to_string(),
-            found: v.type_name(),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_INT_EQ: BuiltinFn = BuiltinFn {
-    name: "__intEq",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
-        _ => Err(EvalError::TypeError {
-            expected: "Int, Int".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_FLOAT_EQ: BuiltinFn = BuiltinFn {
-    name: "__floatEq",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::Float(a), Value::Float(b)) => Ok(Value::Bool(a == b)),
-        _ => Err(EvalError::TypeError {
-            expected: "Float, Float".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_STR_EQ: BuiltinFn = BuiltinFn {
-    name: "__strEq",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::String(a), Value::String(b)) => Ok(Value::Bool(a == b)),
-        _ => Err(EvalError::TypeError {
-            expected: "String, String".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
+pub fn implementation(builtin: Builtin) -> fn(&[Value]) -> EvalResult<Value> {
+    match builtin {
+        Builtin::Print => builtin_print,
+        Builtin::Println => builtin_println,
+        Builtin::IntToString => builtin_int_to_string,
+        Builtin::CharToString => |args| match &args[0] {
+            Value::Char(c) => Ok(Value::String(c.to_string())),
+            v => Err(EvalError::TypeError {
+                expected: "Char".to_string(),
+                found: v.type_name(),
+                span: Span::default(),
+            }),
+        },
+        Builtin::IntEq => |args| match (&args[0], &args[1]) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
+            _ => Err(EvalError::TypeError {
+                expected: "Int, Int".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::FloatEq => |args| match (&args[0], &args[1]) {
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Bool(a == b)),
+            _ => Err(EvalError::TypeError {
+                expected: "Float, Float".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::StrEq => |args| match (&args[0], &args[1]) {
+            (Value::String(a), Value::String(b)) => Ok(Value::Bool(a == b)),
+            _ => Err(EvalError::TypeError {
+                expected: "String, String".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::IntCompare => |args| match (&args[0], &args[1]) {
+            (Value::Int(a), Value::Int(b)) => Ok(ordering_value(match a.cmp(b) {
+                Ordering::Less => "Less",
+                Ordering::Equal => "Equal",
+                Ordering::Greater => "Greater",
+            })),
+            _ => Err(EvalError::TypeError {
+                expected: "Int, Int".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::FloatCompare => |args| match (&args[0], &args[1]) {
+            (Value::Float(a), Value::Float(b)) => Ok(ordering_value(if a < b {
+                "Less"
+            } else if a > b {
+                "Greater"
+            } else {
+                "Equal"
+            })),
+            _ => Err(EvalError::TypeError {
+                expected: "Float, Float".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::StrCompare => |args| match (&args[0], &args[1]) {
+            (Value::String(a), Value::String(b)) => Ok(ordering_value(match a.cmp(b) {
+                Ordering::Less => "Less",
+                Ordering::Equal => "Equal",
+                Ordering::Greater => "Greater",
+            })),
+            _ => Err(EvalError::TypeError {
+                expected: "String, String".to_string(),
+                found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
+                span: Span::default(),
+            }),
+        },
+        Builtin::ReadLine => builtin_read_line,
+        Builtin::ReadInt => builtin_read_int,
+        Builtin::Show => builtin_show,
+        Builtin::FloatFromInt => builtin_float_from_int,
+        Builtin::FloatToInt => builtin_float_to_int,
+        Builtin::FloatToString => builtin_float_to_string,
+        Builtin::StringToInt => builtin_string_to_int,
+        Builtin::StringToFloat => builtin_string_to_float,
+        Builtin::TryStringToInt => builtin_try_string_to_int,
+        Builtin::TryStringToFloat => builtin_try_string_to_float,
+        Builtin::Abs => builtin_abs,
+        Builtin::Min => builtin_min,
+        Builtin::Max => builtin_max,
+        Builtin::Pow => builtin_pow,
+        Builtin::Sqrt => builtin_sqrt,
+        Builtin::Sin => builtin_sin,
+        Builtin::Cos => builtin_cos,
+        Builtin::Tan => builtin_tan,
+        Builtin::Floor => builtin_floor,
+        Builtin::Ceil => builtin_ceil,
+        Builtin::Round => builtin_round,
+        Builtin::Random => builtin_random,
+        Builtin::StrLength => builtin_str_length,
+        Builtin::StrTrim => builtin_str_trim,
+        Builtin::StrContains => builtin_str_contains,
+        Builtin::StrSubstring => builtin_str_substring,
+        Builtin::StrSplit => builtin_str_split,
+        Builtin::StrToUpper => builtin_str_to_upper,
+        Builtin::StrToLower => builtin_str_to_lower,
+        Builtin::StrStartsWith => builtin_str_starts_with,
+        Builtin::StrEndsWith => builtin_str_ends_with,
+        Builtin::StrReplace => builtin_str_replace,
+        Builtin::StrChars => builtin_str_chars,
+        Builtin::CharIsDigit => builtin_char_is_digit,
+        Builtin::CharIsAlpha => builtin_char_is_alpha,
+        Builtin::CharIsWhitespace => builtin_char_is_whitespace,
+        Builtin::CharToInt => builtin_char_to_int,
+        Builtin::IntToChar => builtin_int_to_char,
+        Builtin::ReadFile => builtin_read_file,
+        Builtin::WriteFile => builtin_write_file,
+        Builtin::AppendFile => builtin_append_file,
+        Builtin::FileExists => builtin_file_exists,
+    }
+}
 
 fn ordering_value(name: &str) -> Value {
     Value::Constructor {
@@ -91,122 +141,9 @@ fn ordering_value(name: &str) -> Value {
     }
 }
 
-pub static BUILTIN_INT_COMPARE: BuiltinFn = BuiltinFn {
-    name: "__intCompare",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::Int(a), Value::Int(b)) => Ok(ordering_value(match a.cmp(b) {
-            Ordering::Less => "Less",
-            Ordering::Equal => "Equal",
-            Ordering::Greater => "Greater",
-        })),
-        _ => Err(EvalError::TypeError {
-            expected: "Int, Int".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_FLOAT_COMPARE: BuiltinFn = BuiltinFn {
-    name: "__floatCompare",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::Float(a), Value::Float(b)) => Ok(ordering_value(if a < b {
-            "Less"
-        } else if a > b {
-            "Greater"
-        } else {
-            "Equal"
-        })),
-        _ => Err(EvalError::TypeError {
-            expected: "Float, Float".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_STR_COMPARE: BuiltinFn = BuiltinFn {
-    name: "__strCompare",
-    arity: 2,
-    func: |args| match (&args[0], &args[1]) {
-        (Value::String(a), Value::String(b)) => Ok(ordering_value(match a.cmp(b) {
-            Ordering::Less => "Less",
-            Ordering::Equal => "Equal",
-            Ordering::Greater => "Greater",
-        })),
-        _ => Err(EvalError::TypeError {
-            expected: "String, String".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    },
-};
-
-pub static BUILTIN_READ_LINE: BuiltinFn = BuiltinFn {
-    name: "__readLine",
-    arity: 0,
-    func: builtin_read_line,
-};
-
-pub static BUILTIN_READ_INT: BuiltinFn = BuiltinFn {
-    name: "__readInt",
-    arity: 1,
-    func: builtin_read_int,
-};
-
-pub static BUILTIN_SHOW: BuiltinFn = BuiltinFn {
-    name: "show",
-    arity: 1,
-    func: builtin_show,
-};
-
 // ============================================================================
 // Type conversion intrinsics
 // ============================================================================
-
-pub static BUILTIN_FLOAT_FROM_INT: BuiltinFn = BuiltinFn {
-    name: "__floatFromInt",
-    arity: 1,
-    func: builtin_float_from_int,
-};
-
-pub static BUILTIN_FLOAT_TO_INT: BuiltinFn = BuiltinFn {
-    name: "__floatToInt",
-    arity: 1,
-    func: builtin_float_to_int,
-};
-
-pub static BUILTIN_FLOAT_TO_STRING: BuiltinFn = BuiltinFn {
-    name: "__floatToString",
-    arity: 1,
-    func: builtin_float_to_string,
-};
-
-pub static BUILTIN_STRING_TO_INT: BuiltinFn = BuiltinFn {
-    name: "__stringToInt",
-    arity: 1,
-    func: builtin_string_to_int,
-};
-
-pub static BUILTIN_STRING_TO_FLOAT: BuiltinFn = BuiltinFn {
-    name: "__stringToFloat",
-    arity: 1,
-    func: builtin_string_to_float,
-};
-
-pub static BUILTIN_TRY_STRING_TO_INT: BuiltinFn = BuiltinFn {
-    name: "__tryStringToInt",
-    arity: 1,
-    func: builtin_try_string_to_int,
-};
-
-pub static BUILTIN_TRY_STRING_TO_FLOAT: BuiltinFn = BuiltinFn {
-    name: "__tryStringToFloat",
-    arity: 1,
-    func: builtin_try_string_to_float,
-};
 
 fn builtin_float_from_int(args: &[Value]) -> EvalResult<Value> {
     match &args[0] {
@@ -381,78 +318,6 @@ fn builtin_show(args: &[Value]) -> EvalResult<Value> {
 // Math intrinsics (wrapped by lib/Math.ivy)
 // ============================================================================
 
-pub static BUILTIN_ABS: BuiltinFn = BuiltinFn {
-    name: "__abs",
-    arity: 1,
-    func: builtin_abs,
-};
-
-pub static BUILTIN_MIN: BuiltinFn = BuiltinFn {
-    name: "__min",
-    arity: 2,
-    func: builtin_min,
-};
-
-pub static BUILTIN_MAX: BuiltinFn = BuiltinFn {
-    name: "__max",
-    arity: 2,
-    func: builtin_max,
-};
-
-pub static BUILTIN_POW: BuiltinFn = BuiltinFn {
-    name: "__pow",
-    arity: 2,
-    func: builtin_pow,
-};
-
-pub static BUILTIN_SQRT: BuiltinFn = BuiltinFn {
-    name: "__sqrt",
-    arity: 1,
-    func: builtin_sqrt,
-};
-
-pub static BUILTIN_SIN: BuiltinFn = BuiltinFn {
-    name: "__sin",
-    arity: 1,
-    func: builtin_sin,
-};
-
-pub static BUILTIN_COS: BuiltinFn = BuiltinFn {
-    name: "__cos",
-    arity: 1,
-    func: builtin_cos,
-};
-
-pub static BUILTIN_TAN: BuiltinFn = BuiltinFn {
-    name: "__tan",
-    arity: 1,
-    func: builtin_tan,
-};
-
-pub static BUILTIN_FLOOR: BuiltinFn = BuiltinFn {
-    name: "__floor",
-    arity: 1,
-    func: builtin_floor,
-};
-
-pub static BUILTIN_CEIL: BuiltinFn = BuiltinFn {
-    name: "__ceil",
-    arity: 1,
-    func: builtin_ceil,
-};
-
-pub static BUILTIN_ROUND: BuiltinFn = BuiltinFn {
-    name: "__round",
-    arity: 1,
-    func: builtin_round,
-};
-
-pub static BUILTIN_RANDOM: BuiltinFn = BuiltinFn {
-    name: "__random",
-    arity: 2,
-    func: builtin_random,
-};
-
 fn builtin_abs(args: &[Value]) -> EvalResult<Value> {
     match &args[0] {
         Value::Int(n) => Ok(Value::Int(n.abs())),
@@ -597,102 +462,6 @@ fn builtin_random(args: &[Value]) -> EvalResult<Value> {
 // ============================================================================
 // String intrinsics (wrapped by lib/String.ivy)
 // ============================================================================
-
-pub static BUILTIN_STR_LENGTH: BuiltinFn = BuiltinFn {
-    name: "__strLength",
-    arity: 1,
-    func: builtin_str_length,
-};
-
-pub static BUILTIN_STR_TRIM: BuiltinFn = BuiltinFn {
-    name: "__strTrim",
-    arity: 1,
-    func: builtin_str_trim,
-};
-
-pub static BUILTIN_STR_CONTAINS: BuiltinFn = BuiltinFn {
-    name: "__strContains",
-    arity: 2,
-    func: builtin_str_contains,
-};
-
-pub static BUILTIN_STR_SUBSTRING: BuiltinFn = BuiltinFn {
-    name: "__strSubstring",
-    arity: 3,
-    func: builtin_str_substring,
-};
-
-pub static BUILTIN_STR_SPLIT: BuiltinFn = BuiltinFn {
-    name: "__strSplit",
-    arity: 2,
-    func: builtin_str_split,
-};
-
-pub static BUILTIN_STR_TO_UPPER: BuiltinFn = BuiltinFn {
-    name: "__strToUpper",
-    arity: 1,
-    func: builtin_str_to_upper,
-};
-
-pub static BUILTIN_STR_TO_LOWER: BuiltinFn = BuiltinFn {
-    name: "__strToLower",
-    arity: 1,
-    func: builtin_str_to_lower,
-};
-
-pub static BUILTIN_STR_STARTS_WITH: BuiltinFn = BuiltinFn {
-    name: "__strStartsWith",
-    arity: 2,
-    func: builtin_str_starts_with,
-};
-
-pub static BUILTIN_STR_ENDS_WITH: BuiltinFn = BuiltinFn {
-    name: "__strEndsWith",
-    arity: 2,
-    func: builtin_str_ends_with,
-};
-
-pub static BUILTIN_STR_REPLACE: BuiltinFn = BuiltinFn {
-    name: "__strReplace",
-    arity: 3,
-    func: builtin_str_replace,
-};
-
-pub static BUILTIN_STR_CHARS: BuiltinFn = BuiltinFn {
-    name: "__strChars",
-    arity: 1,
-    func: builtin_str_chars,
-};
-
-pub static BUILTIN_CHAR_IS_DIGIT: BuiltinFn = BuiltinFn {
-    name: "__charIsDigit",
-    arity: 1,
-    func: builtin_char_is_digit,
-};
-
-pub static BUILTIN_CHAR_IS_ALPHA: BuiltinFn = BuiltinFn {
-    name: "__charIsAlpha",
-    arity: 1,
-    func: builtin_char_is_alpha,
-};
-
-pub static BUILTIN_CHAR_IS_WHITESPACE: BuiltinFn = BuiltinFn {
-    name: "__charIsWhitespace",
-    arity: 1,
-    func: builtin_char_is_whitespace,
-};
-
-pub static BUILTIN_CHAR_TO_INT: BuiltinFn = BuiltinFn {
-    name: "__charToInt",
-    arity: 1,
-    func: builtin_char_to_int,
-};
-
-pub static BUILTIN_INT_TO_CHAR: BuiltinFn = BuiltinFn {
-    name: "__intToChar",
-    arity: 1,
-    func: builtin_int_to_char,
-};
 
 fn builtin_str_chars(args: &[Value]) -> EvalResult<Value> {
     match &args[0] {
@@ -905,30 +674,6 @@ fn builtin_str_replace(args: &[Value]) -> EvalResult<Value> {
 // ============================================================================
 // File I/O intrinsics (wrapped by lib/File.ivy)
 // ============================================================================
-
-pub static BUILTIN_READ_FILE: BuiltinFn = BuiltinFn {
-    name: "__readFile",
-    arity: 1,
-    func: builtin_read_file,
-};
-
-pub static BUILTIN_WRITE_FILE: BuiltinFn = BuiltinFn {
-    name: "__writeFile",
-    arity: 2,
-    func: builtin_write_file,
-};
-
-pub static BUILTIN_APPEND_FILE: BuiltinFn = BuiltinFn {
-    name: "__appendFile",
-    arity: 2,
-    func: builtin_append_file,
-};
-
-pub static BUILTIN_FILE_EXISTS: BuiltinFn = BuiltinFn {
-    name: "__fileExists",
-    arity: 1,
-    func: builtin_file_exists,
-};
 
 fn builtin_read_file(args: &[Value]) -> EvalResult<Value> {
     match &args[0] {

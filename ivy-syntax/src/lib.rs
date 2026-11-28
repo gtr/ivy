@@ -1,4 +1,5 @@
 pub mod ast;
+mod builtins;
 pub mod decl;
 pub mod expr;
 pub mod hints;
@@ -9,6 +10,7 @@ pub mod span;
 pub mod types;
 
 pub use ast::{Ident, Program};
+pub use builtins::Builtin;
 pub use decl::{
     collect_public_names, Decl, FnBody, FnDecl, GuardedExpr, RecordField, TypeBody, Variant, EQ_METHOD, EQ_TRAIT,
     ORD_METHOD, ORD_TRAIT, SHOW_ALIAS, SHOW_METHOD, SHOW_TRAIT, STRUCTURAL_TUPLE_TRAITS,

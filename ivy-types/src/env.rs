@@ -1,6 +1,6 @@
 use crate::subst::Subst;
 use crate::types::{Scheme, Type, TypeVar};
-use ivy_syntax::{SHOW_ALIAS, SHOW_METHOD};
+use ivy_syntax::{Builtin, Spanned, TypeExpr};
 use std::collections::{HashMap, HashSet};
 
 pub const BUILTIN_VAR_OFFSET: u32 = 1_000_000;
@@ -22,344 +22,43 @@ impl TypeEnv {
         }
     }
 
-    /// Create a type environment with built-in types and functions
-    /// TODO(gtr): fix repeated built-ins in different places
     pub fn with_builtins() -> TypeEnv {
         let mut env = TypeEnv::new();
-        let a = TypeVar(BUILTIN_VAR_OFFSET);
-        let b = TypeVar(BUILTIN_VAR_OFFSET + 1);
+        for &builtin in Builtin::ALL {
+            let scheme = builtin_scheme(builtin);
+            for name in builtin.names() {
+                env.insert(name.to_string(), scheme.clone());
+            }
+        }
 
-        // ========================================================================
-        // True builtins (always available, user-facing)
-        // ========================================================================
-
-        // print: a -> ()
-        env.insert(
-            "print".to_string(),
-            Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::Unit)),
-        );
-
-        // println: a -> ()
-        env.insert(
-            "println".to_string(),
-            Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::Unit)),
-        );
-
-        // show: a -> String
-        let show = Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::String));
-        env.insert(SHOW_ALIAS.to_string(), show.clone());
-        env.insert(SHOW_METHOD.to_string(), show);
-
-        // ========================================================================
-        // Type constructors
-        // ========================================================================
-
-        // Some: a -> Option<a>
+        // TODO(gtr): this is very ugly... in addition to the interpreter, Option and Result are also declared in the
+        // prelude, drop these once modules see the prelude
+        let type_var_option = TypeVar(BUILTIN_VAR_OFFSET);
+        let type_var_result = TypeVar(BUILTIN_VAR_OFFSET + 1);
+        let option = Type::named_with("Option", vec![Type::Var(type_var_option)]);
+        let result = Type::named_with("Result", vec![Type::Var(type_var_option), Type::Var(type_var_result)]);
         env.insert(
             "Some".to_string(),
             Scheme::poly(
-                vec![a],
-                Type::fun(Type::Var(a), Type::named_with("Option", vec![Type::Var(a)])),
+                vec![type_var_option],
+                Type::fun(Type::Var(type_var_option), option.clone()),
             ),
         );
-
-        // None: Option<a>
-        env.insert(
-            "None".to_string(),
-            Scheme::poly(vec![a], Type::named_with("Option", vec![Type::Var(a)])),
-        );
-
-        // Ok: a -> Result<a, e>
+        env.insert("None".to_string(), Scheme::poly(vec![type_var_option], option));
         env.insert(
             "Ok".to_string(),
             Scheme::poly(
-                vec![a, b],
-                Type::fun(
-                    Type::Var(a),
-                    Type::named_with("Result", vec![Type::Var(a), Type::Var(b)]),
-                ),
+                vec![type_var_option, type_var_result],
+                Type::fun(Type::Var(type_var_option), result.clone()),
             ),
         );
-
-        // Err: e -> Result<a, e>
         env.insert(
             "Err".to_string(),
             Scheme::poly(
-                vec![a, b],
-                Type::fun(
-                    Type::Var(b),
-                    Type::named_with("Result", vec![Type::Var(a), Type::Var(b)]),
-                ),
+                vec![type_var_option, type_var_result],
+                Type::fun(Type::Var(type_var_result), result),
             ),
         );
-
-        // ========================================================================
-        // Conversion intrinsics (wrapped by lib/Convert.ivy)
-        // ========================================================================
-
-        // __floatFromInt: Int -> Float
-        env.insert(
-            "__floatFromInt".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::Float)),
-        );
-
-        // __floatToInt: Float -> Int
-        env.insert(
-            "__floatToInt".to_string(),
-            Scheme::mono(Type::fun(Type::Float, Type::Int)),
-        );
-
-        // __floatToString: Float -> String
-        env.insert(
-            "__floatToString".to_string(),
-            Scheme::mono(Type::fun(Type::Float, Type::String)),
-        );
-
-        // __intToString: Int -> String
-        env.insert(
-            "__intToString".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::String)),
-        );
-
-        // __charToString: Char -> String
-        env.insert(
-            "__charToString".to_string(),
-            Scheme::mono(Type::fun(Type::Char, Type::String)),
-        );
-
-        // __intEq: Int -> Int -> Bool
-        env.insert(
-            "__intEq".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::fun(Type::Int, Type::Bool))),
-        );
-
-        // __floatEq: Float -> Float -> Bool
-        env.insert(
-            "__floatEq".to_string(),
-            Scheme::mono(Type::fun(Type::Float, Type::fun(Type::Float, Type::Bool))),
-        );
-
-        // __strEq: String -> String -> Bool
-        env.insert(
-            "__strEq".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Bool))),
-        );
-
-        // __intCompare / __floatCompare / __strCompare: a -> a -> Ordering
-        env.insert(
-            "__intCompare".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::fun(Type::Int, Type::named("Ordering")))),
-        );
-        env.insert(
-            "__floatCompare".to_string(),
-            Scheme::mono(Type::fun(Type::Float, Type::fun(Type::Float, Type::named("Ordering")))),
-        );
-        env.insert(
-            "__strCompare".to_string(),
-            Scheme::mono(Type::fun(
-                Type::String,
-                Type::fun(Type::String, Type::named("Ordering")),
-            )),
-        );
-
-        // __stringToInt: String -> Int (may fail at runtime)
-        env.insert(
-            "__stringToInt".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::Int)),
-        );
-
-        // __stringToFloat: String -> Float (may fail at runtime)
-        env.insert(
-            "__stringToFloat".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::Float)),
-        );
-
-        // __tryStringToInt: String -> Option Int (safe parse)
-        env.insert(
-            "__tryStringToInt".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::named_with("Option", vec![Type::Int]))),
-        );
-
-        // __tryStringToFloat: String -> Option Float (safe parse)
-        env.insert(
-            "__tryStringToFloat".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::named_with("Option", vec![Type::Float]))),
-        );
-
-        // ========================================================================
-        // Math intrinsics (wrapped by lib/Math.ivy)
-        // ========================================================================
-
-        // __abs: Int -> Int (runtime handles Float too)
-        env.insert("__abs".to_string(), Scheme::mono(Type::fun(Type::Int, Type::Int)));
-
-        // __min: Int -> Int -> Int
-        env.insert(
-            "__min".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::fun(Type::Int, Type::Int))),
-        );
-
-        // __max: Int -> Int -> Int
-        env.insert(
-            "__max".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::fun(Type::Int, Type::Int))),
-        );
-
-        // __pow: Float -> Float -> Float
-        env.insert(
-            "__pow".to_string(),
-            Scheme::mono(Type::fun(Type::Float, Type::fun(Type::Float, Type::Float))),
-        );
-
-        // __sqrt: Float -> Float
-        env.insert("__sqrt".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Float)));
-
-        // __sin / __cos / __tan: Float -> Float (radians)
-        env.insert("__sin".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Float)));
-        env.insert("__cos".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Float)));
-        env.insert("__tan".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Float)));
-
-        // __floor: Float -> Int
-        env.insert("__floor".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Int)));
-
-        // __ceil: Float -> Int
-        env.insert("__ceil".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Int)));
-
-        // __round: Float -> Int
-        env.insert("__round".to_string(), Scheme::mono(Type::fun(Type::Float, Type::Int)));
-
-        // __random: Int -> Int -> Int
-        env.insert(
-            "__random".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::fun(Type::Int, Type::Int))),
-        );
-
-        // ========================================================================
-        // String intrinsics (wrapped by lib/String.ivy)
-        // ========================================================================
-
-        // __strLength: String -> Int
-        env.insert(
-            "__strLength".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::Int)),
-        );
-
-        // __strTrim: String -> String
-        env.insert(
-            "__strTrim".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::String)),
-        );
-
-        // __strContains: String -> String -> Bool
-        env.insert(
-            "__strContains".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Bool))),
-        );
-
-        // __strSubstring: String -> Int -> Int -> String
-        env.insert(
-            "__strSubstring".to_string(),
-            Scheme::mono(Type::fun(
-                Type::String,
-                Type::fun(Type::Int, Type::fun(Type::Int, Type::String)),
-            )),
-        );
-
-        // __strSplit: String -> String -> [String]
-        env.insert(
-            "__strSplit".to_string(),
-            Scheme::mono(Type::fun(
-                Type::String,
-                Type::fun(Type::String, Type::List(Box::new(Type::String))),
-            )),
-        );
-
-        // __strToUpper: String -> String
-        env.insert(
-            "__strToUpper".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::String)),
-        );
-
-        // __strToLower: String -> String
-        env.insert(
-            "__strToLower".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::String)),
-        );
-
-        // __strStartsWith: String -> String -> Bool
-        env.insert(
-            "__strStartsWith".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Bool))),
-        );
-
-        // __strEndsWith: String -> String -> Bool
-        env.insert(
-            "__strEndsWith".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Bool))),
-        );
-
-        // __strReplace: String -> String -> String -> String
-        env.insert(
-            "__strReplace".to_string(),
-            Scheme::mono(Type::fun(
-                Type::String,
-                Type::fun(Type::String, Type::fun(Type::String, Type::String)),
-            )),
-        );
-
-        env.insert(
-            "__strChars".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::List(Box::new(Type::Char)))),
-        );
-        env.insert(
-            "__charIsDigit".to_string(),
-            Scheme::mono(Type::fun(Type::Char, Type::Bool)),
-        );
-        env.insert(
-            "__charIsAlpha".to_string(),
-            Scheme::mono(Type::fun(Type::Char, Type::Bool)),
-        );
-        env.insert(
-            "__charIsWhitespace".to_string(),
-            Scheme::mono(Type::fun(Type::Char, Type::Bool)),
-        );
-        env.insert(
-            "__charToInt".to_string(),
-            Scheme::mono(Type::fun(Type::Char, Type::Int)),
-        );
-        env.insert(
-            "__intToChar".to_string(),
-            Scheme::mono(Type::fun(Type::Int, Type::Char)),
-        );
-
-        // ========================================================================
-        // File I/O intrinsics (wrapped by lib/File.ivy)
-        // ========================================================================
-
-        // __readFile: String -> String
-        env.insert(
-            "__readFile".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::String)),
-        );
-
-        // __writeFile: String -> String -> ()
-        env.insert(
-            "__writeFile".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Unit))),
-        );
-
-        // __appendFile: String -> String -> ()
-        env.insert(
-            "__appendFile".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::fun(Type::String, Type::Unit))),
-        );
-
-        // __fileExists: String -> Bool
-        env.insert(
-            "__fileExists".to_string(),
-            Scheme::mono(Type::fun(Type::String, Type::Bool)),
-        );
-
         env
     }
 
@@ -442,6 +141,40 @@ impl TypeEnv {
     }
 }
 
+fn builtin_scheme(builtin: Builtin) -> Scheme {
+    let signature = ivy_parse::parse_type(builtin.signature())
+        .unwrap_or_else(|error| panic!("builtin `{}` has an unparseable signature: {error}", builtin.name()));
+    let mut vars = Vec::new();
+    let ty = signature_type(&signature, &mut vars);
+    Scheme::poly(vars.into_iter().map(|(_, var)| var).collect(), ty)
+}
+
+fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>) -> Type {
+    match &ty.node {
+        TypeExpr::Named(ident) => Type::primitive(&ident.name).unwrap_or_else(|| Type::named(&ident.name)),
+        TypeExpr::Var(ident) => {
+            let var = match vars.iter().find(|(name, _)| *name == ident.name) {
+                Some((_, var)) => *var,
+                None => {
+                    let var = TypeVar(BUILTIN_VAR_OFFSET + vars.len() as u32);
+                    vars.push((ident.name.clone(), var));
+                    var
+                }
+            };
+            Type::Var(var)
+        }
+        TypeExpr::Function { param, result } => Type::fun(signature_type(param, vars), signature_type(result, vars)),
+        TypeExpr::Apply { base, args } => {
+            Type::named_with(&base.name, args.iter().map(|arg| signature_type(arg, vars)).collect())
+        }
+        TypeExpr::Tuple { elements } => {
+            Type::Tuple(elements.iter().map(|element| signature_type(element, vars)).collect())
+        }
+        TypeExpr::List { element } => Type::list(signature_type(element, vars)),
+        TypeExpr::Unit => Type::Unit,
+    }
+}
+
 impl Default for TypeEnv {
     fn default() -> Self {
         TypeEnv::new()
@@ -482,6 +215,23 @@ impl Default for TypeVarGen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infer::arity_of;
+
+    #[test]
+    fn every_builtin_has_a_scheme_with_its_arity() {
+        let env = TypeEnv::with_builtins();
+        for &builtin in Builtin::ALL {
+            for name in builtin.names() {
+                let scheme = env.get(name).unwrap_or_else(|| panic!("`{name}` has no type"));
+                assert_eq!(
+                    arity_of(&scheme.ty).unwrap_or(0),
+                    builtin.arity(),
+                    "`{name}`: {}",
+                    builtin.signature()
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_env_lookup() {

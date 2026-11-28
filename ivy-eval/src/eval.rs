@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::{env, fs, mem};
 
-use crate::builtins::*;
+use crate::builtins::implementation;
 use crate::env::Env;
 use crate::error::{EvalError, EvalResult};
 use crate::eval_ops::literal_to_value;
@@ -12,11 +12,19 @@ use ivy_parse::ModuleLoader;
 use ivy_syntax::decl::{FnDecl, ImportKind, TraitItem};
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{
-    Decl, Expr, FnBody, Program, Span, Spanned, TypeBody, EQ_METHOD, EQ_TRAIT, ORD_METHOD, ORD_TRAIT, SHOW_ALIAS,
-    SHOW_METHOD, SHOW_TRAIT,
+    Builtin, Decl, Expr, FnBody, Program, Span, Spanned, TypeBody, EQ_METHOD, EQ_TRAIT, ORD_METHOD, ORD_TRAIT,
+    SHOW_ALIAS, SHOW_METHOD, SHOW_TRAIT,
 };
 
 const ORDERING_EQUAL: &str = "Equal";
+
+// TODO(gtr): Option and Result are also declared in the prelude; drop these once modules see the prelude
+const BUILTIN_CONSTRUCTORS: [(&str, &str); 4] = [
+    ("Option", "None"),
+    ("Option", "Some"),
+    ("Result", "Ok"),
+    ("Result", "Err"),
+];
 const ORDERING_TYPE: &str = "Ordering";
 
 pub struct Interpreter {
@@ -122,26 +130,15 @@ impl Interpreter {
     }
 
     pub fn list_bindings(&self) -> Vec<String> {
-        let builtins = [
-            "__print",
-            "__println",
-            "__intToString",
-            "__readLine",
-            "__readInt",
-            "print",
-            "println",
-            "show",
-            "None",
-            "Some",
-            "Ok",
-            "Err",
-            "true",
-            "false",
-        ];
         self.env
             .list_bindings()
             .into_iter()
-            .filter(|name| !builtins.contains(&name.as_str()))
+            .filter(|name| {
+                !Builtin::ALL
+                    .iter()
+                    .any(|builtin| builtin.names().contains(&name.as_str()))
+            })
+            .filter(|name| !BUILTIN_CONSTRUCTORS.iter().any(|(_, variant)| variant == name))
             .collect()
     }
 
@@ -276,171 +273,19 @@ impl Interpreter {
     }
 
     fn register_builtins(&self) {
-        // True builtins (user-facing, always available)
-        self.env.define("print", Value::Builtin(BUILTIN_PRINT.clone()), false);
-        self.env
-            .define("println", Value::Builtin(BUILTIN_PRINTLN.clone()), false);
-        self.env
-            .define(SHOW_METHOD, Value::Builtin(BUILTIN_SHOW.clone()), false);
-        self.env.define(SHOW_ALIAS, Value::Builtin(BUILTIN_SHOW.clone()), false);
-
-        // I/O intrinsics
-        self.env.define("__print", Value::Builtin(BUILTIN_PRINT.clone()), false);
-        self.env
-            .define("__println", Value::Builtin(BUILTIN_PRINTLN.clone()), false);
-        self.env
-            .define("__intToString", Value::Builtin(BUILTIN_INT_TO_STRING.clone()), false);
-        self.env
-            .define("__charToString", Value::Builtin(BUILTIN_CHAR_TO_STRING.clone()), false);
-        self.env
-            .define("__intEq", Value::Builtin(BUILTIN_INT_EQ.clone()), false);
-        self.env
-            .define("__floatEq", Value::Builtin(BUILTIN_FLOAT_EQ.clone()), false);
-        self.env
-            .define("__strEq", Value::Builtin(BUILTIN_STR_EQ.clone()), false);
-        self.env
-            .define("__intCompare", Value::Builtin(BUILTIN_INT_COMPARE.clone()), false);
-        self.env
-            .define("__floatCompare", Value::Builtin(BUILTIN_FLOAT_COMPARE.clone()), false);
-        self.env
-            .define("__strCompare", Value::Builtin(BUILTIN_STR_COMPARE.clone()), false);
-        self.env
-            .define("__readLine", Value::Builtin(BUILTIN_READ_LINE.clone()), false);
-        self.env
-            .define("__readInt", Value::Builtin(BUILTIN_READ_INT.clone()), false);
-
-        // Conversion intrinsics (wrapped by lib/Convert.ivy)
-        self.env
-            .define("__floatFromInt", Value::Builtin(BUILTIN_FLOAT_FROM_INT.clone()), false);
-        self.env
-            .define("__floatToInt", Value::Builtin(BUILTIN_FLOAT_TO_INT.clone()), false);
-        self.env.define(
-            "__floatToString",
-            Value::Builtin(BUILTIN_FLOAT_TO_STRING.clone()),
-            false,
-        );
-        self.env
-            .define("__stringToInt", Value::Builtin(BUILTIN_STRING_TO_INT.clone()), false);
-        self.env.define(
-            "__stringToFloat",
-            Value::Builtin(BUILTIN_STRING_TO_FLOAT.clone()),
-            false,
-        );
-        self.env.define(
-            "__tryStringToInt",
-            Value::Builtin(BUILTIN_TRY_STRING_TO_INT.clone()),
-            false,
-        );
-        self.env.define(
-            "__tryStringToFloat",
-            Value::Builtin(BUILTIN_TRY_STRING_TO_FLOAT.clone()),
-            false,
-        );
-
-        // Math intrinsics (wrapped by lib/Math.ivy)
-        self.env.define("__abs", Value::Builtin(BUILTIN_ABS.clone()), false);
-        self.env.define("__min", Value::Builtin(BUILTIN_MIN.clone()), false);
-        self.env.define("__max", Value::Builtin(BUILTIN_MAX.clone()), false);
-        self.env.define("__pow", Value::Builtin(BUILTIN_POW.clone()), false);
-        self.env.define("__sqrt", Value::Builtin(BUILTIN_SQRT.clone()), false);
-        self.env.define("__sin", Value::Builtin(BUILTIN_SIN.clone()), false);
-        self.env.define("__cos", Value::Builtin(BUILTIN_COS.clone()), false);
-        self.env.define("__tan", Value::Builtin(BUILTIN_TAN.clone()), false);
-        self.env.define("__floor", Value::Builtin(BUILTIN_FLOOR.clone()), false);
-        self.env.define("__ceil", Value::Builtin(BUILTIN_CEIL.clone()), false);
-        self.env.define("__round", Value::Builtin(BUILTIN_ROUND.clone()), false);
-        self.env
-            .define("__random", Value::Builtin(BUILTIN_RANDOM.clone()), false);
-
-        // String intrinsics (wrapped by lib/String.ivy)
-        self.env
-            .define("__strLength", Value::Builtin(BUILTIN_STR_LENGTH.clone()), false);
-        self.env
-            .define("__strTrim", Value::Builtin(BUILTIN_STR_TRIM.clone()), false);
-        self.env
-            .define("__strContains", Value::Builtin(BUILTIN_STR_CONTAINS.clone()), false);
-        self.env
-            .define("__strSubstring", Value::Builtin(BUILTIN_STR_SUBSTRING.clone()), false);
-        self.env
-            .define("__strSplit", Value::Builtin(BUILTIN_STR_SPLIT.clone()), false);
-        self.env
-            .define("__strToUpper", Value::Builtin(BUILTIN_STR_TO_UPPER.clone()), false);
-        self.env
-            .define("__strToLower", Value::Builtin(BUILTIN_STR_TO_LOWER.clone()), false);
-        self.env.define(
-            "__strStartsWith",
-            Value::Builtin(BUILTIN_STR_STARTS_WITH.clone()),
-            false,
-        );
-        self.env
-            .define("__strEndsWith", Value::Builtin(BUILTIN_STR_ENDS_WITH.clone()), false);
-        self.env
-            .define("__strReplace", Value::Builtin(BUILTIN_STR_REPLACE.clone()), false);
-        self.env
-            .define("__strChars", Value::Builtin(BUILTIN_STR_CHARS.clone()), false);
-        self.env
-            .define("__charIsDigit", Value::Builtin(BUILTIN_CHAR_IS_DIGIT.clone()), false);
-        self.env
-            .define("__charIsAlpha", Value::Builtin(BUILTIN_CHAR_IS_ALPHA.clone()), false);
-        self.env.define(
-            "__charIsWhitespace",
-            Value::Builtin(BUILTIN_CHAR_IS_WHITESPACE.clone()),
-            false,
-        );
-        self.env
-            .define("__charToInt", Value::Builtin(BUILTIN_CHAR_TO_INT.clone()), false);
-        self.env
-            .define("__intToChar", Value::Builtin(BUILTIN_INT_TO_CHAR.clone()), false);
-
-        // File I/O intrinsics (wrapped by lib/File.ivy)
-        self.env
-            .define("__readFile", Value::Builtin(BUILTIN_READ_FILE.clone()), false);
-        self.env
-            .define("__writeFile", Value::Builtin(BUILTIN_WRITE_FILE.clone()), false);
-        self.env
-            .define("__appendFile", Value::Builtin(BUILTIN_APPEND_FILE.clone()), false);
-        self.env
-            .define("__fileExists", Value::Builtin(BUILTIN_FILE_EXISTS.clone()), false);
-
-        // Constructors
-        self.env.define(
-            "None",
-            Value::Constructor {
-                type_name: "Option".to_string(),
-                variant: "None".to_string(),
+        for &builtin in Builtin::ALL {
+            for name in builtin.names() {
+                self.env.define(name, Value::Builtin(builtin), false);
+            }
+        }
+        for (type_name, variant) in BUILTIN_CONSTRUCTORS {
+            let constructor = Value::Constructor {
+                type_name: type_name.to_string(),
+                variant: variant.to_string(),
                 fields: vec![],
-            },
-            false,
-        );
-        self.env.define(
-            "Some",
-            Value::Constructor {
-                type_name: "Option".to_string(),
-                variant: "Some".to_string(),
-                fields: vec![],
-            },
-            false,
-        );
-        self.env.define(
-            "Ok",
-            Value::Constructor {
-                type_name: "Result".to_string(),
-                variant: "Ok".to_string(),
-                fields: vec![],
-            },
-            false,
-        );
-        self.env.define(
-            "Err",
-            Value::Constructor {
-                type_name: "Result".to_string(),
-                variant: "Err".to_string(),
-                fields: vec![],
-            },
-            false,
-        );
-        self.env.define("true", Value::Bool(true), false);
-        self.env.define("false", Value::Bool(false), false);
+            };
+            self.env.define(variant, constructor, false);
+        }
     }
 
     /// Evaluate a single expression (for REPL)
@@ -893,7 +738,7 @@ impl Interpreter {
                 }
 
                 Value::Builtin(builtin) => {
-                    let arity = builtin.arity;
+                    let arity = builtin.arity();
                     if args.len() < arity {
                         return Ok(Value::PartialApp {
                             func: Box::new(Value::Builtin(builtin)),
@@ -902,11 +747,11 @@ impl Interpreter {
                     }
                     if args.len() > arity {
                         let later = args.split_off(arity);
-                        func = (builtin.func)(&args)?;
+                        func = implementation(builtin)(&args)?;
                         args = later;
                         continue;
                     }
-                    return (builtin.func)(&args);
+                    return implementation(builtin)(&args);
                 }
 
                 Value::Constructor { type_name, variant, .. } => {

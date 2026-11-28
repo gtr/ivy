@@ -12,7 +12,23 @@ use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{hints, SHOW_ALIAS};
 
 pub fn parse(source: &str) -> ParseResult<Program> {
-    let tokens = lexer::lex(source).map_err(|e| match e {
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
+    parser.parse_program()
+}
+
+pub fn parse_type(source: &str) -> ParseResult<Spanned<TypeExpr>> {
+    let tokens = lex(source)?;
+    let mut parser = Parser::new(&tokens);
+    let ty = parser.parse_type_expr()?;
+    if !parser.is_at_end() {
+        return Err(parser.unexpected("end of type"));
+    }
+    Ok(ty)
+}
+
+fn lex(source: &str) -> ParseResult<Vec<Token>> {
+    lexer::lex(source).map_err(|e| match e {
         LexError::UnexpectedChar { ch, span } => ParseError::UnexpectedChar {
             ch,
             span,
@@ -28,10 +44,7 @@ pub fn parse(source: &str) -> ParseResult<Program> {
             sequence: format!("\\{}", ch),
             span,
         },
-    })?;
-
-    let mut parser = Parser::new(&tokens);
-    parser.parse_program()
+    })
 }
 
 struct Parser<'a> {

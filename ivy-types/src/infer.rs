@@ -1002,13 +1002,9 @@ impl TypeChecker {
         match ty_expr {
             TypeExpr::Named(ident) => {
                 let name = &ident.name;
-                match name.as_str() {
-                    "Int" => Type::Int,
-                    "Float" => Type::Float,
-                    "Bool" => Type::Bool,
-                    "String" => Type::String,
-                    "Char" => Type::Char,
-                    _ => {
+                match Type::primitive(name) {
+                    Some(primitive) => primitive,
+                    None => {
                         if let Some(expanded) = self.expand_alias_if_present(name, &[]) {
                             expanded
                         } else if self.registry.is_sum_type(name) || self.registry.is_record_type(name) {
@@ -1104,7 +1100,7 @@ fn substitute_type(ty: &Type, mapping: &HashMap<TypeVar, Type>) -> Type {
 
 /// Count parameters in a function type chain. Returns None if the head is
 /// not a `Type::Fun` (the type is a type variable or other non-function).
-fn arity_of(ty: &Type) -> Option<usize> {
+pub(crate) fn arity_of(ty: &Type) -> Option<usize> {
     let mut n = 0;
     let mut current = ty;
     while let Type::Fun(_, result) = current {

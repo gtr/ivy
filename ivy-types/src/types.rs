@@ -79,6 +79,17 @@ impl Type {
         Type::Named(name.to_string(), params)
     }
 
+    pub fn primitive(name: &str) -> Option<Type> {
+        match name {
+            "Int" => Some(Type::Int),
+            "Float" => Some(Type::Float),
+            "Bool" => Some(Type::Bool),
+            "String" => Some(Type::String),
+            "Char" => Some(Type::Char),
+            _ => None,
+        }
+    }
+
     /// Collect all free type variables in this type.
     pub fn free_vars(&self) -> HashSet<TypeVar> {
         let mut vars = HashSet::new();

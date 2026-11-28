@@ -4,10 +4,9 @@ use std::mem;
 use std::rc::Rc;
 
 use ivy_syntax::types::TypeExpr;
-use ivy_syntax::{Expr, FnBody, Param, Spanned};
+use ivy_syntax::{Builtin, Expr, FnBody, Param, Spanned};
 
 use crate::env::Env;
-use crate::error::EvalResult;
 
 /// Runtime values in Ivy.
 #[derive(Clone)]
@@ -56,7 +55,7 @@ pub enum Value {
     MultiClause(Rc<MultiClauseFn>),
 
     /// Builtin function
-    Builtin(BuiltinFn),
+    Builtin(Builtin),
 
     /// Module namespace (for qualified access like Math.add)
     Module { name: String },
@@ -131,14 +130,6 @@ pub struct FnClause {
     pub body: FnBody,
 }
 
-/// Builtin function representation.
-#[derive(Clone)]
-pub struct BuiltinFn {
-    pub name: &'static str,
-    pub arity: usize,
-    pub func: fn(&[Value]) -> EvalResult<Value>,
-}
-
 impl Value {
     pub fn type_name(&self) -> String {
         match self {
@@ -154,7 +145,7 @@ impl Value {
             Value::Constructor { type_name, .. } => type_name.clone(),
             Value::Closure(_) => "<function>".to_string(),
             Value::MultiClause(mc) => format!("<function {}>", mc.name),
-            Value::Builtin(b) => format!("<builtin {}>", b.name),
+            Value::Builtin(b) => format!("<builtin {}>", b.name()),
             Value::Module { name } => format!("<module {}>", name),
             Value::PartialApp { .. } => "<partial>".to_string(),
             Value::TraitMethod { trait_name, method } => format!("<{}::{}>", trait_name, method),
@@ -250,7 +241,7 @@ impl fmt::Display for Value {
             }
             Value::Closure(_) => write!(f, "<function>"),
             Value::MultiClause(mc) => write!(f, "<function {}>", mc.name),
-            Value::Builtin(b) => write!(f, "<builtin {}>", b.name),
+            Value::Builtin(b) => write!(f, "<builtin {}>", b.name()),
             Value::Module { name } => write!(f, "<module {}>", name),
             Value::PartialApp { applied_args, .. } => {
                 write!(f, "<partial ({} args applied)>", applied_args.len())
@@ -320,11 +311,5 @@ impl fmt::Debug for Closure {
 impl fmt::Debug for MultiClauseFn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<multi-clause fn {}>", self.name)
-    }
-}
-
-impl fmt::Debug for BuiltinFn {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<builtin {}>", self.name)
     }
 }
