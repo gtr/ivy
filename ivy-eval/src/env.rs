@@ -86,6 +86,13 @@ impl Env {
         }
     }
 
+    pub fn detached(&self) -> Self {
+        Env {
+            global: Rc::new(RefCell::new(self.global.borrow().clone())),
+            locals: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
     /// Fork the environment for a call: share the global scope, copy only the local stack
     pub fn fork(&self) -> Self {
         Env {

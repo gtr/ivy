@@ -197,7 +197,8 @@ pub(crate) fn load_prelude(
             if let Err(error) = ivy_types::check_program_with_env(&program, type_checker, type_env, loader) {
                 print_type_error(error, &source, &filename);
             }
-            interp.load_program(&program);
+            type_checker.prelude = Some(type_env.clone());
+            interp.load_prelude(&program);
         }
         Err(error) => print_parse_error(error, &source, &filename),
     }

@@ -18,23 +18,22 @@ use ivy_syntax::{
 
 const ORDERING_EQUAL: &str = "Equal";
 
-// TODO(gtr): Option and Result are also declared in the prelude; drop these once modules see the prelude
-const BUILTIN_CONSTRUCTORS: [(&str, &str); 4] = [
-    ("Option", "None"),
-    ("Option", "Some"),
-    ("Result", "Ok"),
-    ("Result", "Err"),
-];
 const ORDERING_TYPE: &str = "Ordering";
+
+/// A trait's or impl's methods by name, with the scope in which they were defined
+type ScopedMethods = (Env, HashMap<String, Vec<FnClause>>);
 
 pub struct Interpreter {
     pub(crate) env: Env,
     pub(crate) modules: HashMap<String, HashMap<String, Value>>,
     loaded_modules: HashSet<String>,
-    /// Trait method implementations keyed by `(trait_name, type_tag)` -> `method_name` -> clauses
-    pub(crate) trait_impls: HashMap<(String, String), HashMap<String, Vec<FnClause>>>,
-    /// Trait default impls keyed by `trait_name` -> `method_name` -> default clauses
-    pub(crate) trait_defaults: HashMap<String, HashMap<String, Vec<FnClause>>>,
+    /// Trait method implementations keyed by `(trait_name, type_tag)`
+    pub(crate) trait_impls: HashMap<(String, String), ScopedMethods>,
+    /// Trait default impls keyed by `trait_name`
+    pub(crate) trait_defaults: HashMap<String, ScopedMethods>,
+    /// The global scope after the prelude loaded; modules start from a copy and nothing writes to it.
+    /// A later definition can't change what the prelude's own functions call.
+    prelude: Env,
 }
 
 enum Reduction {
@@ -66,7 +65,7 @@ impl Interpreter {
             if path.exists() {
                 if let Ok(source) = fs::read_to_string(&path) {
                     if let Ok(program) = ivy_parse::parse(&source) {
-                        interp.load_program(&program);
+                        interp.load_prelude(&program);
                     }
                 }
                 break;
@@ -78,22 +77,23 @@ impl Interpreter {
 
     pub fn with_builtins() -> Self {
         let env = Env::new();
-        let interp = Interpreter {
+        register_builtins(&env);
+        Interpreter {
+            prelude: env.detached(),
             env,
             modules: HashMap::new(),
             loaded_modules: HashSet::new(),
             trait_impls: HashMap::new(),
             trait_defaults: HashMap::new(),
-        };
-        interp.register_builtins();
-        interp
+        }
     }
 
-    pub fn load_program(&mut self, program: &Program) {
-        let grouped = self.collect_declarations(&program.declarations);
-        for decl in grouped {
+    pub fn load_prelude(&mut self, program: &Program) {
+        for decl in self.collect_declarations(&program.declarations) {
             let _ = self.eval_grouped_decl(&decl);
         }
+        self.prelude = self.env.clone();
+        self.env = self.prelude.detached();
     }
 
     pub fn get_loaded_module(&self, module_name: &str) -> Option<&HashMap<String, Value>> {
@@ -138,7 +138,6 @@ impl Interpreter {
                     .iter()
                     .any(|builtin| builtin.names().contains(&name.as_str()))
             })
-            .filter(|name| !BUILTIN_CONSTRUCTORS.iter().any(|(_, variant)| variant == name))
             .collect()
     }
 
@@ -196,9 +195,7 @@ impl Interpreter {
             let program = parsed.program.clone();
             let public_names = parsed.public_names.clone();
 
-            let saved_env = mem::take(&mut self.env);
-
-            self.register_builtins();
+            let saved_env = mem::replace(&mut self.env, self.prelude.detached());
 
             // Process nested imports
             for decl in &program.declarations {
@@ -270,22 +267,6 @@ impl Interpreter {
         }
 
         Ok(())
-    }
-
-    fn register_builtins(&self) {
-        for &builtin in Builtin::ALL {
-            for name in builtin.names() {
-                self.env.define(name, Value::Builtin(builtin), false);
-            }
-        }
-        for (type_name, variant) in BUILTIN_CONSTRUCTORS {
-            let constructor = Value::Constructor {
-                type_name: type_name.to_string(),
-                variant: variant.to_string(),
-                fields: vec![],
-            };
-            self.env.define(variant, constructor, false);
-        }
     }
 
     /// Evaluate a single expression (for REPL)
@@ -528,34 +509,39 @@ impl Interpreter {
                 );
             }
         }
-        self.trait_defaults.insert(trait_name.to_string(), defaults);
+        self.trait_defaults
+            .insert(trait_name.to_string(), (self.env.fork(), defaults));
     }
 
     fn register_impl(&mut self, trait_name: &str, for_type: &TypeExpr, methods: &[Spanned<FnDecl>]) {
         let tag = for_type.dispatch_tag();
         let grouped = group_fn_clauses(methods.iter().map(|m| &m.node));
-        self.trait_impls.insert((trait_name.to_string(), tag), grouped);
+        self.trait_impls
+            .insert((trait_name.to_string(), tag), (self.env.fork(), grouped));
     }
 
     /// Look up the impl method for a trait dispatched on `arg`'s runtime type
     fn lookup_trait_impl(&self, trait_name: &str, method: &str, arg: &Value) -> Option<Value> {
         let tag = arg.dispatch_tag();
         let trait_key = trait_name.to_string();
-        let clauses = self
+        let (env, clauses) = self
             .trait_impls
             .get(&(trait_key.clone(), tag))
-            .and_then(|m| m.get(method))
-            .or_else(|| self.trait_defaults.get(&trait_key).and_then(|m| m.get(method)))?;
-        Some(self.build_method_value(method, clauses))
+            .and_then(|(env, methods)| Some((env, methods.get(method)?)))
+            .or_else(|| {
+                let (env, defaults) = self.trait_defaults.get(&trait_key)?;
+                Some((env, defaults.get(method)?))
+            })?;
+        Some(Self::build_method_value(method, clauses, env))
     }
 
-    fn build_method_value(&self, method: &str, clauses: &[FnClause]) -> Value {
+    fn build_method_value(method: &str, clauses: &[FnClause], env: &Env) -> Value {
         if let [only] = clauses {
             if let FnBody::Expr(e) = &only.body {
                 return Value::Closure(Rc::new(Closure {
                     params: only.params.clone(),
                     body: e.clone(),
-                    env: self.env.fork(),
+                    env: env.fork(),
                     name: None,
                 }));
             }
@@ -563,7 +549,7 @@ impl Interpreter {
         Value::MultiClause(Rc::new(MultiClauseFn {
             name: method.to_string(),
             clauses: clauses.to_vec(),
-            env: self.env.fork(),
+            env: env.fork(),
             recursion: RecursionMode::ThroughEnv,
         }))
     }
@@ -859,71 +845,38 @@ impl Interpreter {
     }
 
     fn collect_declarations(&self, decls: &[Spanned<Decl>]) -> Vec<GroupedDecl> {
-        let mut result = Vec::new();
-        let mut pending_fns: HashMap<String, Vec<FnClause>> = HashMap::new();
-        let mut fn_order: Vec<String> = Vec::new();
-
+        let mut clauses: HashMap<&str, Vec<FnClause>> = HashMap::new();
         for decl in decls {
-            match &decl.node {
+            if let Decl::Fn(fn_decl) = &decl.node {
+                clauses.entry(&fn_decl.name.name).or_default().push(FnClause {
+                    params: fn_decl.params.clone(),
+                    body: fn_decl.body.clone(),
+                });
+            }
+        }
+        decls
+            .iter()
+            .filter_map(|decl| match &decl.node {
                 Decl::Fn(fn_decl) => {
-                    let name = fn_decl.name.name.clone();
-                    let clause = FnClause {
-                        params: fn_decl.params.clone(),
-                        body: fn_decl.body.clone(),
-                    };
-
-                    if !pending_fns.contains_key(&name) {
-                        fn_order.push(name.clone());
-                    }
-                    pending_fns.entry(name).or_default().push(clause);
+                    clauses
+                        .remove(fn_decl.name.name.as_str())
+                        .map(|clauses| GroupedDecl::MultiClauseFn {
+                            name: fn_decl.name.name.clone(),
+                            clauses,
+                        })
                 }
-                _ => {
-                    for name in fn_order.drain(..) {
-                        if let Some(clauses) = pending_fns.remove(&name) {
-                            result.push(GroupedDecl::MultiClauseFn { name, clauses });
-                        }
-                    }
-                    result.push(GroupedDecl::Single(Box::new(decl.clone())));
-                }
-            }
-        }
-        for name in fn_order {
-            if let Some(clauses) = pending_fns.remove(&name) {
-                result.push(GroupedDecl::MultiClauseFn { name, clauses });
-            }
-        }
-        result
+                _ => Some(GroupedDecl::Single(Box::new(decl.clone()))),
+            })
+            .collect()
     }
 
     fn eval_grouped_decl(&mut self, decl: &GroupedDecl) -> EvalResult<Value> {
         match decl {
             GroupedDecl::Single(d) => self.eval_declaration(d),
             GroupedDecl::MultiClauseFn { name, clauses } => {
-                let merged_clauses = if let Some(existing) = self.env.get(name) {
-                    match existing {
-                        Value::MultiClause(multi) => {
-                            let mut all_clauses = multi.clauses.clone();
-                            all_clauses.extend(clauses.clone());
-                            all_clauses
-                        }
-                        Value::Closure(closure) => {
-                            let existing_clause = FnClause {
-                                params: closure.params.clone(),
-                                body: FnBody::Expr(closure.body.clone()),
-                            };
-                            let mut all_clauses = vec![existing_clause];
-                            all_clauses.extend(clauses.clone());
-                            all_clauses
-                        }
-                        _ => clauses.clone(),
-                    }
-                } else {
-                    clauses.clone()
-                };
-
                 let multi = MultiClauseFn {
                     name: name.clone(),
-                    clauses: merged_clauses,
+                    clauses: clauses.clone(),
                     env: self.env.fork(),
                     recursion: RecursionMode::SelfBind,
                 };
@@ -1037,4 +990,12 @@ fn group_fn_clauses<'a>(decls: impl IntoIterator<Item = &'a FnDecl>) -> HashMap<
         grouped.entry(fn_decl.name.name.clone()).or_default().push(clause);
     }
     grouped
+}
+
+fn register_builtins(env: &Env) {
+    for &builtin in Builtin::ALL {
+        for name in builtin.names() {
+            env.define(name, Value::Builtin(builtin), false);
+        }
+    }
 }

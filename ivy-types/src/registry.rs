@@ -93,13 +93,10 @@ impl TypeRegistry {
         Self::default()
     }
 
-    /// Create a registry with built-in types.
-    pub fn with_builtins() -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_option() -> Self {
         let mut registry = Self::new();
-
         registry.register_sum_type("Option", &[("None", 0), ("Some", 1)]);
-        registry.register_sum_type("Result", &[("Ok", 1), ("Err", 1)]);
-        registry.register_sum_type("Ordering", &[("Less", 0), ("Equal", 0), ("Greater", 0)]);
         registry
     }
 
@@ -245,17 +242,5 @@ mod tests {
         let info = registry.get_constructor_info("Red").unwrap();
         assert_eq!(info.type_name, "Color");
         assert_eq!(info.arity, 0);
-    }
-
-    #[test]
-    fn test_builtins() {
-        let registry = TypeRegistry::with_builtins();
-
-        let option_ctors = registry.get_constructors("Option").unwrap();
-        assert_eq!(option_ctors, &["None", "Some"]);
-
-        let some_info = registry.get_constructor_info("Some").unwrap();
-        assert_eq!(some_info.type_name, "Option");
-        assert_eq!(some_info.arity, 1);
     }
 }

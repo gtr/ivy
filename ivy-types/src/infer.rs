@@ -44,6 +44,8 @@ pub struct TypeChecker {
     pub assumed_constraints: Vec<TraitConstraint>,
     /// Deferred field accesses on not-yet-known record types
     field_obligations: Vec<FieldObligation>,
+    /// Imported modules start from this: a program's own definitions never reach them
+    pub prelude: Option<TypeEnv>,
 }
 
 impl TypeChecker {
@@ -52,11 +54,12 @@ impl TypeChecker {
         let mut checker = TypeChecker {
             gen: TypeVarGen::new(),
             subst: Subst::new(),
-            registry: TypeRegistry::with_builtins(),
+            registry: TypeRegistry::new(),
             loaded_modules: HashSet::new(),
             constraints: Vec::new(),
             assumed_constraints: Vec::new(),
             field_obligations: Vec::new(),
+            prelude: None,
         };
         checker.register_builtin_traits();
         checker
@@ -1363,6 +1366,7 @@ mod tests {
     fn test_impl_with_where_clause() {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
+                    type Option<a> = | None | Some(a); \
                     impl Show for Option<a> where Show<a> { \
                         fn show(None) => \"None\"; \
                         fn show(Some(x)) => __intToString(0); \
@@ -1515,15 +1519,7 @@ mod tests {
 
     fn help(code: &str) -> Option<String> {
         use miette::Diagnostic;
-        let program = ivy_parse::parse(code).expect("parse failed");
-        let mut loader = ivy_parse::ModuleLoader::new(vec!["../lib".into()]);
-        let error = crate::check_program_with_env(
-            &program,
-            &mut TypeChecker::new(),
-            &mut TypeEnv::with_builtins(),
-            &mut loader,
-        )
-        .expect_err("expected a type error");
+        let error = check_with_prelude(code).expect_err("expected a type error");
         error.help().map(|help| help.to_string())
     }
 
@@ -1547,5 +1543,38 @@ mod tests {
         for (code, expected) in cases {
             assert_eq!(help(code), Some(expected), "{code}");
         }
+    }
+
+    fn with_prelude() -> (TypeChecker, TypeEnv, ivy_parse::ModuleLoader) {
+        use std::fs;
+        let mut loader = ivy_parse::ModuleLoader::new(vec!["../lib".into()]);
+        let mut checker = TypeChecker::new();
+        let mut env = TypeEnv::with_builtins();
+        let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
+        crate::check_program_with_env(&prelude, &mut checker, &mut env, &mut loader).unwrap();
+        checker.prelude = Some(env.clone());
+        (checker, env, loader)
+    }
+
+    fn check_with_prelude(code: &str) -> TypeResult<()> {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let program = ivy_parse::parse(code).expect("parse failed");
+        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+    }
+
+    #[test]
+    fn test_definition_shadows_prelude() {
+        assert!(check_with_prelude("fn map(x: Int): Int => x + 1;\nlet y: Int = map(1);").is_ok());
+        assert!(check_with_prelude("fn length(s: String): Int => 0;\nlet n: Int = length(\"a\");").is_ok());
+    }
+
+    #[test]
+    fn test_modules_see_prelude() {
+        assert!(check_with_prelude("import String;\nimport List;\nlet xs: [Int] = List.reverse([1, 2]);").is_ok());
+        let module =
+            ivy_parse::parse("module Sums;\npub fn total(xs: [Int]): Int => foldl(fn (a, b) => a + b, 0, xs);")
+                .expect("parse failed");
+        let (mut checker, _, mut loader) = with_prelude();
+        assert!(crate::type_check_module(&module, &mut checker, &mut loader).is_ok());
     }
 }

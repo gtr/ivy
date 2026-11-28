@@ -57,10 +57,19 @@ fn check_declarations(
         .map(|(i, _)| i)
         .collect();
 
+    // A definition shadows a prelude or imported name instead of unifying with it; only a signature in this program
+    // constrains it
+    let mut bound: HashSet<&str> = decls
+        .iter()
+        .filter_map(|decl| match &decl.node {
+            Decl::TypeSig { name, .. } => Some(name.name.as_str()),
+            _ => None,
+        })
+        .collect();
     for group in bindgroups::order_value_bindings(decls, &value_idx) {
         for &i in &group {
             if let Decl::Fn(fn_decl) = &decls[i].node {
-                if env.get(&fn_decl.name.name).is_none() {
+                if bound.insert(&fn_decl.name.name) {
                     let var = checker.fresh_type();
                     env.insert(fn_decl.name.name.clone(), Scheme::mono(var));
                 }
@@ -816,7 +825,7 @@ pub fn type_check_module(
     loader: &mut ModuleLoader,
 ) -> TypeResult<HashMap<String, Scheme>> {
     let public_names = collect_public_names(&program.declarations);
-    let mut module_env = TypeEnv::with_builtins();
+    let mut module_env = checker.prelude.clone().unwrap_or_else(TypeEnv::with_builtins);
     check_declarations(checker, &program.declarations, &mut module_env, loader)?;
     let mut exports = HashMap::new();
     for name in public_names {

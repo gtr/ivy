@@ -107,6 +107,16 @@ fn print_repl_help() {
     println!();
     println!("Tab auto-completes commands, in-scope names, and :load paths. History");
     println!("persists in ~/.ivy_history. Multi-line input continues with `...>`.");
+    println!("Lines between :{{ and :}} run as one input, for example: a function's clauses.");
+}
+
+fn clause_group(program: &Program) -> Option<String> {
+    let mut names = program.declarations.iter().map(|decl| match &decl.node {
+        ivy_syntax::Decl::Fn(fn_decl) => Some(fn_decl.name.name.as_str()),
+        _ => None,
+    });
+    let first = names.next()??;
+    names.all(|name| name == Some(first)).then(|| first.to_string())
 }
 
 /// Check if input is incomplete (has unclosed delimiters or ends with continuation).
@@ -341,14 +351,16 @@ pub(crate) fn repl(no_prelude: bool) {
 
     let mut input_buffer = String::new();
     let mut continuation = false;
+    let mut block: Option<String> = None;
     let mut last_loaded: Option<String> = None;
+    let mut clauses: Option<(String, String)> = None;
 
     loop {
         if let Some(helper) = rl.helper_mut() {
             helper.set_names(completion_names(&state.interp, &state.type_env));
         }
 
-        let prompt = if continuation {
+        let prompt = if continuation || block.is_some() {
             format!("{}...>{} ", GREEN, RESET)
         } else {
             format!("{}ivy>{} ", GREEN, RESET)
@@ -356,6 +368,21 @@ pub(crate) fn repl(no_prelude: bool) {
 
         match rl.readline(&prompt) {
             Ok(line) => {
+                let trimmed = line.trim().to_string();
+                let line = match (block.take(), trimmed.as_str()) {
+                    (Some(lines), ":}") => lines,
+                    (Some(mut lines), _) => {
+                        lines.push_str(&line);
+                        lines.push('\n');
+                        block = Some(lines);
+                        continue;
+                    }
+                    (None, ":{") if !continuation => {
+                        block = Some(String::new());
+                        continue;
+                    }
+                    (None, _) => line,
+                };
                 let line_trimmed = line.trim();
 
                 if line_trimmed.is_empty() {
@@ -381,12 +408,14 @@ pub(crate) fn repl(no_prelude: bool) {
                         }
 
                         Some(Command::Reset) => {
+                            clauses = None;
                             state = ReplState::new(no_prelude);
                             println!("Session state reset.");
                         }
 
                         Some(Command::Load) => match arg {
                             Some(path) => {
+                                clauses = None;
                                 last_loaded = Some(path.to_string());
                                 state.load_file(path);
                             }
@@ -395,6 +424,7 @@ pub(crate) fn repl(no_prelude: bool) {
 
                         Some(Command::Reload) => match last_loaded.clone() {
                             Some(path) => {
+                                clauses = None;
                                 state = ReplState::new(no_prelude);
                                 state.load_file(&path);
                             }
@@ -489,16 +519,31 @@ pub(crate) fn repl(no_prelude: bool) {
                 }
 
                 let _ = rl.add_history_entry(&input_buffer);
-                let result =
-                    ivy_parse::parse(&input_buffer).or_else(|_| ivy_parse::parse(&format!("{};", input_buffer)));
+                let result = ivy_parse::parse(&input_buffer)
+                    .map(|program| (program, input_buffer.clone()))
+                    .or_else(|_| {
+                        let source = format!("{};", input_buffer);
+                        ivy_parse::parse(&source).map(|program| (program, source))
+                    });
                 let source_for_errors = input_buffer.clone();
 
                 match result {
-                    Ok(program) => {
+                    Ok((program, source)) => {
                         continuation = false;
                         input_buffer.clear();
 
-                        state.typecheck_and_evaluate(&program, &source_for_errors, "<repl>");
+                        // An input that only adds clauses to the function the previous input defined extends it (as
+                        // adjacent lines in a file would)
+                        let group = clause_group(&program);
+                        let (program, source) = match (&clauses, &group) {
+                            (Some((previous, previous_source)), Some(name)) if previous == name => {
+                                let combined = format!("{previous_source}\n{source}");
+                                (ivy_parse::parse(&combined).unwrap_or(program), combined)
+                            }
+                            _ => (program, source),
+                        };
+                        let ok = state.typecheck_and_evaluate(&program, &source, "<repl>");
+                        clauses = group.filter(|_| ok).map(|name| (name, source));
                     }
                     Err(e) => {
                         if is_incomplete_input(&input_buffer, &e) {
@@ -514,6 +559,7 @@ pub(crate) fn repl(no_prelude: bool) {
             Err(ReadlineError::Interrupted) => {
                 println!("^C");
                 continuation = false;
+                block = None;
                 input_buffer.clear();
                 continue;
             }

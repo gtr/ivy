@@ -77,7 +77,7 @@ mod tests {
 
     fn warnings(code: &str) -> Vec<TypeWarning> {
         let program = ivy_parse::parse(code).expect("parse failed");
-        unreachable_clause_warnings(&program.declarations, &TypeRegistry::with_builtins())
+        unreachable_clause_warnings(&program.declarations, &TypeRegistry::with_option())
     }
 
     #[test]

@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn test_wildcard_is_exhaustive() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::with_option();
         let ty = Type::named_with("Option", vec![Type::Int]);
         let patterns: Vec<&Pattern> = vec![&Pattern::Wildcard];
 
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn test_missing_none() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::with_option();
         let ty = Type::named_with("Option", vec![Type::Int]);
 
         let some_pattern = Pattern::Constructor {
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn test_option_exhaustive() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::with_option();
         let ty = Type::named_with("Option", vec![Type::Int]);
 
         let some_pattern = Pattern::Constructor {
@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn test_bool_missing_false() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::new();
         let ty = Type::Bool;
 
         let true_pattern = Pattern::Lit(Literal::Bool(true));
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn test_bool_exhaustive() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::new();
         let ty = Type::Bool;
 
         let true_pattern = Pattern::Lit(Literal::Bool(true));
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn test_list_missing_empty() {
-        let registry = TypeRegistry::with_builtins();
+        let registry = TypeRegistry::new();
         let ty = Type::list(Type::Int);
 
         let cons_pattern = Pattern::Cons {
@@ -207,7 +207,7 @@ mod tests {
             panic!("expected a match");
         };
         let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern.node).collect();
-        find_missing_patterns(ty, &patterns, &TypeRegistry::with_builtins())
+        find_missing_patterns(ty, &patterns, &TypeRegistry::with_option())
     }
 
     #[test]

@@ -30,35 +30,6 @@ impl TypeEnv {
                 env.insert(name.to_string(), scheme.clone());
             }
         }
-
-        // TODO(gtr): this is very ugly... in addition to the interpreter, Option and Result are also declared in the
-        // prelude, drop these once modules see the prelude
-        let type_var_option = TypeVar(BUILTIN_VAR_OFFSET);
-        let type_var_result = TypeVar(BUILTIN_VAR_OFFSET + 1);
-        let option = Type::named_with("Option", vec![Type::Var(type_var_option)]);
-        let result = Type::named_with("Result", vec![Type::Var(type_var_option), Type::Var(type_var_result)]);
-        env.insert(
-            "Some".to_string(),
-            Scheme::poly(
-                vec![type_var_option],
-                Type::fun(Type::Var(type_var_option), option.clone()),
-            ),
-        );
-        env.insert("None".to_string(), Scheme::poly(vec![type_var_option], option));
-        env.insert(
-            "Ok".to_string(),
-            Scheme::poly(
-                vec![type_var_option, type_var_result],
-                Type::fun(Type::Var(type_var_option), result.clone()),
-            ),
-        );
-        env.insert(
-            "Err".to_string(),
-            Scheme::poly(
-                vec![type_var_option, type_var_result],
-                Type::fun(Type::Var(type_var_result), result),
-            ),
-        );
         env
     }
 

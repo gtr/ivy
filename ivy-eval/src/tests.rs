@@ -416,6 +416,7 @@ mod interpreter_tests {
     #[test]
     fn test_match_expression() {
         let code = r#"
+      type Option<a> = | None | Some(a);
       match Some(42) with
       | None -> 0
       | Some(x) -> x
@@ -575,6 +576,7 @@ mod interpreter_tests {
     fn test_trait_dispatch_recursive_through_polymorphic_impl() {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
+                    type Option<a> = | None | Some(a); \
                     impl Show for Option<a> where Show<a> { \
                         fn show(None) => \"None\"; \
                         fn show(Some(x)) => \"Some(\" ++ show(x) ++ \")\"; \
@@ -638,6 +640,27 @@ mod interpreter_tests {
         let code = "fn sumTo(n, acc) => if n == 0 then acc else sumTo(n - 1, acc + n); \
                     sumTo(500000, 0);";
         assert!(matches!(eval(code), Ok(Value::Int(125000250000))));
+    }
+
+    #[test]
+    fn test_definitions_shadow_earlier_programs() {
+        use std::fs;
+        let mut interp = Interpreter::with_builtins();
+        let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
+        interp.load_prelude(&prelude);
+        let mut run = |code: &str| interp.eval_program(&ivy_parse::parse(code).unwrap()).unwrap();
+        run("fn reverse(x) => x;");
+        let Value::List(incremented) = run("map(fn (a) => a + 1, [1, 2]);") else {
+            panic!("map didn't return a list");
+        };
+        assert!(matches!(
+            incremented.to_vec().as_slice(),
+            [Value::Int(2), Value::Int(3)]
+        ));
+        run("fn showElems(xs) => \"hijacked\";");
+        assert!(matches!(run("show([1, 2]);"), Value::String(ref shown) if shown == "[1, 2]"));
+        run("fn f(n) => n + 1;");
+        assert!(matches!(run("fn f(n) => n * 10; f(2);"), Value::Int(20)));
     }
 }
 
