@@ -7,7 +7,7 @@
 //!
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
 use crate::env::{TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
-use crate::error::{TypeError, TypeResult};
+use crate::error::{Provider, TypeError, TypeResult, TypeWarning};
 use crate::patterns::exhaustiveness;
 use crate::registry::{ImplInfo, TraitInfo, TypeRegistry};
 use crate::subst::Subst;
@@ -25,6 +25,19 @@ use ivy_syntax::{
 };
 use std::collections::{HashMap, HashSet};
 use std::mem;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Definition {
+    Value,
+    Constructor(String),
+}
+
+/// The unqualified names of the module being checked: those it defines and those the prelude or an import provides
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleNames {
+    pub(crate) defined: HashMap<String, Definition>,
+    pub(crate) provided: HashMap<String, Provider>,
+}
 
 struct FieldObligation {
     obj: Type,
@@ -46,6 +59,9 @@ pub struct TypeChecker {
     field_obligations: Vec<FieldObligation>,
     /// Imported modules start from this: a program's own definitions never reach them
     pub prelude: Option<TypeEnv>,
+    /// Persists across REPL inputs, so re-entering a definition is an edit rather than shadowing
+    pub(crate) names: ModuleNames,
+    pub warnings: Vec<TypeWarning>,
 }
 
 impl TypeChecker {
@@ -60,9 +76,23 @@ impl TypeChecker {
             assumed_constraints: Vec::new(),
             field_obligations: Vec::new(),
             prelude: None,
+            names: ModuleNames::default(),
+            warnings: Vec::new(),
         };
         checker.register_builtin_traits();
         checker
+    }
+
+    /// The prelude's definitions were recorded as defined while it was checked; from here on the prelude provides them
+    pub fn set_prelude(&mut self, prelude: TypeEnv) {
+        self.names = ModuleNames {
+            defined: HashMap::new(),
+            provided: prelude
+                .binding_names()
+                .map(|name| (name.to_string(), Provider::Prelude))
+                .collect(),
+        };
+        self.prelude = Some(prelude);
     }
 
     /// Auto-register internal traits like `Num` and `Concat`
@@ -1535,8 +1565,8 @@ mod tests {
                 hints::foreign_name("len").unwrap().to_string(),
             ),
             (
-                "import List;\nfn f(xs: [Int]) => List.revrse(xs);",
-                hints::module_member("List", "revrse", Some("reverse")),
+                "import List;\nfn f(xs: [Int]) => List.enumerat(xs);",
+                hints::module_member("List", "enumerat", Some("enumerate")),
             ),
             ("fn f(n: Int) => range(0, n);", hints::import_module("range", "List")),
         ];
@@ -1552,7 +1582,7 @@ mod tests {
         let mut env = TypeEnv::with_builtins();
         let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
         crate::check_program_with_env(&prelude, &mut checker, &mut env, &mut loader).unwrap();
-        checker.prelude = Some(env.clone());
+        checker.set_prelude(env.clone());
         (checker, env, loader)
     }
 
@@ -1566,11 +1596,103 @@ mod tests {
     fn test_definition_shadows_prelude() {
         assert!(check_with_prelude("fn map(x: Int): Int => x + 1;\nlet y: Int = map(1);").is_ok());
         assert!(check_with_prelude("fn length(s: String): Int => 0;\nlet n: Int = length(\"a\");").is_ok());
+        assert!(check_with_prelude("let length = 5;\nlet n: Int = length;").is_ok());
+    }
+
+    #[test]
+    fn test_shadowing_warns_once_per_session() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let inputs = [
+            ("fn length(xs) => 999;", vec![("length", "the prelude")]),
+            ("fn length(xs) => 0;", vec![]),
+            (
+                "import List;\nfn zip(xs, ys) => [];\nfn reverse(xs) => xs;",
+                vec![("reverse", "the prelude")],
+            ),
+            (
+                "from List import range;\nfn range(a, b) => [a];",
+                vec![("range", "List")],
+            ),
+            ("from List import range;\nfn range(a, b) => [b];", vec![]),
+            (
+                "let (head, total, map) = (1, 2, 3);",
+                vec![("head", "the prelude"), ("map", "the prelude")],
+            ),
+            ("type Maybe<a> = | None | Just(a);", vec![("None", "the prelude")]),
+        ];
+        for (code, expected) in inputs {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
+            let warnings: Vec<(&str, String)> = checker
+                .warnings
+                .iter()
+                .map(|warning| {
+                    let TypeWarning::ShadowedName { name, provider, span } = warning else {
+                        panic!("{code}: unexpected {warning:?}");
+                    };
+                    assert_eq!(&code[span.start..span.end], name, "{code}");
+                    (name.as_str(), provider.to_string())
+                })
+                .collect();
+            let expected: Vec<(&str, String)> = expected.into_iter().map(|(n, p)| (n, p.to_string())).collect();
+            assert_eq!(warnings, expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_rejected_input_leaves_session_names() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let inputs = [
+            ("fn filter(xs) => \"a\" + 1;", None),
+            ("fn filter(xs) => xs;", Some(1)),
+            ("type Light = | Red;\nlet x: Int = \"s\";", None),
+            ("type Suit = | Red | Black;", Some(0)),
+        ];
+        for (code, warnings) in inputs {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
+            assert_eq!(result.map(|()| checker.warnings.len()).ok(), warnings, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_duplicate_constructors() {
+        let duplicate = |result: TypeResult<()>| match result {
+            Err(TypeError::DuplicateDefinition {
+                name,
+                type_name,
+                earlier_span,
+                ..
+            }) => Some((name, type_name, earlier_span.map(|span| span.start))),
+            _ => None,
+        };
+        let in_one_program = check_with_prelude("type Light = | Red | Yellow | Green;\ntype Suit = | Red | Black;");
+        assert_eq!(
+            duplicate(in_one_program),
+            Some(("Red".into(), "Light".into(), Some(15)))
+        );
+        let in_one_type = check_with_prelude("type Coin = | Heads | Heads;");
+        assert_eq!(duplicate(in_one_type), Some(("Heads".into(), "Coin".into(), Some(14))));
+
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let light = ivy_parse::parse("type Light = | Red | Yellow | Green;").expect("parse failed");
+        crate::check_program_with_env(&light, &mut checker, &mut env, &mut loader).unwrap();
+        for code in ["type Light = | Red | Amber | Green;", "type Fruit = | Yellow;"] {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
+        }
+        let helpers = ivy_parse::parse("module Helpers;\npub type Color = | Red | Blue;").expect("parse failed");
+        crate::type_check_module(&helpers, &mut checker, &mut loader).unwrap();
+        let suit = ivy_parse::parse("type Suit = | Red | Black;").expect("parse failed");
+        let across_inputs = crate::check_program_with_env(&suit, &mut checker, &mut env, &mut loader);
+        assert_eq!(duplicate(across_inputs), Some(("Red".into(), "Light".into(), None)));
+        let renamed = ivy_parse::parse("type Light = | Red | Amber | Green;").expect("parse failed");
+        crate::check_program_with_env(&renamed, &mut checker, &mut env, &mut loader).unwrap();
     }
 
     #[test]
     fn test_modules_see_prelude() {
-        assert!(check_with_prelude("import String;\nimport List;\nlet xs: [Int] = List.reverse([1, 2]);").is_ok());
+        assert!(check_with_prelude("import String;\nimport List;\nlet last: Option<Int> = List.last([1, 2]);").is_ok());
         let module =
             ivy_parse::parse("module Sums;\npub fn total(xs: [Int]): Int => foldl(fn (a, b) => a + b, 0, xs);")
                 .expect("parse failed");

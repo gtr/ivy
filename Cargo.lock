@@ -144,7 +144,6 @@ dependencies = [
  "ivy-utils",
  "miette",
  "rustyline",
- "thiserror",
 ]
 
 [[package]]

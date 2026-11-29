@@ -18,6 +18,6 @@ pub use decl::{
 pub use expr::{Expr, FieldInit, MatchArm, Param};
 pub use lit::Literal;
 pub use op::{BinOp, UnaryOp};
-pub use pattern::{collect_pattern_names, FieldPattern, Pattern};
+pub use pattern::{collect_pattern_idents, FieldPattern, Pattern};
 pub use span::{Span, Spanned};
 pub use types::TypeExpr;

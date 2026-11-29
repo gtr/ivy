@@ -12,22 +12,6 @@
 module List;
 
 -- =============================================================================
--- Core Utilities (needed by other functions)
--- =============================================================================
-
--- Reverse a list
-fn reverseHelper([], acc: [a]): [a] => acc;
-fn reverseHelper([x | xs], acc: [a]): [a] => reverseHelper(xs, [x | acc]);
-
-pub fn reverse(xs: [a]): [a] => reverseHelper(xs, []);
-
--- Append two lists
-pub fn concat(xs: [a], ys: [a]): [a] => match xs with
-  | [] -> ys
-  | [x | rest] -> [x | concat(rest, ys)]
-end;
-
--- =============================================================================
 -- Indexed Access
 -- =============================================================================
 

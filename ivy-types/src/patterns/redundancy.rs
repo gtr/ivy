@@ -85,7 +85,9 @@ mod tests {
         let code = "fn f('x') => 1;\nfn f(_: Char) => 0;\nfn f('y') => 2;";
         let found = warnings(code);
         assert_eq!(found.len(), 1);
-        let TypeWarning::UnreachableClause { span, covered_by, .. } = &found[0];
+        let TypeWarning::UnreachableClause { span, covered_by, .. } = &found[0] else {
+            panic!("expected an unreachable clause, got {:?}", found[0]);
+        };
         assert_eq!(&code[span.start..span.end], "fn f('y') => 2;");
         let covered_by = covered_by.expect("a single clause covers it");
         assert_eq!(&code[covered_by.start..covered_by.end], "fn f(_: Char) => 0;");
@@ -172,7 +174,9 @@ mod tests {
         let code = "fn f(1|2, _) => 0;\nfn f(3, _) => 1;\nfn f(2, true) => 2;";
         let found = warnings(code);
         assert_eq!(found.len(), 1);
-        let TypeWarning::UnreachableClause { span, .. } = &found[0];
+        let TypeWarning::UnreachableClause { span, .. } = &found[0] else {
+            panic!("expected an unreachable clause, got {:?}", found[0]);
+        };
         assert_eq!(&code[span.start..span.end], "fn f(2, true) => 2;");
     }
 }

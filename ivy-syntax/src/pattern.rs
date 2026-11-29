@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::ast::Ident;
 use crate::lit::Literal;
 use crate::span::{Span, Spanned};
@@ -59,34 +57,28 @@ impl FieldPattern {
     }
 }
 
-/// Collect all variable names bound by a pattern.
-pub fn collect_pattern_names(pattern: &Pattern, names: &mut HashSet<String>) {
+/// Collect the identifiers a pattern binds, in source order
+pub fn collect_pattern_idents<'a>(pattern: &'a Pattern, idents: &mut Vec<&'a Ident>) {
     match pattern {
-        Pattern::Var(ident) => {
-            names.insert(ident.name.clone());
-        }
+        Pattern::Var(ident) => idents.push(ident),
         Pattern::Tuple { elements } | Pattern::List { elements } => {
             for pat in elements {
-                collect_pattern_names(&pat.node, names);
+                collect_pattern_idents(&pat.node, idents);
             }
         }
         Pattern::Cons { head, tail } => {
-            collect_pattern_names(&head.node, names);
-            collect_pattern_names(&tail.node, names);
+            collect_pattern_idents(&head.node, idents);
+            collect_pattern_idents(&tail.node, idents);
         }
         Pattern::Record { fields, .. } => {
             for field in fields {
-                if let Some(pat) = &field.pattern {
-                    collect_pattern_names(&pat.node, names);
-                } else {
-                    names.insert(field.name.name.clone());
+                match &field.pattern {
+                    Some(pat) => collect_pattern_idents(&pat.node, idents),
+                    None => idents.push(&field.name),
                 }
             }
         }
-        Pattern::Or { left, right } => {
-            collect_pattern_names(&left.node, names);
-            collect_pattern_names(&right.node, names);
-        }
+        Pattern::Or { left, .. } => collect_pattern_idents(&left.node, idents),
         Pattern::Wildcard | Pattern::Lit(_) | Pattern::Constructor { .. } => {}
     }
 }

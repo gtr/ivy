@@ -99,8 +99,6 @@ pub fn implementation(builtin: Builtin) -> fn(&[Value]) -> EvalResult<Value> {
         Builtin::TryStringToInt => builtin_try_string_to_int,
         Builtin::TryStringToFloat => builtin_try_string_to_float,
         Builtin::Abs => builtin_abs,
-        Builtin::Min => builtin_min,
-        Builtin::Max => builtin_max,
         Builtin::Pow => builtin_pow,
         Builtin::Sqrt => builtin_sqrt,
         Builtin::Sin => builtin_sin,
@@ -325,34 +323,6 @@ fn builtin_abs(args: &[Value]) -> EvalResult<Value> {
         v => Err(EvalError::TypeError {
             expected: "Int or Float".to_string(),
             found: v.type_name(),
-            span: Span::default(),
-        }),
-    }
-}
-
-fn builtin_min(args: &[Value]) -> EvalResult<Value> {
-    match (&args[0], &args[1]) {
-        (Value::Int(a), Value::Int(b)) => Ok(Value::Int(*a.min(b))),
-        (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a.min(*b))),
-        (Value::Int(a), Value::Float(b)) => Ok(Value::Float((*a as f64).min(*b))),
-        (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a.min(*b as f64))),
-        _ => Err(EvalError::TypeError {
-            expected: "Int or Float".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
-            span: Span::default(),
-        }),
-    }
-}
-
-fn builtin_max(args: &[Value]) -> EvalResult<Value> {
-    match (&args[0], &args[1]) {
-        (Value::Int(a), Value::Int(b)) => Ok(Value::Int(*a.max(b))),
-        (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a.max(*b))),
-        (Value::Int(a), Value::Float(b)) => Ok(Value::Float((*a as f64).max(*b))),
-        (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a.max(*b as f64))),
-        _ => Err(EvalError::TypeError {
-            expected: "Int or Float".to_string(),
-            found: format!("{}, {}", args[0].type_name(), args[1].type_name()),
             span: Span::default(),
         }),
     }

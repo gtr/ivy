@@ -1,6 +1,6 @@
 use ivy_syntax::decl::{Decl, FnBody};
 use ivy_syntax::expr::Expr;
-use ivy_syntax::pattern::collect_pattern_names;
+use ivy_syntax::pattern::collect_pattern_idents;
 use ivy_syntax::Spanned;
 use std::collections::{HashMap, HashSet};
 
@@ -109,10 +109,10 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Vec
                 let mut refs = HashSet::new();
                 expr_refs(&value.node, &mut refs);
                 node_refs.push(refs);
-                let mut names = HashSet::new();
-                collect_pattern_names(&pattern.node, &mut names);
-                for n in names {
-                    name_to_node.insert(n, nid);
+                let mut idents = Vec::new();
+                collect_pattern_idents(&pattern.node, &mut idents);
+                for ident in idents {
+                    name_to_node.insert(ident.name.clone(), nid);
                 }
             }
             Decl::Impl { methods, .. } => {

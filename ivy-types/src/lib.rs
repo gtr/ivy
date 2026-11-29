@@ -11,12 +11,13 @@ pub mod suggest;
 pub mod types;
 pub mod unify;
 pub use env::{TypeEnv, TypeVarGen};
-pub use error::{TypeError, TypeErrorKind, TypeResult, TypeWarning};
+pub use error::{Provider, TypeError, TypeErrorKind, TypeResult, TypeWarning};
+use infer::Definition;
 pub use infer::TypeChecker;
 use ivy_parse::ModuleLoader;
-use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, ImportKind, TraitItem, TypeBody};
+use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, ImportKind, TraitItem, TypeBody, Variant};
 use ivy_syntax::hints;
-use ivy_syntax::pattern::Pattern;
+use ivy_syntax::pattern::{collect_pattern_idents, Pattern};
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{collect_public_names, Ident, Program, Span, Spanned, SHOW_ALIAS, SHOW_METHOD};
 pub use patterns::unreachable_clause_warnings;
@@ -45,8 +46,31 @@ fn check_declarations(
     let is_value = |d: &Decl| matches!(d, Decl::Fn(_) | Decl::Let { .. } | Decl::Impl { .. });
 
     for decl in decls {
+        if let Decl::Type {
+            name,
+            body: TypeBody::Sum(variants),
+            ..
+        } = &decl.node
+        {
+            check_constructor_names(checker, decls, name, variants)?;
+        }
         if !is_value(&decl.node) {
             check_decl(checker, decl, env, loader)?;
+        }
+    }
+
+    for decl in decls {
+        match &decl.node {
+            Decl::Fn(fn_decl) => define_name(checker, &fn_decl.name, Definition::Value),
+            Decl::TypeSig { name, .. } => define_name(checker, name, Definition::Value),
+            Decl::Let { pattern, .. } => {
+                let mut idents = Vec::new();
+                collect_pattern_idents(&pattern.node, &mut idents);
+                for ident in idents {
+                    define_name(checker, ident, Definition::Value);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -76,10 +100,72 @@ fn check_declarations(
             }
         }
         for &i in &group {
+            if let Decl::Let { pattern, .. } = &decls[i].node {
+                if let Pattern::Var(ident) = &pattern.node {
+                    if bound.insert(&ident.name) {
+                        env.remove(&ident.name);
+                    }
+                }
+            }
             check_decl(checker, &decls[i], env, loader)?;
         }
     }
     Ok(())
+}
+
+fn check_constructor_names(
+    checker: &mut TypeChecker,
+    decls: &[Spanned<Decl>],
+    type_name: &Ident,
+    variants: &[Variant],
+) -> TypeResult<()> {
+    // Redeclaring a type replaces its constructors, so the ones it drops are free again
+    checker
+        .names
+        .defined
+        .retain(|_, definition| !matches!(definition, Definition::Constructor(owner) if *owner == type_name.name));
+    for (i, variant) in variants.iter().enumerate() {
+        let ctor = &variant.name;
+        let earlier = match checker.names.defined.get(&ctor.name) {
+            _ if variants[..i].iter().any(|v| v.name.name == ctor.name) => Some(type_name.name.clone()),
+            Some(Definition::Constructor(owner)) if *owner != type_name.name => Some(owner.clone()),
+            _ => None,
+        };
+        if let Some(earlier) = earlier {
+            let earlier_span = decls.iter().find_map(|decl| match &decl.node {
+                Decl::Type {
+                    name,
+                    body: TypeBody::Sum(earlier_variants),
+                    ..
+                } if name.name == earlier => earlier_variants
+                    .iter()
+                    .find(|v| v.name.name == ctor.name)
+                    .map(|v| v.name.span),
+                _ => None,
+            });
+            return Err(TypeError::DuplicateDefinition {
+                name: ctor.name.clone(),
+                type_name: earlier,
+                span: ctor.span,
+                earlier_span,
+            });
+        }
+        define_name(checker, ctor, Definition::Constructor(type_name.name.clone()));
+    }
+    Ok(())
+}
+
+fn define_name(checker: &mut TypeChecker, ident: &Ident, definition: Definition) {
+    if checker.names.defined.insert(ident.name.clone(), definition).is_some() {
+        return;
+    }
+    if let Some(provider) = checker.names.provided.get(&ident.name) {
+        checker.warnings.push(TypeWarning::ShadowedName {
+            name: ident.name.clone(),
+            provider: provider.clone(),
+            span: ident.span,
+        });
+    }
 }
 
 /// Type check a program with a given type environment and search paths for imports.
@@ -89,7 +175,14 @@ pub fn check_program_with_env(
     env: &mut TypeEnv,
     loader: &mut ModuleLoader,
 ) -> TypeResult<()> {
-    check_declarations(checker, &program.declarations, env, loader).map_err(|error| with_import_hint(error, loader))
+    checker.warnings.clear();
+    // A rejected input leaves the session's names as they were
+    let names = checker.names.clone();
+    let checked = check_declarations(checker, &program.declarations, env, loader);
+    if checked.is_err() {
+        checker.names = names;
+    }
+    checked.map_err(|error| with_import_hint(error, loader))
 }
 
 fn with_import_hint(error: TypeError, loader: &mut ModuleLoader) -> TypeError {
@@ -646,7 +739,7 @@ fn check_import(
 
     // Check if module already type-checked
     if env.get_module(&module_name).is_some() {
-        return handle_import_kind(env, &module_name, kind);
+        return handle_import_kind(checker, env, &module_name, kind);
     }
 
     // Check for circular import
@@ -684,11 +777,25 @@ fn check_import(
     checker.loaded_modules.remove(&module_name);
     env.insert_module(module_name.clone(), exports);
 
-    handle_import_kind(env, &module_name, kind)
+    handle_import_kind(checker, env, &module_name, kind)
+}
+
+fn provide_name(checker: &mut TypeChecker, name: &str, module: &str) {
+    let provider = Provider::Module(module.to_string());
+    // The import replaces this module's own definition, so defining the name again shadows it; re-importing the same
+    // name from the same module changes nothing
+    if checker.names.provided.insert(name.to_string(), provider.clone()) != Some(provider) {
+        checker.names.defined.remove(name);
+    }
 }
 
 /// Handle the different import kinds after module is loaded.
-fn handle_import_kind(env: &mut TypeEnv, module_name: &str, kind: &ImportKind) -> TypeResult<()> {
+fn handle_import_kind(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    module_name: &str,
+    kind: &ImportKind,
+) -> TypeResult<()> {
     match kind {
         ImportKind::Qualified => Ok(()),
         ImportKind::Alias(alias) => {
@@ -700,6 +807,7 @@ fn handle_import_kind(env: &mut TypeEnv, module_name: &str, kind: &ImportKind) -
         ImportKind::All => {
             if let Some(module_exports) = env.get_module(module_name).cloned() {
                 for (name, scheme) in module_exports {
+                    provide_name(checker, &name, module_name);
                     env.insert(name, scheme);
                 }
             }
@@ -713,6 +821,7 @@ fn handle_import_kind(env: &mut TypeEnv, module_name: &str, kind: &ImportKind) -
                     .collect();
 
                 for (name, scheme) in exports_to_add {
+                    provide_name(checker, &name, module_name);
                     env.insert(name, scheme);
                 }
             }
@@ -826,7 +935,13 @@ pub fn type_check_module(
 ) -> TypeResult<HashMap<String, Scheme>> {
     let public_names = collect_public_names(&program.declarations);
     let mut module_env = checker.prelude.clone().unwrap_or_else(TypeEnv::with_builtins);
-    check_declarations(checker, &program.declarations, &mut module_env, loader)?;
+    // A module's names and warnings are its own, and its warnings would render against the importer's source
+    let importer_names = mem::take(&mut checker.names);
+    let importer_warnings = mem::take(&mut checker.warnings);
+    let checked = check_declarations(checker, &program.declarations, &mut module_env, loader);
+    checker.names = importer_names;
+    checker.warnings = importer_warnings;
+    checked?;
     let mut exports = HashMap::new();
     for name in public_names {
         if let Some(scheme) = module_env.get(&name) {

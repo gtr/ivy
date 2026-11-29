@@ -56,8 +56,6 @@ builtins! {
     StrCompare [ "__strCompare" ] arity 2: "String -> String -> Ordering";
 
     Abs [ "__abs" ] arity 1: "Int -> Int";
-    Min [ "__min" ] arity 2: "Int -> Int -> Int";
-    Max [ "__max" ] arity 2: "Int -> Int -> Int";
     Pow [ "__pow" ] arity 2: "Float -> Float -> Float";
     Sqrt [ "__sqrt" ] arity 1: "Float -> Float";
     Sin [ "__sin" ] arity 1: "Float -> Float";

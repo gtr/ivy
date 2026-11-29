@@ -1,11 +1,9 @@
 use std::env;
-use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
 use miette::{Diagnostic, NamedSource, Report};
-use thiserror::Error;
 
 use ivy_eval::{EvalError, Interpreter};
 use ivy_parse::ParseError;
@@ -18,38 +16,25 @@ pub(crate) const RESET: &str = "\x1b[0m";
 
 const PRELUDE_FILE: &str = "lib/prelude.ivy";
 
-/// Wraps any `Diagnostic` error with the source code so miette can render
-/// labels against it. The inner error provides its own `#[label]` attributes.
-#[derive(Error, Debug, Diagnostic)]
-#[error("{inner}")]
-struct SourcedError<E: StdError + Diagnostic + 'static> {
-    #[source_code]
-    src: NamedSource<String>,
-    #[diagnostic_source]
-    #[source]
-    inner: E,
-}
-
-impl<E: StdError + Diagnostic + 'static> SourcedError<E> {
-    fn new(error: E, source: &str, filename: &str) -> Self {
-        Self {
-            src: NamedSource::new(filename, source.to_string()),
-            inner: error,
-        }
-    }
+fn report<E: Diagnostic + Send + Sync + 'static>(diagnostic: E, source: &str, filename: &str) {
+    let report = Report::new(diagnostic).with_source_code(NamedSource::new(filename, source.to_string()));
+    eprintln!("{report:?}");
 }
 
 pub(crate) fn print_parse_error(error: ParseError, source: &str, filename: &str) {
-    eprintln!("{:?}", miette::Report::new(SourcedError::new(error, source, filename)));
+    report(error, source, filename);
 }
 
 pub(crate) fn print_eval_error(error: EvalError, source: &str, filename: &str) {
-    eprintln!("{:?}", miette::Report::new(SourcedError::new(error, source, filename)));
+    report(error, source, filename);
 }
 
 pub(crate) fn print_warnings(program: &Program, checker: &TypeChecker, source: &str, filename: &str) {
+    for warning in checker.warnings.iter().cloned() {
+        report(warning, source, filename);
+    }
     for warning in unreachable_clause_warnings(&program.declarations, &checker.registry) {
-        eprintln!("{:?}", Report::new(SourcedError::new(warning, source, filename)));
+        report(warning, source, filename);
     }
 }
 
@@ -68,7 +53,7 @@ pub(crate) fn print_type_error(error: TypeError, source: &str, filename: &str) {
         print_type_error(inner, &module_source, &file_path);
         return;
     }
-    eprintln!("{:?}", miette::Report::new(SourcedError::new(error, source, filename)));
+    report(error, source, filename);
 }
 
 fn check_file(path: &str, source: &str, no_prelude: bool) {
@@ -197,7 +182,7 @@ pub(crate) fn load_prelude(
             if let Err(error) = ivy_types::check_program_with_env(&program, type_checker, type_env, loader) {
                 print_type_error(error, &source, &filename);
             }
-            type_checker.prelude = Some(type_env.clone());
+            type_checker.set_prelude(type_env.clone());
             interp.load_prelude(&program);
         }
         Err(error) => print_parse_error(error, &source, &filename),

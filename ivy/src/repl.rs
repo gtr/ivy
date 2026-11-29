@@ -14,7 +14,7 @@ use rustyline::{Context, Editor, Helper};
 
 use ivy_eval::{Interpreter, Value};
 use ivy_parse::{ModuleLoader, ParseError};
-use ivy_syntax::{collect_pattern_names, Decl, Program};
+use ivy_syntax::{collect_pattern_idents, Decl, Program};
 use ivy_types::{TypeChecker, TypeEnv};
 
 use crate::driver::{
@@ -257,7 +257,11 @@ fn definition_names(program: &Program) -> HashSet<String> {
             Decl::Type { name, .. } | Decl::Trait { name, .. } => {
                 names.insert(name.name.clone());
             }
-            Decl::Let { pattern, .. } => collect_pattern_names(&pattern.node, &mut names),
+            Decl::Let { pattern, .. } => {
+                let mut idents = Vec::new();
+                collect_pattern_idents(&pattern.node, &mut idents);
+                names.extend(idents.into_iter().map(|ident| ident.name.clone()));
+            }
             _ => {}
         }
     }

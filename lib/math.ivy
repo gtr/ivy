@@ -17,12 +17,6 @@ module Math;
 -- Absolute value
 pub fn abs(x: Int): Int => __abs(x);
 
--- Minimum of two integers
-pub fn min(x: Int, y: Int): Int => __min(x, y);
-
--- Maximum of two integers
-pub fn max(x: Int, y: Int): Int => __max(x, y);
-
 -- Sign function: returns -1, 0, or 1
 pub fn sign(x: Int): Int =>
   if x > 0 then 1

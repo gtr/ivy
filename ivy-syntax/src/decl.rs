@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::ast::Ident;
 use crate::expr::{Expr, Param};
-use crate::pattern::{collect_pattern_names, Pattern};
+use crate::pattern::{collect_pattern_idents, Pattern};
 use crate::span::{Span, Spanned};
 use crate::types::TypeExpr;
 
@@ -217,7 +217,9 @@ pub fn collect_public_names(decls: &[Spanned<Decl>]) -> HashSet<String> {
             Decl::Let {
                 is_pub: true, pattern, ..
             } => {
-                collect_pattern_names(&pattern.node, &mut names);
+                let mut idents = Vec::new();
+                collect_pattern_idents(&pattern.node, &mut idents);
+                names.extend(idents.into_iter().map(|ident| ident.name.clone()));
             }
             Decl::Type {
                 is_pub: true,

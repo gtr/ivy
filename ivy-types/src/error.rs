@@ -1,6 +1,7 @@
 use crate::types::{TraitConstraint, Type, TypeVar};
 use ivy_syntax::{hints, Span};
 use miette::Diagnostic;
+use std::fmt;
 use thiserror::Error;
 
 pub type TypeResult<T> = Result<T, TypeError>;
@@ -22,6 +23,31 @@ pub enum TypeWarning {
         #[label("already covered here")]
         covered_by: Option<Span>,
     },
+
+    #[error("shadowed name: {name}")]
+    #[diagnostic(code(ivy::types::shadowed_name), severity(Warning))]
+    ShadowedName {
+        name: String,
+        provider: Provider,
+        #[label("shadows {provider}'s {name}")]
+        span: Span,
+    },
+}
+
+/// Where a name a module uses without defining it comes from
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Provider {
+    Prelude,
+    Module(String),
+}
+
+impl fmt::Display for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Provider::Prelude => write!(f, "the prelude"),
+            Provider::Module(module) => write!(f, "{module}"),
+        }
+    }
 }
 
 #[derive(Error, Debug, Clone, Diagnostic)]
@@ -184,8 +210,11 @@ pub enum TypeError {
     #[diagnostic(code(ivy::types::duplicate_definition))]
     DuplicateDefinition {
         name: String,
-        #[label("'{name}' already defined")]
+        type_name: String,
+        #[label(primary, "'{name}' already defined in type {type_name}")]
         span: Span,
+        #[label("first defined here")]
+        earlier_span: Option<Span>,
     },
 
     #[error("type annotation {annotated} doesn't match inferred type {inferred}")]
@@ -555,13 +584,6 @@ impl TypeError {
 
     pub fn not_indexable(ty: Type, span: Span) -> TypeError {
         TypeError::NotIndexable { ty, span }
-    }
-
-    pub fn duplicate_definition(name: &str, span: Span) -> TypeError {
-        TypeError::DuplicateDefinition {
-            name: name.to_string(),
-            span,
-        }
     }
 
     pub fn annotation_mismatch(annotated: Type, inferred: Type, span: Span) -> TypeError {
