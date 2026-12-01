@@ -251,15 +251,44 @@ impl Interpreter {
                     }
                 }
                 ImportKind::Items(items) => {
+                    let declarations = &loader
+                        .load(&path_strings)
+                        .map_err(|e| EvalError::ModuleError {
+                            message: e.to_string(),
+                            span,
+                        })?
+                        .program
+                        .declarations;
                     for item in items {
-                        if let Some(value) = module_exports.get(&item.name) {
-                            self.env.define(&item.name, value.clone(), false);
-                        } else {
+                        // A public type has no value of its own; importing it brings its constructors
+                        let constructors = declarations.iter().find_map(|decl| match &decl.node {
+                            Decl::Type {
+                                is_pub: true,
+                                name,
+                                body,
+                                ..
+                            } if name.name == item.name => Some(match body {
+                                TypeBody::Sum(variants) => variants.iter().map(|v| v.name.name.clone()).collect(),
+                                _ => vec![],
+                            }),
+                            _ => None,
+                        });
+                        let value = module_exports.get(&item.name);
+                        if value.is_none() && constructors.is_none() {
                             return Err(EvalError::PrivateItem {
                                 name: item.name.clone(),
                                 module: module_name.clone(),
                                 span: item.span,
                             });
+                        }
+                        let names = value
+                            .map(|_| item.name.clone())
+                            .into_iter()
+                            .chain(constructors.into_iter().flatten());
+                        for name in names {
+                            if let Some(value) = module_exports.get(&name) {
+                                self.env.define(&name, value.clone(), false);
+                            }
                         }
                     }
                 }

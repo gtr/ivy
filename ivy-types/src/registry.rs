@@ -1,15 +1,41 @@
 //! Type registry for tracking type definitions.
 
+use crate::types::TypeRef;
 use ivy_syntax::decl::FnDecl;
 use ivy_syntax::Span;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Information about a constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModuleId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CtorId(pub u32);
+
 #[derive(Debug, Clone)]
-pub struct ConstructorInfo {
-    /// The type this constructor belongs to.
-    pub type_name: String,
-    /// Number of fields/arguments.
+pub struct TypeDef {
+    pub name: Arc<str>,
+    pub module: ModuleId,
+    pub params: usize,
+    pub kind: TypeKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeKind {
+    /// Declared, its body not yet checked
+    Pending,
+    Sum(Vec<CtorId>),
+    Record(RecordInfo),
+    Alias(AliasInfo),
+}
+
+#[derive(Debug, Clone)]
+pub struct CtorDef {
+    pub name: Arc<str>,
+    pub owner: TypeId,
     pub arity: usize,
 }
 
@@ -63,23 +89,13 @@ pub struct ImplInfo {
     pub span: Span,
 }
 
-/// Registry of type definitions.
-///
-/// Maintains mappings from type names -> constructors and vice versa
-/// Used for exhaustiveness checking in pattern matching.
+/// Registry of modules, type definitions and constructors, referred to by ID; which names a module sees is its
+/// `TypeEnv`'s business
 #[derive(Debug, Clone, Default)]
 pub struct TypeRegistry {
-    /// Maps type name -> list of constructor names (in declaration order)
-    constructors: HashMap<String, Vec<String>>,
-
-    /// Maps constructor name -> constructor info
-    constructor_info: HashMap<String, ConstructorInfo>,
-
-    /// Maps record type name -> info (params + fields, in declaration order)
-    records: HashMap<String, RecordInfo>,
-
-    /// Maps type alias name -> alias info
-    aliases: HashMap<String, AliasInfo>,
+    modules: Vec<Option<Arc<str>>>,
+    types: Vec<TypeDef>,
+    ctors: Vec<CtorDef>,
 
     /// Maps trait name -> trait info
     traits: HashMap<String, TraitInfo>,
@@ -93,101 +109,86 @@ impl TypeRegistry {
         Self::default()
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_option() -> Self {
-        let mut registry = Self::new();
-        registry.register_sum_type("Option", &[("None", 0), ("Some", 1)]);
-        registry
+    /// `None` names the user's own file or REPL session, whose types print unqualified
+    pub fn add_module(&mut self, name: Option<Arc<str>>) -> ModuleId {
+        self.modules.push(name);
+        ModuleId(self.modules.len() as u32 - 1)
     }
 
-    /// Register a sum type with its variants
-    pub fn register_sum_type(&mut self, type_name: &str, variants: &[(&str, usize)]) {
-        let mut ctor_names = Vec::with_capacity(variants.len());
+    pub fn declare_type(&mut self, name: &str, module: ModuleId, params: usize) -> TypeId {
+        self.types.push(TypeDef {
+            name: name.into(),
+            module,
+            params,
+            kind: TypeKind::Pending,
+        });
+        TypeId(self.types.len() as u32 - 1)
+    }
 
-        for (ctor_name, arity) in variants {
-            ctor_names.push(ctor_name.to_string());
-            self.constructor_info.insert(
-                ctor_name.to_string(),
-                ConstructorInfo {
-                    type_name: type_name.to_string(),
-                    arity: *arity,
-                },
-            );
+    pub fn type_def(&self, id: TypeId) -> &TypeDef {
+        &self.types[id.0 as usize]
+    }
+
+    pub fn type_ref(&self, id: TypeId) -> TypeRef {
+        let def = self.type_def(id);
+        TypeRef {
+            id,
+            name: def.name.clone(),
+            module: self.modules[def.module.0 as usize].clone(),
         }
-
-        self.constructors.insert(type_name.to_string(), ctor_names);
     }
 
-    /// Register a sum type from parsed variants
-    pub fn register_from_variants(&mut self, type_name: &str, variants: &[crate::VariantInfo]) {
-        let mut ctor_names = Vec::with_capacity(variants.len());
+    pub fn redeclare_type(&mut self, id: TypeId, params: usize) {
+        let def = &mut self.types[id.0 as usize];
+        def.params = params;
+        def.kind = TypeKind::Pending;
+    }
 
+    pub fn define_sum(&mut self, id: TypeId, variants: &[VariantInfo]) -> Vec<CtorId> {
+        let mut ids = Vec::with_capacity(variants.len());
         for variant in variants {
-            ctor_names.push(variant.name.clone());
-            self.constructor_info.insert(
-                variant.name.clone(),
-                ConstructorInfo {
-                    type_name: type_name.to_string(),
-                    arity: variant.arity,
-                },
-            );
+            self.ctors.push(CtorDef {
+                name: variant.name.as_str().into(),
+                owner: id,
+                arity: variant.arity,
+            });
+            ids.push(CtorId(self.ctors.len() as u32 - 1));
         }
-
-        self.constructors.insert(type_name.to_string(), ctor_names);
+        self.types[id.0 as usize].kind = TypeKind::Sum(ids.clone());
+        ids
     }
 
-    pub fn get_constructors(&self, type_name: &str) -> Option<&[String]> {
-        self.constructors.get(type_name).map(Vec::as_slice)
-    }
-
-    pub fn get_constructor_info(&self, ctor_name: &str) -> Option<&ConstructorInfo> {
-        self.constructor_info.get(ctor_name)
-    }
-
-    pub fn is_sum_type(&self, type_name: &str) -> bool {
-        self.constructors.contains_key(type_name)
-    }
-
-    pub fn constructor_count(&self, type_name: &str) -> usize {
-        self.constructors.get(type_name).map(Vec::len).unwrap_or(0)
-    }
-
-    /// Register a record type with its parameters and fields
-    pub fn register_record(&mut self, type_name: &str, params: Vec<crate::TypeVar>, fields: &[(String, crate::Type)]) {
-        let field_infos: Vec<RecordFieldInfo> = fields
+    pub fn define_record(&mut self, id: TypeId, params: Vec<crate::TypeVar>, fields: &[(String, crate::Type)]) {
+        let fields = fields
             .iter()
             .map(|(name, ty)| RecordFieldInfo {
                 name: name.clone(),
                 ty: ty.clone(),
             })
             .collect();
-        self.records.insert(
-            type_name.to_string(),
-            RecordInfo {
-                params,
-                fields: field_infos,
-            },
-        );
+        self.types[id.0 as usize].kind = TypeKind::Record(RecordInfo { params, fields });
     }
 
-    pub fn get_record(&self, type_name: &str) -> Option<&RecordInfo> {
-        self.records.get(type_name)
+    pub fn define_alias(&mut self, id: TypeId, params: Vec<crate::TypeVar>, body: crate::Type) {
+        self.types[id.0 as usize].kind = TypeKind::Alias(AliasInfo { params, body });
     }
 
-    pub fn get_record_fields(&self, type_name: &str) -> Option<&[RecordFieldInfo]> {
-        self.records.get(type_name).map(|r| r.fields.as_slice())
+    pub fn constructor(&self, id: CtorId) -> &CtorDef {
+        &self.ctors[id.0 as usize]
     }
 
-    pub fn is_record_type(&self, type_name: &str) -> bool {
-        self.records.contains_key(type_name)
+    pub fn constructors_of(&self, id: TypeId) -> &[CtorId] {
+        match &self.type_def(id).kind {
+            TypeKind::Sum(ctors) => ctors,
+            _ => &[],
+        }
     }
 
-    pub fn register_alias(&mut self, type_name: &str, params: Vec<crate::TypeVar>, body: crate::Type) {
-        self.aliases.insert(type_name.to_string(), AliasInfo { params, body });
-    }
-
-    pub fn get_alias(&self, type_name: &str) -> Option<&AliasInfo> {
-        self.aliases.get(type_name)
+    pub fn get_record(&self, id: TypeId) -> Option<&RecordInfo> {
+        match &self.type_def(id).kind {
+            TypeKind::Record(info) => Some(info),
+            _ => None,
+        }
     }
 
     pub fn register_trait(&mut self, info: TraitInfo) {
@@ -232,15 +233,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_register_sum_type() {
+    fn test_define_sum() {
         let mut registry = TypeRegistry::new();
-        registry.register_sum_type("Color", &[("Red", 0), ("Green", 0), ("Blue", 0)]);
+        let module = registry.add_module(None);
+        let color = registry.declare_type("Color", module, 0);
+        let variants: Vec<VariantInfo> = ["Red", "Green", "Blue"]
+            .iter()
+            .map(|name| VariantInfo {
+                name: name.to_string(),
+                arity: 0,
+            })
+            .collect();
+        registry.define_sum(color, &variants);
 
-        let ctors = registry.get_constructors("Color").unwrap();
-        assert_eq!(ctors, &["Red", "Green", "Blue"]);
-
-        let info = registry.get_constructor_info("Red").unwrap();
-        assert_eq!(info.type_name, "Color");
-        assert_eq!(info.arity, 0);
+        let names: Vec<&str> = registry
+            .constructors_of(color)
+            .iter()
+            .map(|&ctor| &*registry.constructor(ctor).name)
+            .collect();
+        assert_eq!(names, ["Red", "Green", "Blue"]);
+        let red = registry.constructor(registry.constructors_of(color)[0]);
+        assert_eq!((red.owner, red.arity), (color, 0));
     }
 }

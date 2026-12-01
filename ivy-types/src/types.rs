@@ -1,6 +1,8 @@
+use crate::registry::TypeId;
 use crate::subst::Subst;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// Unique identifier for type variables during inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,6 +17,27 @@ impl fmt::Display for TypeVar {
         } else {
             write!(f, "{}{}", letter, n / 26)
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeRef {
+    pub id: TypeId,
+    pub name: Arc<str>,
+    pub module: Option<Arc<str>>,
+}
+
+impl PartialEq for TypeRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for TypeRef {}
+
+impl fmt::Display for TypeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)
     }
 }
 
@@ -51,11 +74,8 @@ pub enum Type {
     /// List type: [a]
     List(Box<Type>),
 
-    /// Named type with type parameters: Option<Int>, Result<T, E>
-    Named(String, Vec<Type>),
-
-    /// Record type: { name: String, age: Int }
-    Record(String, Vec<(String, Type)>),
+    /// Declared type with type parameters: Option<Int>, Result<T, E>
+    Named(TypeRef, Vec<Type>),
 }
 
 impl Type {
@@ -69,25 +89,19 @@ impl Type {
         Type::List(Box::new(elem))
     }
 
-    /// Create a named type with no parameters.
-    pub fn named(name: &str) -> Type {
-        Type::Named(name.to_string(), vec![])
-    }
-
-    /// Create a named type with parameters.
-    pub fn named_with(name: &str, params: Vec<Type>) -> Type {
-        Type::Named(name.to_string(), params)
-    }
+    pub const PRIMITIVES: [(&'static str, Type); 5] = [
+        ("Int", Type::Int),
+        ("Float", Type::Float),
+        ("Bool", Type::Bool),
+        ("String", Type::String),
+        ("Char", Type::Char),
+    ];
 
     pub fn primitive(name: &str) -> Option<Type> {
-        match name {
-            "Int" => Some(Type::Int),
-            "Float" => Some(Type::Float),
-            "Bool" => Some(Type::Bool),
-            "String" => Some(Type::String),
-            "Char" => Some(Type::Char),
-            _ => None,
-        }
+        Self::PRIMITIVES
+            .iter()
+            .find(|(primitive, _)| *primitive == name)
+            .map(|(_, ty)| ty.clone())
     }
 
     /// Collect all free type variables in this type.
@@ -120,11 +134,6 @@ impl Type {
                     arg.collect_free_vars(vars);
                 }
             }
-            Type::Record(_, fields) => {
-                for (_, ty) in fields {
-                    ty.collect_free_vars(vars);
-                }
-            }
         }
     }
 
@@ -137,7 +146,6 @@ impl Type {
             Type::Tuple(elems) => elems.iter().any(|e| e.contains_var(v)),
             Type::List(elem) => elem.contains_var(v),
             Type::Named(_, args) => args.iter().any(|a| a.contains_var(v)),
-            Type::Record(_, fields) => fields.iter().any(|(_, ty)| ty.contains_var(v)),
         }
     }
 
@@ -180,21 +188,70 @@ impl Type {
                 xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
             }
             (Type::List(x), Type::List(y)) => Self::overlaps_walk(x, y, subst),
+            // By name, not identity: the evaluator dispatches impls by type name, so impls for two modules'
+            // same-named types would collide at run time
             (Type::Named(n1, a1), Type::Named(n2, a2)) => {
-                n1 == n2
+                n1.name == n2.name
                     && a1.len() == a2.len()
                     && a1.iter().zip(a2.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
             }
-            (Type::Record(n1, f1), Type::Record(n2, f2)) => {
-                n1 == n2
-                    && f1.len() == f2.len()
-                    && f1
-                        .iter()
-                        .zip(f2.iter())
-                        .all(|((na, ta), (nb, tb))| na == nb && Self::overlaps_walk(ta, tb, subst))
-            }
             _ => false,
         }
+    }
+
+    fn named_refs<'a>(&'a self, refs: &mut Vec<&'a TypeRef>) {
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {}
+            Type::Fun(a, b) => {
+                a.named_refs(refs);
+                b.named_refs(refs);
+            }
+            Type::Tuple(elems) => elems.iter().for_each(|e| e.named_refs(refs)),
+            Type::List(elem) => elem.named_refs(refs),
+            Type::Named(r, args) => {
+                refs.push(r);
+                args.iter().for_each(|a| a.named_refs(refs));
+            }
+        }
+    }
+
+    fn qualify(&self, clashing: &HashSet<&str>) -> Type {
+        let qualify = |ty: &Type| ty.qualify(clashing);
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {
+                self.clone()
+            }
+            Type::Fun(a, b) => Type::fun(qualify(a), qualify(b)),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(qualify).collect()),
+            Type::List(elem) => Type::list(qualify(elem)),
+            Type::Named(r, args) => {
+                let r = match &r.module {
+                    Some(module) if clashing.contains(&*r.name) => TypeRef {
+                        id: r.id,
+                        name: format!("{module}.{}", r.name).into(),
+                        module: None,
+                    },
+                    _ => r.clone(),
+                };
+                Type::Named(r, args.iter().map(qualify).collect())
+            }
+        }
+    }
+
+    /// Spell out the module of each type whose name, in `a` and `b` together, also names a different type
+    pub fn qualify_clashes(a: Type, b: Type) -> (Type, Type) {
+        let mut refs = Vec::new();
+        a.named_refs(&mut refs);
+        b.named_refs(&mut refs);
+        let clashing: HashSet<&str> = refs
+            .iter()
+            .filter(|r| refs.iter().any(|other| other.name == r.name && other.id != r.id))
+            .map(|r| &*r.name)
+            .collect();
+        if clashing.is_empty() {
+            return (a, b);
+        }
+        (a.qualify(&clashing), b.qualify(&clashing))
     }
 
     pub fn normalize(&self) -> Type {
@@ -239,13 +296,6 @@ impl Type {
                     .collect();
                 Type::Named(name.clone(), args_norm)
             }
-            Type::Record(name, fields) => {
-                let fields_norm: Vec<(String, Type)> = fields
-                    .iter()
-                    .map(|(n, ty)| (n.clone(), ty.normalize_with_mapping(mapping, next_id)))
-                    .collect();
-                Type::Record(name.clone(), fields_norm)
-            }
         }
     }
 }
@@ -288,16 +338,6 @@ impl fmt::Display for Type {
                     write!(f, ">")?;
                 }
                 Ok(())
-            }
-            Type::Record(name, fields) => {
-                write!(f, "{} {{ ", name)?;
-                for (i, (field_name, ty)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}: {}", field_name, ty)?;
-                }
-                write!(f, " }}")
             }
         }
     }
@@ -347,14 +387,6 @@ fn match_one(pattern: &Type, target: &Type, bindings: &mut HashMap<TypeVar, Type
         (Type::List(a), Type::List(b)) => match_one(a, b, bindings),
         (Type::Named(n1, a1), Type::Named(n2, a2)) => {
             n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(x, y)| match_one(x, y, bindings))
-        }
-        (Type::Record(n1, f1), Type::Record(n2, f2)) => {
-            n1 == n2
-                && f1.len() == f2.len()
-                && f1
-                    .iter()
-                    .zip(f2.iter())
-                    .all(|((na, ta), (nb, tb))| na == nb && match_one(ta, tb, bindings))
         }
         _ => false,
     }
@@ -504,7 +536,12 @@ mod tests {
         );
         assert_eq!(Type::list(Type::Int).to_string(), "[Int]");
         assert_eq!(Type::Tuple(vec![Type::Int, Type::String]).to_string(), "(Int, String)");
-        assert_eq!(Type::named_with("Option", vec![Type::Int]).to_string(), "Option<Int>");
+        let option = TypeRef {
+            id: TypeId(0),
+            name: "Option".into(),
+            module: None,
+        };
+        assert_eq!(Type::Named(option, vec![Type::Int]).to_string(), "Option<Int>");
     }
 
     #[test]
@@ -545,14 +582,19 @@ mod tests {
     fn test_normalize() {
         let v100 = TypeVar(100);
         let v200 = TypeVar(200);
+        let result = TypeRef {
+            id: TypeId(0),
+            name: "Result".into(),
+            module: None,
+        };
         let ty = Type::fun(
             Type::Var(v100),
-            Type::named_with("Result", vec![Type::Var(v100), Type::Var(v200)]),
+            Type::Named(result.clone(), vec![Type::Var(v100), Type::Var(v200)]),
         );
         let normalized = ty.normalize();
         let expected = Type::fun(
             Type::Var(TypeVar(0)),
-            Type::named_with("Result", vec![Type::Var(TypeVar(0)), Type::Var(TypeVar(1))]),
+            Type::Named(result, vec![Type::Var(TypeVar(0)), Type::Var(TypeVar(1))]),
         );
         assert_eq!(normalized, expected);
         assert_eq!(normalized.to_string(), "a -> Result<a, b>");

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use super::matrix::{contains_record, row_count, rows, useful, MAX_ROWS};
+use super::matrix::{contains_record, row_count, rows, useful, ConstructorScope, MAX_ROWS};
+use crate::env::TypeEnv;
 use crate::error::TypeWarning;
 use crate::registry::TypeRegistry;
 use ivy_syntax::decl::{Decl, FnDecl};
@@ -11,7 +12,12 @@ fn columns(params: &[Param]) -> Vec<&Pattern> {
     params.iter().map(|p| &p.pattern.node).collect()
 }
 
-pub fn unreachable_clause_warnings(decls: &[Spanned<Decl>], registry: &TypeRegistry) -> Vec<TypeWarning> {
+pub fn unreachable_clause_warnings(
+    decls: &[Spanned<Decl>],
+    registry: &TypeRegistry,
+    env: &TypeEnv,
+) -> Vec<TypeWarning> {
+    let scope = ConstructorScope { registry, env };
     let mut groups: HashMap<&str, Vec<&FnDecl>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for decl in decls {
@@ -48,7 +54,7 @@ pub fn unreachable_clause_warnings(decls: &[Spanned<Decl>], registry: &TypeRegis
         let mut matrix: Vec<Vec<Pattern>> = Vec::new();
         for (index, clause) in clauses.iter().enumerate() {
             let clause_rows = rows(&columns(&clause.params));
-            let reachable = clause_rows.iter().any(|row| useful(&matrix, row, registry));
+            let reachable = clause_rows.iter().any(|row| useful(&matrix, row, scope));
             if !reachable {
                 // point at a single earlier clause when one alone subsumes this one (the common catchall case)
                 let covered_by = clauses[..index]
@@ -56,7 +62,7 @@ pub fn unreachable_clause_warnings(decls: &[Spanned<Decl>], registry: &TypeRegis
                     .rev()
                     .find(|earlier| {
                         let earlier_rows = rows(&columns(&earlier.params));
-                        clause_rows.iter().all(|row| !useful(&earlier_rows, row, registry))
+                        clause_rows.iter().all(|row| !useful(&earlier_rows, row, scope))
                     })
                     .map(|earlier| earlier.span);
                 warnings.push(TypeWarning::UnreachableClause {
@@ -74,10 +80,12 @@ pub fn unreachable_clause_warnings(decls: &[Spanned<Decl>], registry: &TypeRegis
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patterns::with_option;
 
     fn warnings(code: &str) -> Vec<TypeWarning> {
         let program = ivy_parse::parse(code).expect("parse failed");
-        unreachable_clause_warnings(&program.declarations, &TypeRegistry::with_option())
+        let (registry, env) = with_option();
+        unreachable_clause_warnings(&program.declarations, &registry, &env)
     }
 
     #[test]

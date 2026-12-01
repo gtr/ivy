@@ -150,6 +150,7 @@ mod value_tests {
 mod interpreter_tests {
     use crate::Interpreter;
     use crate::Value;
+    use std::{env, fs, process};
 
     fn eval(code: &str) -> Result<Value, String> {
         let mut interp = Interpreter::new();
@@ -661,6 +662,23 @@ mod interpreter_tests {
         assert!(matches!(run("show([1, 2]);"), Value::String(ref shown) if shown == "[1, 2]"));
         run("fn f(n) => n + 1;");
         assert!(matches!(run("fn f(n) => n * 10; f(2);"), Value::Int(20)));
+    }
+
+    #[test]
+    fn test_importing_a_type_brings_its_constructors() {
+        let dir = env::temp_dir().join(format!("ivy-import-type-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("shapes.ivy"),
+            "module Shapes;\npub type Shape = | Dot | Blank;\n",
+        )
+        .unwrap();
+        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
+        let program =
+            ivy_parse::parse("from Shapes import Shape;\nmatch Blank with | Dot -> 1 | Blank -> 2 end;").unwrap();
+        let result = Interpreter::new().eval_program_with_loader(&program, &mut loader);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(result, Ok(Value::Int(2))), "{result:?}");
     }
 }
 

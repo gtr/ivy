@@ -6,10 +6,10 @@
 //! 3. Apply the resulting substitution to get final types
 //!
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
-use crate::env::{TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
+use crate::env::{ModuleExports, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
 use crate::error::{Provider, TypeError, TypeResult, TypeWarning};
-use crate::patterns::exhaustiveness;
-use crate::registry::{ImplInfo, TraitInfo, TypeRegistry};
+use crate::patterns::{exhaustiveness, ConstructorScope};
+use crate::registry::{ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
 use crate::subst::Subst;
 use crate::suggest::did_you_mean;
 use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
@@ -21,7 +21,7 @@ use ivy_syntax::{
     op::{BinOp, UnaryOp},
     pattern::Pattern,
     types::TypeExpr,
-    Span, Spanned,
+    Ident, Span, Spanned,
 };
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -29,6 +29,7 @@ use std::mem;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Definition {
     Value,
+    Type,
     Constructor(String),
 }
 
@@ -37,6 +38,47 @@ pub(crate) enum Definition {
 pub(crate) struct ModuleNames {
     pub(crate) defined: HashMap<String, Definition>,
     pub(crate) provided: HashMap<String, Provider>,
+}
+
+impl ModuleNames {
+    pub(crate) fn provided_by_prelude<'a>(names: impl Iterator<Item = &'a str>) -> ModuleNames {
+        ModuleNames {
+            defined: HashMap::new(),
+            provided: names.map(|name| (name.to_string(), Provider::Prelude)).collect(),
+        }
+    }
+
+    /// The warning, if `ident` shadows a name the prelude or an import provides
+    pub(crate) fn define(&mut self, ident: &Ident, definition: Definition) -> Option<TypeWarning> {
+        if self.defined.insert(ident.name.clone(), definition).is_some() {
+            return None;
+        }
+        let provider = self.provided.get(&ident.name)?.clone();
+        Some(TypeWarning::ShadowedName {
+            name: ident.name.clone(),
+            provider,
+            span: ident.span,
+        })
+    }
+
+    /// The import replaces this module's own definition, so defining the name again shadows it; re-importing the same
+    /// name from the same module changes nothing, and taking it from a second module warns
+    pub(crate) fn provide(&mut self, name: &str, module: &str, span: Span) -> Option<TypeWarning> {
+        let provider = Provider::Module(module.to_string());
+        let earlier = self.provided.insert(name.to_string(), provider.clone());
+        if earlier.as_ref() == Some(&provider) {
+            return None;
+        }
+        self.defined.remove(name);
+        let Some(earlier @ Provider::Module(_)) = earlier else {
+            return None;
+        };
+        Some(TypeWarning::ShadowedName {
+            name: name.to_string(),
+            provider: earlier,
+            span,
+        })
+    }
 }
 
 struct FieldObligation {
@@ -50,7 +92,11 @@ pub struct TypeChecker {
     gen: TypeVarGen,
     pub subst: Subst,
     pub registry: TypeRegistry,
+    pub module: ModuleId,
+    pub(crate) prelude_module: Option<ModuleId>,
     pub loaded_modules: HashSet<String>,
+    /// Each module is checked once, so every importer sees the same type IDs
+    pub(crate) checked_modules: HashMap<String, ModuleExports>,
     /// Pending trait constraints (with introduction span), partitioned at decl boundaries
     pub constraints: Vec<(TraitConstraint, Span)>,
     /// Constraints assumed in the current context (where-clauses, signatures)
@@ -61,38 +107,33 @@ pub struct TypeChecker {
     pub prelude: Option<TypeEnv>,
     /// Persists across REPL inputs, so re-entering a definition is an edit rather than shadowing
     pub(crate) names: ModuleNames,
+    pub(crate) type_names: ModuleNames,
     pub warnings: Vec<TypeWarning>,
 }
 
 impl TypeChecker {
     /// Create a new type checker.
     pub fn new() -> TypeChecker {
+        let mut registry = TypeRegistry::new();
+        let module = registry.add_module(None);
         let mut checker = TypeChecker {
             gen: TypeVarGen::new(),
             subst: Subst::new(),
-            registry: TypeRegistry::new(),
+            registry,
+            module,
+            prelude_module: None,
             loaded_modules: HashSet::new(),
+            checked_modules: HashMap::new(),
             constraints: Vec::new(),
             assumed_constraints: Vec::new(),
             field_obligations: Vec::new(),
             prelude: None,
             names: ModuleNames::default(),
+            type_names: ModuleNames::default(),
             warnings: Vec::new(),
         };
         checker.register_builtin_traits();
         checker
-    }
-
-    /// The prelude's definitions were recorded as defined while it was checked; from here on the prelude provides them
-    pub fn set_prelude(&mut self, prelude: TypeEnv) {
-        self.names = ModuleNames {
-            defined: HashMap::new(),
-            provided: prelude
-                .binding_names()
-                .map(|name| (name.to_string(), Provider::Prelude))
-                .collect(),
-        };
-        self.prelude = Some(prelude);
     }
 
     /// Auto-register internal traits like `Num` and `Concat`
@@ -210,54 +251,39 @@ impl TypeChecker {
             Expr::List { elements } => self.infer_list(elements, env, span),
 
             Expr::Record { name, fields } => {
-                let record_info = self.registry.get_record(&name.name).cloned();
-
-                if let Some(info) = record_info {
-                    if fields.len() != info.fields.len() {
-                        return Err(TypeError::record_field_count(
-                            &name.name,
-                            info.fields.len(),
-                            fields.len(),
-                            span,
-                        ));
-                    }
-                    let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
-                    let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
-                    for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
-                        param_subst.insert(*p, fresh.clone());
-                    }
-                    for field in fields {
-                        let field_ty = self.infer(&field.value, env)?;
-
-                        // Find the expected type for this field
-                        if let Some(expected) = info.fields.iter().find(|f| f.name == field.name.name) {
-                            let expected_ty = substitute_type(&expected.ty, &param_subst);
-                            // unify with expected type (expected first for correct error messages)
-                            unify_with_subst(&expected_ty, &field_ty, &mut self.subst, field.span)?;
-                        } else {
-                            return Err(TypeError::undefined_field(&name.name, &field.name.name, field.span));
-                        }
-                    }
-                    for expected in &info.fields {
-                        if !fields.iter().any(|f| f.name.name == expected.name) {
-                            return Err(TypeError::missing_field(&name.name, &expected.name, span));
-                        }
-                    }
-
-                    if fresh_params.is_empty() {
-                        Ok(Type::named(&name.name))
-                    } else {
-                        Ok(Type::named_with(&name.name, fresh_params))
-                    }
-                } else {
-                    // Fallback to structural typing if type not found, this handles cases where record type wasnt declared
-                    let mut field_types = Vec::new();
-                    for field in fields {
-                        let ty = self.infer(&field.value, env)?;
-                        field_types.push((field.name.name.clone(), ty));
-                    }
-                    Ok(Type::Record(name.name.clone(), field_types))
+                let (id, info) = self.record_named(name, env)?;
+                if fields.len() != info.fields.len() {
+                    return Err(TypeError::record_field_count(
+                        &name.name,
+                        info.fields.len(),
+                        fields.len(),
+                        span,
+                    ));
                 }
+                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
+                let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
+                for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
+                    param_subst.insert(*p, fresh.clone());
+                }
+                for field in fields {
+                    let field_ty = self.infer(&field.value, env)?;
+
+                    // Find the expected type for this field
+                    if let Some(expected) = info.fields.iter().find(|f| f.name == field.name.name) {
+                        let expected_ty = substitute_type(&expected.ty, &param_subst);
+                        // unify with expected type (expected first for correct error messages)
+                        unify_with_subst(&expected_ty, &field_ty, &mut self.subst, field.span)?;
+                    } else {
+                        return Err(TypeError::undefined_field(&name.name, &field.name.name, field.span));
+                    }
+                }
+                for expected in &info.fields {
+                    if !fields.iter().any(|f| f.name.name == expected.name) {
+                        return Err(TypeError::missing_field(&name.name, &expected.name, span));
+                    }
+                }
+
+                Ok(Type::Named(self.registry.type_ref(id), fresh_params))
             }
 
             Expr::RecordUpdate { base, updates } => {
@@ -265,21 +291,7 @@ impl TypeChecker {
 
                 // Base must be a record type
                 match self.subst.apply(&base_ty) {
-                    Type::Record(name, mut fields) => {
-                        for update in updates {
-                            let update_ty = self.infer(&update.value, env)?;
-                            let field_name = &update.name.name;
-
-                            if let Some((_, ty)) = fields.iter_mut().find(|(n, _)| n == field_name) {
-                                unify_with_subst(ty, &update_ty, &mut self.subst, update.span)?;
-                                *ty = update_ty;
-                            } else {
-                                return Err(TypeError::undefined_field(&name, field_name, update.span));
-                            }
-                        }
-                        Ok(Type::Record(name, fields))
-                    }
-                    Type::Named(name, args) => match self.registry.get_record(&name).cloned() {
+                    Type::Named(name, args) => match self.registry.get_record(name.id).cloned() {
                         Some(info) => {
                             let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
                             if args.len() == info.params.len() {
@@ -299,7 +311,11 @@ impl TypeChecker {
                                         unify_with_subst(&field_ty, &update_ty, &mut self.subst, update.span)?;
                                     }
                                     None => {
-                                        return Err(TypeError::undefined_field(&name, &update.name.name, update.span))
+                                        return Err(TypeError::undefined_field(
+                                            &name.name,
+                                            &update.name.name,
+                                            update.span,
+                                        ))
                                     }
                                 }
                             }
@@ -397,7 +413,7 @@ impl TypeChecker {
 
         if let Some(ann) = ty_ann {
             let mut scope = HashMap::new();
-            let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope));
+            let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?;
             unify_with_subst(&ann_ty, &value_ty, &mut self.subst, value.span)
                 .map_err(|e| crate::add_expected_span(e, ann.span))?;
         }
@@ -469,7 +485,11 @@ impl TypeChecker {
         }
         let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern.node).collect();
         let resolved_ty = self.subst.apply(&scrutinee_ty);
-        exhaustiveness::check_exhaustiveness(&resolved_ty, &patterns, &self.registry, scrutinee.span)?;
+        let scope = ConstructorScope {
+            registry: &self.registry,
+            env,
+        };
+        exhaustiveness::check_exhaustiveness(&resolved_ty, &patterns, scope, scrutinee.span)?;
 
         Ok(result_ty.unwrap_or_else(|| self.gen.fresh_type()))
     }
@@ -487,7 +507,7 @@ impl TypeChecker {
 
         for param in params {
             let ty = if let Some(ann) = &param.ty {
-                self.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))
+                self.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?
             } else {
                 self.gen.fresh_type()
             };
@@ -503,7 +523,7 @@ impl TypeChecker {
         let body_ty = self.infer(body, &body_env)?;
 
         if let Some(ann) = return_ty {
-            let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope));
+            let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
             unify_with_subst(&ann_ty, &body_ty, &mut self.subst, body.span)
                 .map_err(|e| crate::add_expected_span(e, ann.span))?;
         }
@@ -598,14 +618,6 @@ impl TypeChecker {
 
     fn lookup_field(&mut self, resolved: Type, field: &str, span: Span) -> TypeResult<Type> {
         match resolved {
-            Type::Record(name, fields) => {
-                for (field_name, field_ty) in &fields {
-                    if field_name == field {
-                        return Ok(field_ty.clone());
-                    }
-                }
-                Err(TypeError::undefined_field(&name, field, span))
-            }
             Type::Tuple(elems) => {
                 if let Ok(idx) = field.parse::<usize>() {
                     if idx < elems.len() {
@@ -614,7 +626,7 @@ impl TypeChecker {
                 }
                 Err(TypeError::undefined_field("tuple", field, span))
             }
-            Type::Named(name, args) => match self.registry.get_record(&name).cloned() {
+            Type::Named(name, args) => match self.registry.get_record(name.id).cloned() {
                 Some(info) => {
                     let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
                     if args.len() == info.params.len() {
@@ -628,7 +640,7 @@ impl TypeChecker {
                     }
                     match info.fields.iter().find(|f| f.name == field) {
                         Some(f) => Ok(substitute_type(&f.ty, &param_subst)),
-                        None => Err(TypeError::undefined_field(&name, field, span)),
+                        None => Err(TypeError::undefined_field(&name.name, field, span)),
                     }
                 }
                 None => Err(TypeError::not_a_record(Type::Named(name, args), span)),
@@ -694,7 +706,7 @@ impl TypeChecker {
                     let value_ty = self.infer(value, &current_env)?;
                     if let Some(ann) = ty {
                         let mut scope = HashMap::new();
-                        let ann_ty = self.type_expr_to_type_scoped(&ann.node, &current_env, Some(&mut scope));
+                        let ann_ty = self.type_expr_to_type_scoped(&ann.node, &current_env, Some(&mut scope))?;
                         unify_with_subst(&ann_ty, &value_ty, &mut self.subst, value.span)
                             .map_err(|e| crate::add_expected_span(e, ann.span))?;
                     }
@@ -873,51 +885,30 @@ impl TypeChecker {
             }
 
             Pattern::Record { name, fields } => {
-                // look up the record in the registry so each field pattern is
-                // checked against the actual declared field type
-                let record_info = self.registry.get_record(&name.name).cloned();
-                if let Some(info) = record_info {
-                    // allocate fresh vars for the record's type parameters and
-                    // build a substitution to instantiate field types
-                    let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
-                    let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
-                    for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
-                        param_subst.insert(*p, fresh.clone());
-                    }
-
-                    // Unify the scrutinee with the named record type.
-                    let head_ty = if fresh_params.is_empty() {
-                        Type::named(&name.name)
-                    } else {
-                        Type::named_with(&name.name, fresh_params.clone())
-                    };
-                    unify_with_subst(&head_ty, &expected, &mut self.subst, span)?;
-
-                    for field in fields {
-                        let declared = info
-                            .fields
-                            .iter()
-                            .find(|f| f.name == field.name.name)
-                            .ok_or_else(|| TypeError::undefined_field(&name.name, &field.name.name, field.span))?;
-                        let field_ty = substitute_type(&declared.ty, &param_subst);
-                        if let Some(pat) = &field.pattern {
-                            self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
-                        } else {
-                            bindings.push((field.name.name.clone(), Scheme::mono(field_ty)));
-                        }
-                    }
-                    Ok(())
-                } else {
-                    for field in fields {
-                        let field_ty = self.gen.fresh_type();
-                        if let Some(pat) = &field.pattern {
-                            self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
-                        } else {
-                            bindings.push((field.name.name.clone(), Scheme::mono(field_ty)));
-                        }
-                    }
-                    Ok(())
+                let (id, info) = self.record_named(name, env)?;
+                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
+                let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
+                for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
+                    param_subst.insert(*p, fresh.clone());
                 }
+
+                let head_ty = Type::Named(self.registry.type_ref(id), fresh_params);
+                unify_with_subst(&head_ty, &expected, &mut self.subst, span)?;
+
+                for field in fields {
+                    let declared = info
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field.name.name)
+                        .ok_or_else(|| TypeError::undefined_field(&name.name, &field.name.name, field.span))?;
+                    let field_ty = substitute_type(&declared.ty, &param_subst);
+                    if let Some(pat) = &field.pattern {
+                        self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
+                    } else {
+                        bindings.push((field.name.name.clone(), Scheme::mono(field_ty)));
+                    }
+                }
+                Ok(())
             }
 
             Pattern::Or { left, right } => {
@@ -1007,22 +998,49 @@ impl TypeChecker {
         ty
     }
 
-    /// If `name` is a registered alias, expand it by substituting `args` for the
-    /// alias's type parameters. If no args are supplied, fresh type vars are used.
-    fn expand_alias_if_present(&mut self, name: &str, args: &[Type]) -> Option<Type> {
-        let info = self.registry.get_alias(name)?.clone();
-        let mapping: HashMap<TypeVar, Type> = if args.is_empty() {
-            // No args supplied: instantiate with fresh type vars.
-            info.params.iter().map(|&v| (v, self.gen.fresh_type())).collect()
-        } else if args.len() == info.params.len() {
-            info.params.iter().copied().zip(args.iter().cloned()).collect()
+    /// A declared type applied to `args`, or to fresh type vars when none are written; an alias expands
+    fn named_type(&mut self, id: TypeId, args: Vec<Type>, ident: &Ident) -> TypeResult<Type> {
+        let def = self.registry.type_def(id);
+        let args = if args.is_empty() {
+            (0..def.params).map(|_| self.gen.fresh_type()).collect()
+        } else if args.len() == def.params {
+            args
         } else {
-            return None;
+            return Err(TypeError::arity_mismatch(
+                &ident.name,
+                def.params,
+                args.len(),
+                ident.span,
+            ));
         };
-        Some(substitute_type(&info.body, &mapping))
+        Ok(match &def.kind {
+            TypeKind::Alias(info) => substitute_type(&info.body, &info.params.iter().copied().zip(args).collect()),
+            _ => Type::Named(self.registry.type_ref(id), args),
+        })
     }
 
-    pub fn type_expr_to_type(&mut self, ty_expr: &TypeExpr, env: &TypeEnv) -> Type {
+    fn record_named(&self, name: &Ident, env: &TypeEnv) -> TypeResult<(TypeId, RecordInfo)> {
+        let id = env
+            .types
+            .get(&name.name)
+            .copied()
+            .ok_or_else(|| Self::unknown_type(name, env))?;
+        match self.registry.get_record(id) {
+            Some(info) => Ok((id, info.clone())),
+            None => Err(TypeError::not_a_record(
+                Type::Named(self.registry.type_ref(id), vec![]),
+                name.span,
+            )),
+        }
+    }
+
+    fn unknown_type(ident: &Ident, env: &TypeEnv) -> TypeError {
+        let primitives = Type::PRIMITIVES.iter().map(|(name, _)| *name);
+        let suggestion = did_you_mean(&ident.name, env.types.keys().map(String::as_str).chain(primitives));
+        TypeError::undefined_type(&ident.name, ident.span, suggestion)
+    }
+
+    pub fn type_expr_to_type(&mut self, ty_expr: &TypeExpr, env: &TypeEnv) -> TypeResult<Type> {
         self.type_expr_to_type_scoped(ty_expr, env, None)
     }
 
@@ -1031,68 +1049,48 @@ impl TypeChecker {
         ty_expr: &TypeExpr,
         env: &TypeEnv,
         mut scope: Option<&mut HashMap<String, Type>>,
-    ) -> Type {
-        match ty_expr {
+    ) -> TypeResult<Type> {
+        Ok(match ty_expr {
             TypeExpr::Named(ident) => {
                 let name = &ident.name;
-                match Type::primitive(name) {
-                    Some(primitive) => primitive,
-                    None => {
-                        if let Some(expanded) = self.expand_alias_if_present(name, &[]) {
-                            expanded
-                        } else if self.registry.is_sum_type(name) || self.registry.is_record_type(name) {
-                            // Registered user-defined type. Construct the named type directly,
-                            // even if a constructor of the same name exists in `env`.
-                            Type::Named(name.clone(), vec![])
-                        } else if let Some(scheme) = env.get(name).cloned() {
-                            self.instantiate(&scheme, ident.span)
-                        } else if let Some(ref mut sc) = scope {
-                            // If we have a scope and name looks like a type variable use consistent type variables
-                            if Self::looks_like_type_var(name) {
-                                if let Some(ty) = sc.get(name) {
-                                    ty.clone()
-                                } else {
-                                    let fresh = self.gen.fresh_type();
-                                    sc.insert(name.clone(), fresh.clone());
-                                    fresh
-                                }
-                            } else {
-                                // Unknown type, create a named type (for forward references)
-                                Type::Named(name.clone(), vec![])
-                            }
-                        } else {
-                            // No scope, just create a named type
-                            Type::Named(name.clone(), vec![])
-                        }
-                    }
+                if let Some(primitive) = Type::primitive(name) {
+                    primitive
+                } else if let Some(ty) = scope.as_ref().and_then(|sc| sc.get(name)) {
+                    ty.clone()
+                } else if let Some(id) = env.types.get(name).copied() {
+                    self.named_type(id, vec![], ident)?
+                } else if let (Some(sc), true) = (scope, Self::looks_like_type_var(name)) {
+                    let fresh = self.gen.fresh_type();
+                    sc.insert(name.clone(), fresh.clone());
+                    fresh
+                } else {
+                    return Err(Self::unknown_type(ident, env));
                 }
             }
             TypeExpr::Apply { base, args } => {
-                let name = &base.name;
+                let Some(id) = env.types.get(&base.name).copied() else {
+                    return Err(Self::unknown_type(base, env));
+                };
                 let mut type_args = Vec::new();
                 for a in args {
-                    type_args.push(self.type_expr_to_type_scoped(&a.node, env, scope.as_deref_mut()));
+                    type_args.push(self.type_expr_to_type_scoped(&a.node, env, scope.as_deref_mut())?);
                 }
-                if let Some(expanded) = self.expand_alias_if_present(name, &type_args) {
-                    expanded
-                } else {
-                    Type::Named(name.clone(), type_args)
-                }
+                self.named_type(id, type_args, base)?
             }
             TypeExpr::Function { param, result } => {
-                let param_ty = self.type_expr_to_type_scoped(&param.node, env, scope.as_deref_mut());
-                let result_ty = self.type_expr_to_type_scoped(&result.node, env, scope.as_deref_mut());
+                let param_ty = self.type_expr_to_type_scoped(&param.node, env, scope.as_deref_mut())?;
+                let result_ty = self.type_expr_to_type_scoped(&result.node, env, scope.as_deref_mut())?;
                 Type::fun(param_ty, result_ty)
             }
             TypeExpr::Tuple { elements } => {
                 let mut tys = Vec::new();
                 for e in elements {
-                    tys.push(self.type_expr_to_type_scoped(&e.node, env, scope.as_deref_mut()));
+                    tys.push(self.type_expr_to_type_scoped(&e.node, env, scope.as_deref_mut())?);
                 }
                 Type::Tuple(tys)
             }
             TypeExpr::List { element } => {
-                Type::list(self.type_expr_to_type_scoped(&element.node, env, scope.as_deref_mut()))
+                Type::list(self.type_expr_to_type_scoped(&element.node, env, scope.as_deref_mut())?)
             }
             TypeExpr::Unit => Type::Unit,
             TypeExpr::Var(ident) => {
@@ -1109,7 +1107,7 @@ impl TypeChecker {
                     self.gen.fresh_type()
                 }
             }
-        }
+        })
     }
 
     fn looks_like_type_var(name: &str) -> bool {
@@ -1160,6 +1158,7 @@ fn callee_name(callee: &Spanned<Expr>) -> String {
 mod tests {
     use super::*;
     use ivy_syntax::decl::Decl;
+    use ivy_syntax::Builtin;
     use ivy_syntax::Spanned;
 
     fn check(code: &str) -> TypeResult<Type> {
@@ -1249,7 +1248,7 @@ mod tests {
         let program = ivy_parse::parse(code).expect("parse failed");
         let mut checker = TypeChecker::new();
         let mut loader = ivy_parse::ModuleLoader::new(vec![]);
-        crate::type_check_module(&program, &mut checker, &mut loader).map(|_| ())
+        crate::type_check_module(&program, &mut checker, &mut loader, "M").map(|_| ())
     }
 
     #[test]
@@ -1581,8 +1580,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         let mut env = TypeEnv::with_builtins();
         let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
-        crate::check_program_with_env(&prelude, &mut checker, &mut env, &mut loader).unwrap();
-        checker.set_prelude(env.clone());
+        crate::check_prelude(&prelude, &mut checker, &mut env, &mut loader).unwrap();
         (checker, env, loader)
     }
 
@@ -1590,6 +1588,22 @@ mod tests {
         let (mut checker, mut env, mut loader) = with_prelude();
         let program = ivy_parse::parse(code).expect("parse failed");
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+    }
+
+    #[test]
+    fn every_builtin_has_a_scheme_with_its_arity() {
+        let (_, env, _) = with_prelude();
+        for &builtin in Builtin::ALL {
+            for name in builtin.names() {
+                let scheme = env.get(name).unwrap_or_else(|| panic!("`{name}` has no type"));
+                assert_eq!(
+                    arity_of(&scheme.ty).unwrap_or(0),
+                    builtin.arity(),
+                    "`{name}`: {}",
+                    builtin.signature()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1619,6 +1633,10 @@ mod tests {
                 vec![("head", "the prelude"), ("map", "the prelude")],
             ),
             ("type Maybe<a> = | None | Just(a);", vec![("None", "the prelude")]),
+            (
+                "type Wrapper = | Option(Int) | Result;\ntype Some = { value: Int };",
+                vec![],
+            ),
         ];
         for (code, expected) in inputs {
             let program = ivy_parse::parse(code).expect("parse failed");
@@ -1682,7 +1700,7 @@ mod tests {
             crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
         }
         let helpers = ivy_parse::parse("module Helpers;\npub type Color = | Red | Blue;").expect("parse failed");
-        crate::type_check_module(&helpers, &mut checker, &mut loader).unwrap();
+        crate::type_check_module(&helpers, &mut checker, &mut loader, "Helpers").unwrap();
         let suit = ivy_parse::parse("type Suit = | Red | Black;").expect("parse failed");
         let across_inputs = crate::check_program_with_env(&suit, &mut checker, &mut env, &mut loader);
         assert_eq!(duplicate(across_inputs), Some(("Red".into(), "Light".into(), None)));
@@ -1697,6 +1715,129 @@ mod tests {
             ivy_parse::parse("module Sums;\npub fn total(xs: [Int]): Int => foldl(fn (a, b) => a + b, 0, xs);")
                 .expect("parse failed");
         let (mut checker, _, mut loader) = with_prelude();
-        assert!(crate::type_check_module(&module, &mut checker, &mut loader).is_ok());
+        assert!(crate::type_check_module(&module, &mut checker, &mut loader, "Sums").is_ok());
+    }
+
+    #[test]
+    fn test_modules_own_their_types() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let modules = [
+            (
+                "A",
+                "module A;\npub type Point = { x: Int };\npub fn origin(): Point => Point { x: 0 };\n\
+                 pub fn horizontal(point: Point): Int => point.x;\npub fn size(): Int => 1;",
+            ),
+            (
+                "B",
+                "module B;\npub type Point = { name: String };\npub fn label(point: Point): String => point.name;\n\
+                 pub fn size(): Int => 2;",
+            ),
+        ];
+        for (name, code) in modules {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            let exports = crate::type_check_module(&program, &mut checker, &mut loader, name).unwrap();
+            checker.checked_modules.insert(name.to_string(), exports);
+        }
+        let inputs = [
+            ("import A;\nlet column: Int = A.horizontal(A.origin());", Ok(())),
+            (
+                "import A;\nimport B;\nlet name = B.label(A.origin());",
+                Err("type mismatch: expected B.Point, found A.Point".to_string()),
+            ),
+            (
+                "from A import Point, size;\nfrom B import Point, size;\nfn describe(point: Point): String => B.label(point);",
+                Ok(()),
+            ),
+        ];
+        for (code, expected) in inputs {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
+            assert_eq!(result.map_err(|error| error.to_string()), expected, "{code}");
+        }
+        let shadowed: Vec<(&str, String)> = checker
+            .warnings
+            .iter()
+            .map(|warning| {
+                let TypeWarning::ShadowedName { name, provider, .. } = warning else {
+                    panic!("unexpected {warning:?}");
+                };
+                (name.as_str(), provider.to_string())
+            })
+            .collect();
+        assert_eq!(shadowed, [("Point", "A".to_string()), ("size", "A".to_string())]);
+    }
+
+    #[test]
+    fn test_constructor_stays_in_its_module() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let program = ivy_parse::parse(
+            "type Maybe<a> = | None | Just(a);\nimport List;\nlet last: Option<Int> = List.last([1]);",
+        )
+        .expect("parse failed");
+        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
+        let module = ivy_parse::parse(
+            "module Options;\npub fn orZero(option: Option<Int>): Int => match option with | None -> 0 | Some(number) -> number end;",
+        )
+        .expect("parse failed");
+        assert!(crate::type_check_module(&module, &mut checker, &mut loader, "Options").is_ok());
+    }
+
+    #[test]
+    fn test_type_names_resolve() {
+        use miette::Diagnostic;
+        let cases = [
+            (
+                "type Point = { x: Int };\nfn describe(point: Pont): Int => 0;",
+                Err(("undefined type: Pont".to_string(), Some("did you mean `Point`?".to_string()))),
+            ),
+            (
+                "type Shape = | Dot(Coord);\ntype Coord = (Lat, Lat);\ntype Lat = Float;\nlet dot: Shape = Dot((1.0, 2.0));",
+                Ok(()),
+            ),
+            (
+                "type Tree = | Leaf | Node(Forest);\ntype Forest = [Tree];\nlet tree = Node([Leaf]);",
+                Ok(()),
+            ),
+            (
+                "type Chain = [Link];\ntype Link = (Chain, Int);",
+                Err((
+                    "cyclic type alias: Chain".to_string(),
+                    Some("alias cycle: Chain -> Link -> Chain".to_string()),
+                )),
+            ),
+            (
+                "let pair: Option<Int, Int> = None;",
+                Err(("Option expects 1 argument, but 2 were provided".to_string(), None)),
+            ),
+            ("let some: Option = Some(1);", Ok(())),
+            (
+                "let point = Point { x: 1 };",
+                Err(("undefined type: Point".to_string(), None)),
+            ),
+            (
+                "type Pair = (Int, Int);\ntype Pair = | Pair(Int);",
+                Err(("duplicate definition: Pair".to_string(), None)),
+            ),
+        ];
+        for (code, expected) in cases {
+            let result = check_with_prelude(code)
+                .map_err(|error| (error.to_string(), error.help().map(|help| help.to_string())));
+            assert_eq!(result, expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_redeclared_type_forgets_its_constructors() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let inputs = [
+            ("type Light = | Red | Green;", true),
+            ("type Light = { level: Int };", true),
+            ("let level = match Red with | Red -> 1 end;", false),
+        ];
+        for (code, checks) in inputs {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
+            assert_eq!(result.is_ok(), checks, "{code}: {result:?}");
+        }
     }
 }

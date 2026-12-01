@@ -1,7 +1,8 @@
-use ivy_syntax::decl::{Decl, FnBody};
+use ivy_syntax::decl::{Decl, FnBody, TypeBody};
 use ivy_syntax::expr::Expr;
 use ivy_syntax::pattern::collect_pattern_idents;
-use ivy_syntax::Spanned;
+use ivy_syntax::types::TypeExpr;
+use ivy_syntax::{Ident, Spanned};
 use std::collections::{HashMap, HashSet};
 
 fn expr_refs(expr: &Expr, out: &mut HashSet<String>) {
@@ -149,6 +150,69 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Vec
             indices
         })
         .collect()
+}
+
+fn type_expr_refs<'a>(ty: &'a TypeExpr, out: &mut HashSet<&'a str>) {
+    match ty {
+        TypeExpr::Named(ident) => {
+            out.insert(&ident.name);
+        }
+        TypeExpr::Apply { base, args } => {
+            out.insert(&base.name);
+            args.iter().for_each(|arg| type_expr_refs(&arg.node, out));
+        }
+        TypeExpr::Function { param, result } => {
+            type_expr_refs(&param.node, out);
+            type_expr_refs(&result.node, out);
+        }
+        TypeExpr::Tuple { elements } => elements.iter().for_each(|e| type_expr_refs(&e.node, out)),
+        TypeExpr::List { element } => type_expr_refs(&element.node, out),
+        TypeExpr::Var(_) | TypeExpr::Unit => {}
+    }
+}
+
+pub type TypeDecl<'a> = (&'a Ident, &'a [Ident], &'a TypeBody);
+
+pub fn order_type_decls(decls: &[Spanned<Decl>]) -> Result<Vec<TypeDecl<'_>>, Vec<&Ident>> {
+    let types: Vec<TypeDecl> = decls
+        .iter()
+        .filter_map(|decl| match &decl.node {
+            Decl::Type { name, params, body, .. } => Some((name, params.as_slice(), body)),
+            _ => None,
+        })
+        .collect();
+    let alias_node: HashMap<&str, usize> = types
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, body))| matches!(body, TypeBody::Alias(_)))
+        .map(|(node, (name, _, _))| (name.name.as_str(), node))
+        .collect();
+    let adj: Vec<Vec<usize>> = types
+        .iter()
+        .map(|(_, _, body)| {
+            let mut refs = HashSet::new();
+            match body {
+                TypeBody::Sum(variants) => variants
+                    .iter()
+                    .flat_map(|v| &v.fields)
+                    .for_each(|field| type_expr_refs(&field.node, &mut refs)),
+                TypeBody::Record(fields) => fields.iter().for_each(|f| type_expr_refs(&f.ty.node, &mut refs)),
+                TypeBody::Alias(ty) => type_expr_refs(&ty.node, &mut refs),
+            }
+            let mut targets: Vec<usize> = refs.iter().filter_map(|name| alias_node.get(name).copied()).collect();
+            targets.sort_unstable();
+            targets
+        })
+        .collect();
+
+    let mut order = Vec::with_capacity(types.len());
+    for comp in tarjan_scc(types.len(), &adj) {
+        if comp.len() > 1 || adj[comp[0]].contains(&comp[0]) {
+            return Err(comp.into_iter().rev().map(|node| types[node].0).collect());
+        }
+        order.push(types[comp[0]]);
+    }
+    Ok(order)
 }
 
 /// Tarjan's SCC algorithm: https://en.wikipedia.org/wiki/Tarjan's_strongly_connected_components_algorithm

@@ -2,9 +2,8 @@ use ivy_syntax::lit::Literal;
 use ivy_syntax::pattern::Pattern;
 use ivy_syntax::{Span, Spanned};
 
-use super::matrix::{missing_patterns, row_count, rows, MAX_ROWS};
+use super::matrix::{missing_patterns, row_count, rows, ConstructorScope, MAX_ROWS};
 use crate::error::{TypeError, TypeResult};
-use crate::registry::TypeRegistry;
 use crate::types::Type;
 
 const MAX_SHOWN: usize = 3;
@@ -12,10 +11,10 @@ const MAX_SHOWN: usize = 3;
 pub(crate) fn check_exhaustiveness(
     scrutinee_ty: &Type,
     patterns: &[&Pattern],
-    registry: &TypeRegistry,
+    scope: ConstructorScope,
     span: Span,
 ) -> TypeResult<()> {
-    let missing = find_missing_patterns(scrutinee_ty, patterns, registry);
+    let missing = find_missing_patterns(scrutinee_ty, patterns, scope);
 
     if !missing.is_empty() {
         return Err(TypeError::NonExhaustive { missing, span });
@@ -24,16 +23,7 @@ pub(crate) fn check_exhaustiveness(
     Ok(())
 }
 
-fn find_missing_patterns(ty: &Type, patterns: &[&Pattern], registry: &TypeRegistry) -> Vec<String> {
-    // records aren't modeled by the matrix engine (a record pattern reads as a wildcard there).
-    // handle the single-constructor type directly
-    if let Type::Record(name, _) = ty {
-        return if patterns.iter().any(|p| matches_record(p, name)) {
-            vec![]
-        } else {
-            vec![format!("{} {{ ... }}", name)]
-        };
-    }
+fn find_missing_patterns(ty: &Type, patterns: &[&Pattern], scope: ConstructorScope) -> Vec<String> {
     if matches!(ty, Type::Var(_) | Type::Fun(_, _)) {
         return vec![];
     }
@@ -43,22 +33,12 @@ fn find_missing_patterns(ty: &Type, patterns: &[&Pattern], registry: &TypeRegist
     }
     let matrix: Vec<Vec<Pattern>> = patterns.iter().copied().flat_map(|p| rows(&[p])).collect();
 
-    let witnesses = missing_patterns(&matrix, 1, MAX_SHOWN + 1, registry);
+    let witnesses = missing_patterns(&matrix, 1, MAX_SHOWN + 1, scope);
     let mut missing: Vec<String> = witnesses.iter().take(MAX_SHOWN).map(|w| describe(&w[0])).collect();
     if witnesses.len() > MAX_SHOWN {
         missing.push("...".to_string());
     }
     missing
-}
-
-fn matches_record(pattern: &Pattern, record_name: &str) -> bool {
-    match pattern {
-        Pattern::Record { name, .. } => name.name == record_name,
-        Pattern::Or { left, right } => {
-            matches_record(&left.node, record_name) || matches_record(&right.node, record_name)
-        }
-        _ => false,
-    }
 }
 
 fn describe(pattern: &Pattern) -> String {
@@ -92,111 +72,7 @@ fn describe_all(elements: &[Spanned<Pattern>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ivy_syntax::ast::Ident;
-
-    fn span() -> Span {
-        Span::new(0, 0)
-    }
-
-    fn ident(name: &str) -> Ident {
-        Ident::new(name.to_string(), span())
-    }
-
-    #[test]
-    fn test_wildcard_is_exhaustive() {
-        let registry = TypeRegistry::with_option();
-        let ty = Type::named_with("Option", vec![Type::Int]);
-        let patterns: Vec<&Pattern> = vec![&Pattern::Wildcard];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert!(missing.is_empty());
-    }
-
-    #[test]
-    fn test_missing_none() {
-        let registry = TypeRegistry::with_option();
-        let ty = Type::named_with("Option", vec![Type::Int]);
-
-        let some_pattern = Pattern::Constructor {
-            name: ident("Some"),
-            args: vec![ivy_syntax::Spanned {
-                node: Pattern::Wildcard,
-                span: span(),
-            }],
-        };
-        let patterns: Vec<&Pattern> = vec![&some_pattern];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert_eq!(missing, vec!["None"]);
-    }
-
-    #[test]
-    fn test_option_exhaustive() {
-        let registry = TypeRegistry::with_option();
-        let ty = Type::named_with("Option", vec![Type::Int]);
-
-        let some_pattern = Pattern::Constructor {
-            name: ident("Some"),
-            args: vec![ivy_syntax::Spanned {
-                node: Pattern::Wildcard,
-                span: span(),
-            }],
-        };
-        let none_pattern = Pattern::Constructor {
-            name: ident("None"),
-            args: vec![],
-        };
-        let patterns: Vec<&Pattern> = vec![&some_pattern, &none_pattern];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert!(missing.is_empty());
-    }
-
-    #[test]
-    fn test_bool_missing_false() {
-        let registry = TypeRegistry::new();
-        let ty = Type::Bool;
-
-        let true_pattern = Pattern::Lit(Literal::Bool(true));
-        let patterns: Vec<&Pattern> = vec![&true_pattern];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert_eq!(missing, vec!["false"]);
-    }
-
-    #[test]
-    fn test_bool_exhaustive() {
-        let registry = TypeRegistry::new();
-        let ty = Type::Bool;
-
-        let true_pattern = Pattern::Lit(Literal::Bool(true));
-        let false_pattern = Pattern::Lit(Literal::Bool(false));
-        let patterns: Vec<&Pattern> = vec![&true_pattern, &false_pattern];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert!(missing.is_empty());
-    }
-
-    #[test]
-    fn test_list_missing_empty() {
-        let registry = TypeRegistry::new();
-        let ty = Type::list(Type::Int);
-
-        let cons_pattern = Pattern::Cons {
-            head: Box::new(ivy_syntax::Spanned {
-                node: Pattern::Wildcard,
-                span: span(),
-            }),
-            tail: Box::new(ivy_syntax::Spanned {
-                node: Pattern::Wildcard,
-                span: span(),
-            }),
-        };
-        let patterns: Vec<&Pattern> = vec![&cons_pattern];
-
-        let missing = find_missing_patterns(&ty, &patterns, &registry);
-        assert_eq!(missing, vec!["[]"]);
-    }
+    use crate::patterns::with_option;
 
     fn missing_for_arms(ty: &Type, arms: &str) -> Vec<String> {
         let program = ivy_parse::parse(&format!("let r = match x with {arms} end;")).expect("parse failed");
@@ -207,7 +83,29 @@ mod tests {
             panic!("expected a match");
         };
         let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern.node).collect();
-        find_missing_patterns(ty, &patterns, &TypeRegistry::with_option())
+        let (registry, env) = with_option();
+        let scope = ConstructorScope {
+            registry: &registry,
+            env: &env,
+        };
+        find_missing_patterns(ty, &patterns, scope)
+    }
+
+    #[test]
+    fn test_option_cases() {
+        let (_, env) = with_option();
+        let option = &env.get("None").expect("None is defined").ty;
+        assert!(missing_for_arms(option, "| _ -> 0").is_empty());
+        assert_eq!(missing_for_arms(option, "| Some(_) -> 1"), vec!["None"]);
+        assert!(missing_for_arms(option, "| Some(_) -> 1 | None -> 0").is_empty());
+        assert_eq!(missing_for_arms(option, "| Some(1) -> 1 | None -> 0"), vec!["Some(_)"]);
+    }
+
+    #[test]
+    fn test_bool_and_list_cases() {
+        assert_eq!(missing_for_arms(&Type::Bool, "| true -> 1"), vec!["false"]);
+        assert!(missing_for_arms(&Type::Bool, "| true -> 1 | false -> 0").is_empty());
+        assert_eq!(missing_for_arms(&Type::list(Type::Int), "| [_ | _] -> 1"), vec!["[]"]);
     }
 
     #[test]
@@ -231,12 +129,6 @@ mod tests {
                 "..."
             ]
         );
-    }
-
-    #[test]
-    fn test_nested_constructor_case_is_missing() {
-        let ty = Type::named_with("Option", vec![Type::Int]);
-        assert_eq!(missing_for_arms(&ty, "| Some(1) -> 1 | None -> 0"), vec!["Some(_)"]);
     }
 
     #[test]

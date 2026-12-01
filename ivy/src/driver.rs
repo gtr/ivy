@@ -8,7 +8,7 @@ use miette::{Diagnostic, NamedSource, Report};
 use ivy_eval::{EvalError, Interpreter};
 use ivy_parse::ParseError;
 use ivy_syntax::{hints, Program};
-use ivy_types::{unreachable_clause_warnings, TypeChecker, TypeError};
+use ivy_types::{unreachable_clause_warnings, TypeChecker, TypeEnv, TypeError};
 
 pub(crate) const GREEN: &str = "\x1b[32m";
 pub(crate) const BLUE: &str = "\x1b[36m";
@@ -29,11 +29,11 @@ pub(crate) fn print_eval_error(error: EvalError, source: &str, filename: &str) {
     report(error, source, filename);
 }
 
-pub(crate) fn print_warnings(program: &Program, checker: &TypeChecker, source: &str, filename: &str) {
+pub(crate) fn print_warnings(program: &Program, checker: &TypeChecker, env: &TypeEnv, source: &str, filename: &str) {
     for warning in checker.warnings.iter().cloned() {
         report(warning, source, filename);
     }
-    for warning in unreachable_clause_warnings(&program.declarations, &checker.registry) {
+    for warning in unreachable_clause_warnings(&program.declarations, &checker.registry, env) {
         report(warning, source, filename);
     }
 }
@@ -70,7 +70,7 @@ fn check_file(path: &str, source: &str, no_prelude: bool) {
 
             match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
                 Ok(()) => {
-                    print_warnings(&program, &type_checker, source, path);
+                    print_warnings(&program, &type_checker, &type_env, source, path);
                     println!("{}OK{}: {} type checks successfully", GREEN, RESET, path);
                 }
                 Err(e) => {
@@ -116,7 +116,7 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
 
                 match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
                     Ok(()) => {
-                        print_warnings(&program, &type_checker, &source, path);
+                        print_warnings(&program, &type_checker, &type_env, &source, path);
                         match interp.eval_program_with_loader(&program, &mut loader) {
                             Ok(_) => {}
                             Err(e) => {
@@ -179,10 +179,9 @@ pub(crate) fn load_prelude(
     };
     match ivy_parse::parse(&source) {
         Ok(program) => {
-            if let Err(error) = ivy_types::check_program_with_env(&program, type_checker, type_env, loader) {
+            if let Err(error) = ivy_types::check_prelude(&program, type_checker, type_env, loader) {
                 print_type_error(error, &source, &filename);
             }
-            type_checker.set_prelude(type_env.clone());
             interp.load_prelude(&program);
         }
         Err(error) => print_parse_error(error, &source, &filename),

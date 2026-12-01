@@ -10,10 +10,11 @@ pub mod subst;
 pub mod suggest;
 pub mod types;
 pub mod unify;
-pub use env::{TypeEnv, TypeVarGen};
+use bindgroups::TypeDecl;
+pub use env::{ModuleExports, TypeEnv, TypeVarGen};
 pub use error::{Provider, TypeError, TypeErrorKind, TypeResult, TypeWarning};
-use infer::Definition;
 pub use infer::TypeChecker;
+use infer::{Definition, ModuleNames};
 use ivy_parse::ModuleLoader;
 use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, ImportKind, TraitItem, TypeBody, Variant};
 use ivy_syntax::hints;
@@ -21,11 +22,13 @@ use ivy_syntax::pattern::{collect_pattern_idents, Pattern};
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{collect_public_names, Ident, Program, Span, Spanned, SHOW_ALIAS, SHOW_METHOD};
 pub use patterns::unreachable_clause_warnings;
+use registry::TypeId;
 pub use registry::{ImplInfo, TraitInfo, TypeRegistry, VariantInfo};
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::sync::Arc;
 pub use subst::Subst;
-pub use types::{Scheme, TraitConstraint, Type, TypeVar};
+pub use types::{Scheme, TraitConstraint, Type, TypeRef, TypeVar};
 pub use unify::unify;
 
 /// Type check an entire program (without import support, use check_program_with_env for imports).
@@ -45,29 +48,45 @@ fn check_declarations(
 ) -> TypeResult<()> {
     let is_value = |d: &Decl| matches!(d, Decl::Fn(_) | Decl::Let { .. } | Decl::Impl { .. });
 
+    // Imports come first so that this module's own types, declared next, shadow imported ones
     for decl in decls {
-        if let Decl::Type {
-            name,
-            body: TypeBody::Sum(variants),
-            ..
-        } = &decl.node
-        {
+        if let Decl::Import { .. } = &decl.node {
+            check_decl(checker, decl, env, loader)?;
+        }
+    }
+    let type_decls = bindgroups::order_type_decls(decls).map_err(|cycle| TypeError::CyclicAlias {
+        name: cycle[0].name.clone(),
+        cycle: cycle.iter().chain(cycle.first()).map(|n| n.name.clone()).collect(),
+        span: cycle[0].span,
+    })?;
+    let type_ids = declare_types(checker, &type_decls, env)?;
+    if Some(checker.module) == checker.prelude_module {
+        env.insert_builtins(&checker.registry);
+    }
+    for (&(name, params, body), id) in type_decls.iter().zip(type_ids) {
+        if let TypeBody::Sum(variants) = body {
             check_constructor_names(checker, decls, name, variants)?;
         }
-        if !is_value(&decl.node) {
+        define_type(checker, id, params, body, env)?;
+    }
+
+    for decl in decls {
+        if !is_value(&decl.node) && !matches!(decl.node, Decl::Import { .. } | Decl::Type { .. }) {
             check_decl(checker, decl, env, loader)?;
         }
     }
 
     for decl in decls {
         match &decl.node {
-            Decl::Fn(fn_decl) => define_name(checker, &fn_decl.name, Definition::Value),
-            Decl::TypeSig { name, .. } => define_name(checker, name, Definition::Value),
+            Decl::Fn(fn_decl) => checker
+                .warnings
+                .extend(checker.names.define(&fn_decl.name, Definition::Value)),
+            Decl::TypeSig { name, .. } => checker.warnings.extend(checker.names.define(name, Definition::Value)),
             Decl::Let { pattern, .. } => {
                 let mut idents = Vec::new();
                 collect_pattern_idents(&pattern.node, &mut idents);
                 for ident in idents {
-                    define_name(checker, ident, Definition::Value);
+                    checker.warnings.extend(checker.names.define(ident, Definition::Value));
                 }
             }
             _ => {}
@@ -113,6 +132,35 @@ fn check_declarations(
     Ok(())
 }
 
+/// Give each type this module declares an ID before any body is checked, so bodies can refer to types declared after
+/// them; re-declaring a type of this module (in the REPL) edits it and keeps its ID
+fn declare_types(checker: &mut TypeChecker, type_decls: &[TypeDecl], env: &mut TypeEnv) -> TypeResult<Vec<TypeId>> {
+    let mut declared: HashMap<&str, Span> = HashMap::new();
+    let mut ids = Vec::with_capacity(type_decls.len());
+    for &(name, params, _) in type_decls {
+        if let Some(earlier_span) = declared.insert(&name.name, name.span) {
+            return Err(TypeError::DuplicateType {
+                name: name.name.clone(),
+                span: name.span,
+                earlier_span,
+            });
+        }
+        let id = match env.types.get(&name.name).copied() {
+            Some(id) if checker.registry.type_def(id).module == checker.module => {
+                checker.registry.redeclare_type(id, params.len());
+                id
+            }
+            _ => checker.registry.declare_type(&name.name, checker.module, params.len()),
+        };
+        env.types.insert(name.name.clone(), id);
+        checker
+            .warnings
+            .extend(checker.type_names.define(name, Definition::Type));
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 fn check_constructor_names(
     checker: &mut TypeChecker,
     decls: &[Spanned<Decl>],
@@ -150,22 +198,29 @@ fn check_constructor_names(
                 earlier_span,
             });
         }
-        define_name(checker, ctor, Definition::Constructor(type_name.name.clone()));
+        let definition = Definition::Constructor(type_name.name.clone());
+        checker.warnings.extend(checker.names.define(ctor, definition));
     }
     Ok(())
 }
 
-fn define_name(checker: &mut TypeChecker, ident: &Ident, definition: Definition) {
-    if checker.names.defined.insert(ident.name.clone(), definition).is_some() {
-        return;
-    }
-    if let Some(provider) = checker.names.provided.get(&ident.name) {
-        checker.warnings.push(TypeWarning::ShadowedName {
-            name: ident.name.clone(),
-            provider: provider.clone(),
-            span: ident.span,
-        });
-    }
+/// Check the prelude, which owns the types it declares, and make it the scope every later module starts from
+pub fn check_prelude(
+    program: &Program,
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    loader: &mut ModuleLoader,
+) -> TypeResult<()> {
+    let prelude = checker.registry.add_module(Some("Prelude".into()));
+    checker.prelude_module = Some(prelude);
+    let user_module = mem::replace(&mut checker.module, prelude);
+    let checked = check_program_with_env(program, checker, env, loader);
+    checker.module = user_module;
+    // The prelude's definitions were recorded as defined while it was checked; from here on the prelude provides them
+    checker.names = ModuleNames::provided_by_prelude(env.binding_names());
+    checker.type_names = ModuleNames::provided_by_prelude(env.types.keys().map(String::as_str));
+    checker.prelude = Some(env.clone());
+    checked
 }
 
 /// Type check a program with a given type environment and search paths for imports.
@@ -177,10 +232,10 @@ pub fn check_program_with_env(
 ) -> TypeResult<()> {
     checker.warnings.clear();
     // A rejected input leaves the session's names as they were
-    let names = checker.names.clone();
+    let names = (checker.names.clone(), checker.type_names.clone());
     let checked = check_declarations(checker, &program.declarations, env, loader);
     if checked.is_err() {
-        checker.names = names;
+        (checker.names, checker.type_names) = names;
     }
     checked.map_err(|error| with_import_hint(error, loader))
 }
@@ -219,7 +274,7 @@ fn check_decl(
     match &decl.node {
         Decl::TypeSig { name, ty, .. } => {
             let mut scope = HashMap::new();
-            let sig_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope));
+            let sig_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope))?;
             let final_ty = checker.finalize(&sig_ty);
             // Apply the substitution to the env so generalization sees solved
             // vars correctly (otherwise constraints would reference stale vars).
@@ -238,7 +293,7 @@ fn check_decl(
             let value_ty = checker.infer(value, env)?;
             if let Some(ann) = ty {
                 let mut scope = HashMap::new();
-                let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope));
+                let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?;
                 // unify(expected, found): annotation is the expected type; value is what we got.
                 // Span points at the value (the wrong thing); enrich with the annotation span.
                 unify::unify_with_subst(&ann_ty, &value_ty, &mut checker.subst, value.span)
@@ -276,10 +331,6 @@ fn check_decl(
             Ok(())
         }
         Decl::Fn(fn_decl) => check_fn_decl(checker, fn_decl, env),
-        Decl::Type { name, params, body, .. } => {
-            register_type_constructors(name, params, body, env, checker);
-            Ok(())
-        }
         Decl::Import { path, kind } => check_import(checker, env, loader, path, kind),
         Decl::Trait {
             name,
@@ -328,7 +379,7 @@ fn check_trait_decl(
             TraitItem::Signature { name: m_name, ty, .. } => {
                 let mut scope: HashMap<String, Type> = HashMap::new();
                 scope.insert(param_name.clone(), param_ty.clone());
-                let method_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope));
+                let method_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope))?;
                 let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
                 method_schemes.insert(m_name.name.clone(), scheme);
             }
@@ -336,12 +387,12 @@ fn check_trait_decl(
                 let mut scope: HashMap<String, Type> = HashMap::new();
                 scope.insert(param_name.clone(), param_ty.clone());
                 let mut method_ty = match &fn_decl.return_ty {
-                    Some(rt) => checker.type_expr_to_type_scoped(&rt.node, env, Some(&mut scope)),
+                    Some(rt) => checker.type_expr_to_type_scoped(&rt.node, env, Some(&mut scope))?,
                     None => checker.fresh_type(),
                 };
                 for param in fn_decl.params.iter().rev() {
                     let p_ty = match &param.ty {
-                        Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope)),
+                        Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?,
                         None => checker.fresh_type(),
                     };
                     method_ty = Type::fun(p_ty, method_ty);
@@ -386,7 +437,7 @@ fn check_impl_decl(
     };
 
     let mut head_scope: HashMap<String, Type> = HashMap::new();
-    let head = checker.type_expr_to_type_scoped(&for_type.node, env, Some(&mut head_scope));
+    let head = checker.type_expr_to_type_scoped(&for_type.node, env, Some(&mut head_scope))?;
 
     if matches!(head, Type::Var(_)) {
         return Err(TypeError::blanket_impl_unsupported(&trait_name.name, for_type.span));
@@ -394,7 +445,7 @@ fn check_impl_decl(
 
     let mut where_constraints = Vec::with_capacity(where_clause.len());
     for c in where_clause {
-        let arg_ty = checker.type_expr_to_type_scoped(&c.type_arg.node, env, Some(&mut head_scope));
+        let arg_ty = checker.type_expr_to_type_scoped(&c.type_arg.node, env, Some(&mut head_scope))?;
         if !checker.registry.is_trait(&c.trait_name.name) {
             return Err(TypeError::unknown_trait(&c.trait_name.name, c.trait_name.span));
         }
@@ -526,7 +577,7 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
 
     for param in &fn_decl.params {
         let ty = match &param.ty {
-            Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope)),
+            Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?,
             None => checker.fresh_type(),
         };
         let pattern_bindings = checker.infer_pattern(&param.pattern, &ty, env)?;
@@ -554,7 +605,7 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
     };
 
     if let Some(ann) = &fn_decl.return_ty {
-        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope));
+        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
         unify::unify_with_subst(&ann_ty, &body_ty, &mut checker.subst, fn_decl.span)?;
     }
 
@@ -737,9 +788,9 @@ fn check_import(
     let path_strings: Vec<String> = path.iter().map(|id| id.name.clone()).collect();
     let module_name = path_strings.join(".");
 
-    // Check if module already type-checked
-    if env.get_module(&module_name).is_some() {
-        return handle_import_kind(checker, env, &module_name, kind);
+    if let Some(exports) = checker.checked_modules.get(&module_name).cloned() {
+        env.insert_module(module_name.clone(), exports);
+        return handle_import_kind(checker, env, &module_name, kind, span);
     }
 
     // Check for circular import
@@ -765,7 +816,7 @@ fn check_import(
     // Mark as loading
     checker.loaded_modules.insert(module_name.clone());
 
-    let exports = match type_check_module(&module_program, checker, loader) {
+    let exports = match type_check_module(&module_program, checker, loader, &module_name) {
         Ok(e) => e,
         Err(e) => {
             checker.loaded_modules.remove(&module_name);
@@ -775,59 +826,67 @@ fn check_import(
     };
 
     checker.loaded_modules.remove(&module_name);
+    checker.checked_modules.insert(module_name.clone(), exports.clone());
     env.insert_module(module_name.clone(), exports);
 
-    handle_import_kind(checker, env, &module_name, kind)
+    handle_import_kind(checker, env, &module_name, kind, span)
 }
 
-fn provide_name(checker: &mut TypeChecker, name: &str, module: &str) {
-    let provider = Provider::Module(module.to_string());
-    // The import replaces this module's own definition, so defining the name again shadows it; re-importing the same
-    // name from the same module changes nothing
-    if checker.names.provided.insert(name.to_string(), provider.clone()) != Some(provider) {
-        checker.names.defined.remove(name);
+fn import_name(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    exports: &ModuleExports,
+    name: &str,
+    module: &str,
+    span: Span,
+) {
+    if let Some(scheme) = exports.values.get(name) {
+        checker.warnings.extend(checker.names.provide(name, module, span));
+        env.insert(name.to_string(), scheme.clone());
+    }
+    if let Some(&id) = exports.constructors.get(name) {
+        env.constructors.insert(name.to_string(), id);
+    }
+    if let Some(&id) = exports.types.get(name) {
+        checker.warnings.extend(checker.type_names.provide(name, module, span));
+        env.types.insert(name.to_string(), id);
     }
 }
 
-/// Handle the different import kinds after module is loaded.
 fn handle_import_kind(
     checker: &mut TypeChecker,
     env: &mut TypeEnv,
     module_name: &str,
     kind: &ImportKind,
+    span: Span,
 ) -> TypeResult<()> {
+    let Some(exports) = env.get_module(module_name).cloned() else {
+        return Ok(());
+    };
     match kind {
-        ImportKind::Qualified => Ok(()),
-        ImportKind::Alias(alias) => {
-            if let Some(exports) = env.get_module(module_name).cloned() {
-                env.insert_module(alias.name.clone(), exports);
-            }
-            Ok(())
-        }
+        ImportKind::Qualified => {}
+        ImportKind::Alias(alias) => env.insert_module(alias.name.clone(), exports),
         ImportKind::All => {
-            if let Some(module_exports) = env.get_module(module_name).cloned() {
-                for (name, scheme) in module_exports {
-                    provide_name(checker, &name, module_name);
-                    env.insert(name, scheme);
-                }
+            for name in exports.values.keys().chain(exports.types.keys()) {
+                import_name(checker, env, &exports, name, module_name, span);
             }
-            Ok(())
         }
         ImportKind::Items(items) => {
-            if let Some(module_exports) = env.get_module(module_name) {
-                let exports_to_add: Vec<_> = items
-                    .iter()
-                    .filter_map(|name| module_exports.get(&name.name).map(|s| (name.name.clone(), s.clone())))
-                    .collect();
-
-                for (name, scheme) in exports_to_add {
-                    provide_name(checker, &name, module_name);
-                    env.insert(name, scheme);
+            for item in items {
+                import_name(checker, env, &exports, &item.name, module_name, item.span);
+                let ctors: Vec<Arc<str>> = exports.types.get(&item.name).map_or(vec![], |&id| {
+                    let ctors = checker.registry.constructors_of(id).iter();
+                    ctors
+                        .map(|&ctor| checker.registry.constructor(ctor).name.clone())
+                        .collect()
+                });
+                for ctor in ctors {
+                    import_name(checker, env, &exports, &ctor, module_name, item.span);
                 }
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Type check a function declaration.
@@ -841,7 +900,7 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
 
     for param in &fn_decl.params {
         let ty = if let Some(ann) = &param.ty {
-            checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))
+            checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?
         } else {
             checker.fresh_type()
         };
@@ -885,7 +944,7 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     unify::unify_with_subst(&return_ty_placeholder, &body_ty, &mut checker.subst, fn_decl.name.span)?;
 
     if let Some(ann) = &fn_decl.return_ty {
-        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope));
+        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
         let body_span = match &fn_decl.body {
             FnBody::Expr(expr) => expr.span,
             FnBody::Guards(guards) => guards.first().map(|g| g.body.span).unwrap_or(fn_decl.span),
@@ -925,47 +984,54 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     Ok(())
 }
 
-/// Type check a module's program and collect the types of public exports.
-///
-/// Returns a map of export name -> type scheme for all public declarations.
 pub fn type_check_module(
     program: &Program,
     checker: &mut TypeChecker,
     loader: &mut ModuleLoader,
-) -> TypeResult<HashMap<String, Scheme>> {
+    module_name: &str,
+) -> TypeResult<ModuleExports> {
     let public_names = collect_public_names(&program.declarations);
     let mut module_env = checker.prelude.clone().unwrap_or_else(TypeEnv::with_builtins);
     // A module's names and warnings are its own, and its warnings would render against the importer's source
-    let importer_names = mem::take(&mut checker.names);
+    let importer_names = (mem::take(&mut checker.names), mem::take(&mut checker.type_names));
     let importer_warnings = mem::take(&mut checker.warnings);
+    let importer_module = mem::replace(
+        &mut checker.module,
+        checker.registry.add_module(Some(module_name.into())),
+    );
     let checked = check_declarations(checker, &program.declarations, &mut module_env, loader);
-    checker.names = importer_names;
+    (checker.names, checker.type_names) = importer_names;
     checker.warnings = importer_warnings;
+    checker.module = importer_module;
     checked?;
-    let mut exports = HashMap::new();
+    let mut exports = ModuleExports::default();
     for name in public_names {
         if let Some(scheme) = module_env.get(&name) {
-            exports.insert(name, scheme.clone());
+            exports.values.insert(name.clone(), scheme.clone());
+        }
+        if let Some(id) = module_env.types.get(&name).copied() {
+            exports.types.insert(name.clone(), id);
+        }
+        if let Some(id) = module_env.constructors.get(&name).copied() {
+            exports.constructors.insert(name, id);
         }
     }
 
     Ok(exports)
 }
 
-/// Register type constructors from a type definition.
-fn register_type_constructors(
-    name: &Ident,
+fn define_type(
+    checker: &mut TypeChecker,
+    id: TypeId,
     params: &[Ident],
     body: &TypeBody,
     env: &mut TypeEnv,
-    checker: &mut TypeChecker,
-) {
+) -> TypeResult<()> {
     let type_params: Vec<TypeVar> = params.iter().map(|_| checker.fresh_var()).collect();
-    let result_ty = if type_params.is_empty() {
-        Type::named(&name.name)
-    } else {
-        Type::named_with(&name.name, type_params.iter().map(|v| Type::Var(*v)).collect())
-    };
+    let result_ty = Type::Named(
+        checker.registry.type_ref(id),
+        type_params.iter().map(|v| Type::Var(*v)).collect(),
+    );
 
     let mut param_scope: HashMap<String, Type> = params
         .iter()
@@ -982,11 +1048,11 @@ fn register_type_constructors(
                     arity: v.fields.len(),
                 })
                 .collect();
-            checker.registry.register_from_variants(&name.name, &variant_infos);
-            for variant in variants {
+            let ctor_ids = checker.registry.define_sum(id, &variant_infos);
+            for (variant, ctor_id) in variants.iter().zip(ctor_ids) {
                 let mut ctor_ty = result_ty.clone();
                 for field in variant.fields.iter().rev() {
-                    let field_ty = checker.type_expr_to_type_scoped(&field.node, env, Some(&mut param_scope));
+                    let field_ty = checker.type_expr_to_type_scoped(&field.node, env, Some(&mut param_scope))?;
                     ctor_ty = Type::fun(field_ty, ctor_ty);
                 }
                 let scheme = if type_params.is_empty() {
@@ -996,22 +1062,21 @@ fn register_type_constructors(
                 };
 
                 env.insert(variant.name.name.clone(), scheme);
+                env.constructors.insert(variant.name.name.clone(), ctor_id);
             }
         }
         TypeBody::Record(fields) => {
             let mut field_types: Vec<(String, Type)> = Vec::with_capacity(fields.len());
             for f in fields {
-                let field_ty = checker.type_expr_to_type_scoped(&f.ty.node, env, Some(&mut param_scope));
+                let field_ty = checker.type_expr_to_type_scoped(&f.ty.node, env, Some(&mut param_scope))?;
                 field_types.push((f.name.name.clone(), field_ty));
             }
-
-            checker
-                .registry
-                .register_record(&name.name, type_params.clone(), &field_types);
+            checker.registry.define_record(id, type_params, &field_types);
         }
         TypeBody::Alias(ty) => {
-            let body_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut param_scope));
-            checker.registry.register_alias(&name.name, type_params, body_ty);
+            let body_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut param_scope))?;
+            checker.registry.define_alias(id, type_params, body_ty);
         }
     }
+    Ok(())
 }

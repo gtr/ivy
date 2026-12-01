@@ -8,9 +8,31 @@ use ivy_syntax::lit::Literal;
 use ivy_syntax::pattern::Pattern;
 use ivy_syntax::{Span, Spanned};
 
+use crate::env::TypeEnv;
 use crate::registry::TypeRegistry;
 
 pub(super) const MAX_ROWS: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConstructorScope<'a> {
+    pub(crate) registry: &'a TypeRegistry,
+    pub(crate) env: &'a TypeEnv,
+}
+
+impl ConstructorScope<'_> {
+    fn siblings(&self, name: &str) -> Option<Vec<(String, usize)>> {
+        let ctor = self.env.constructors.get(name).copied()?;
+        let siblings = self.registry.constructors_of(self.registry.constructor(ctor).owner);
+        if !siblings.contains(&ctor) {
+            return None;
+        }
+        let siblings = siblings.iter().map(|&ctor| {
+            let ctor = self.registry.constructor(ctor);
+            (ctor.name.to_string(), ctor.arity)
+        });
+        Some(siblings.collect())
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum Head {
@@ -201,7 +223,7 @@ fn column_heads(matrix: &[Vec<Pattern>]) -> Vec<Head> {
     heads
 }
 
-fn complete_signature(heads: &[Head], registry: &TypeRegistry) -> Option<Vec<(Head, usize)>> {
+fn complete_signature(heads: &[Head], scope: ConstructorScope) -> Option<Vec<(Head, usize)>> {
     let first = heads.first()?;
     match first {
         Head::Bool(_) => {
@@ -216,24 +238,15 @@ fn complete_signature(heads: &[Head], registry: &TypeRegistry) -> Option<Vec<(He
             (heads.contains(&Head::Nil) && heads.contains(&Head::Cons)).then(|| vec![(Head::Nil, 0), (Head::Cons, 2)])
         }
         Head::Variant(name) => {
-            let type_name = &registry.get_constructor_info(name)?.type_name;
-            let ctors = registry.get_constructors(type_name)?;
-            let all_present = ctors.iter().all(|c| heads.contains(&Head::Variant(c.clone())));
-            all_present.then(|| {
-                ctors
-                    .iter()
-                    .map(|c| {
-                        let arity = registry.get_constructor_info(c).map_or(0, |i| i.arity);
-                        (Head::Variant(c.clone()), arity)
-                    })
-                    .collect()
-            })
+            let ctors = scope.siblings(name)?;
+            let all_present = ctors.iter().all(|(c, _)| heads.contains(&Head::Variant(c.clone())));
+            all_present.then(|| ctors.into_iter().map(|(c, arity)| (Head::Variant(c), arity)).collect())
         }
         Head::Int(_) | Head::Char(_) | Head::Str(_) | Head::Float(_) => None,
     }
 }
 
-pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], registry: &TypeRegistry) -> bool {
+pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], scope: ConstructorScope) -> bool {
     if row.is_empty() {
         return matrix.is_empty();
     }
@@ -243,16 +256,16 @@ pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], registry: &TypeRe
             let specialized = specialize(matrix, &head, arity);
             let mut rest = args;
             rest.extend_from_slice(&row[1..]);
-            useful(&specialized, &rest, registry)
+            useful(&specialized, &rest, scope)
         }
-        None => match complete_signature(&column_heads(matrix), registry) {
+        None => match complete_signature(&column_heads(matrix), scope) {
             Some(full) => full.iter().any(|(head, arity)| {
                 let specialized = specialize(matrix, head, *arity);
                 let mut rest = vec![Pattern::Wildcard; *arity];
                 rest.extend_from_slice(&row[1..]);
-                useful(&specialized, &rest, registry)
+                useful(&specialized, &rest, scope)
             }),
-            None => useful(&default_matrix(matrix), &row[1..], registry),
+            None => useful(&default_matrix(matrix), &row[1..], scope),
         },
     }
 }
@@ -285,7 +298,7 @@ fn head_to_pattern(head: &Head, args: Vec<Pattern>) -> Pattern {
     }
 }
 
-fn missing_heads(heads: &[Head], registry: &TypeRegistry) -> Vec<Pattern> {
+fn missing_heads(heads: &[Head], scope: ConstructorScope) -> Vec<Pattern> {
     match heads.first() {
         Some(Head::Bool(_)) => vec![Pattern::Lit(Literal::Bool(!heads.contains(&Head::Bool(true))))],
         Some(Head::Nil | Head::Cons) => {
@@ -298,25 +311,17 @@ fn missing_heads(heads: &[Head], registry: &TypeRegistry) -> Vec<Pattern> {
                 }]
             }
         }
-        Some(Head::Variant(name)) => {
-            let ctors = registry
-                .get_constructor_info(name)
-                .and_then(|i| registry.get_constructors(&i.type_name));
-            match ctors {
-                Some(ctors) => ctors
-                    .iter()
-                    .filter(|c| !heads.contains(&Head::Variant((*c).clone())))
-                    .map(|ctor| {
-                        let arity = registry.get_constructor_info(ctor).map_or(0, |i| i.arity);
-                        Pattern::Constructor {
-                            name: Ident::new(ctor.clone(), Span::new(0, 0)),
-                            args: (0..arity).map(|_| dummy(Pattern::Wildcard)).collect(),
-                        }
-                    })
-                    .collect(),
-                None => vec![Pattern::Wildcard],
-            }
-        }
+        Some(Head::Variant(name)) => match scope.siblings(name) {
+            Some(ctors) => ctors
+                .into_iter()
+                .filter(|(ctor, _)| !heads.contains(&Head::Variant(ctor.clone())))
+                .map(|(ctor, arity)| Pattern::Constructor {
+                    name: Ident::new(ctor, Span::new(0, 0)),
+                    args: (0..arity).map(|_| dummy(Pattern::Wildcard)).collect(),
+                })
+                .collect(),
+            None => vec![Pattern::Wildcard],
+        },
         _ => vec![Pattern::Wildcard],
     }
 }
@@ -328,18 +333,18 @@ pub(super) fn missing_patterns(
     matrix: &[Vec<Pattern>],
     width: usize,
     limit: usize,
-    registry: &TypeRegistry,
+    scope: ConstructorScope,
 ) -> Vec<Vec<Pattern>> {
     if width == 0 {
         return if matrix.is_empty() { vec![vec![]] } else { vec![] };
     }
     let heads = column_heads(matrix);
     let mut found = Vec::new();
-    match complete_signature(&heads, registry) {
+    match complete_signature(&heads, scope) {
         Some(full) => {
             for (head, arity) in &full {
                 let specialized = specialize(matrix, head, *arity);
-                for sub in missing_patterns(&specialized, arity + width - 1, limit - found.len(), registry) {
+                for sub in missing_patterns(&specialized, arity + width - 1, limit - found.len(), scope) {
                     let (ctor_args, rest) = sub.split_at(*arity);
                     let mut witness = vec![head_to_pattern(head, ctor_args.to_vec())];
                     witness.extend_from_slice(rest);
@@ -351,8 +356,8 @@ pub(super) fn missing_patterns(
             }
         }
         None => {
-            let rests = missing_patterns(&default_matrix(matrix), width - 1, limit, registry);
-            for head in missing_heads(&heads, registry) {
+            let rests = missing_patterns(&default_matrix(matrix), width - 1, limit, scope);
+            for head in missing_heads(&heads, scope) {
                 for rest in &rests {
                     if found.len() == limit {
                         return found;

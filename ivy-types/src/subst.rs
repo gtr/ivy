@@ -51,10 +51,6 @@ impl Subst {
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.apply(e)).collect()),
             Type::List(elem) => Type::List(Box::new(self.apply(elem))),
             Type::Named(name, args) => Type::Named(name.clone(), args.iter().map(|a| self.apply(a)).collect()),
-            Type::Record(name, fields) => Type::Record(
-                name.clone(),
-                fields.iter().map(|(n, ty)| (n.clone(), self.apply(ty))).collect(),
-            ),
         }
     }
 
@@ -95,13 +91,6 @@ impl Subst {
             Type::Named(name, args) => Type::Named(
                 name.clone(),
                 args.iter().map(|a| self.apply_excluding(a, bound)).collect(),
-            ),
-            Type::Record(name, fields) => Type::Record(
-                name.clone(),
-                fields
-                    .iter()
-                    .map(|(n, ty)| (n.clone(), self.apply_excluding(ty, bound)))
-                    .collect(),
             ),
         }
     }

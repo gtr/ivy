@@ -88,6 +88,17 @@ pub enum TypeError {
         name: String,
         #[label("type '{name}' not found")]
         span: Span,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("cyclic type alias: {name}")]
+    #[diagnostic(code(ivy::types::cyclic_alias), help("alias cycle: {}", cycle.join(" -> ")))]
+    CyclicAlias {
+        name: String,
+        cycle: Vec<String>,
+        #[label("expands to itself")]
+        span: Span,
     },
 
     #[error("undefined constructor: {name}")]
@@ -215,6 +226,16 @@ pub enum TypeError {
         span: Span,
         #[label("first defined here")]
         earlier_span: Option<Span>,
+    },
+
+    #[error("duplicate definition: {name}")]
+    #[diagnostic(code(ivy::types::duplicate_definition))]
+    DuplicateType {
+        name: String,
+        #[label(primary, "type '{name}' is already defined")]
+        span: Span,
+        #[label("first defined here")]
+        earlier_span: Span,
     },
 
     #[error("type annotation {annotated} doesn't match inferred type {inferred}")]
@@ -392,6 +413,7 @@ impl TypeError {
             | TypeError::InfiniteType { span, .. }
             | TypeError::UndefinedVariable { span, .. }
             | TypeError::UndefinedType { span, .. }
+            | TypeError::CyclicAlias { span, .. }
             | TypeError::UndefinedConstructor { span, .. }
             | TypeError::ArityMismatch { span, .. }
             | TypeError::NotCallable { span, .. }
@@ -405,6 +427,7 @@ impl TypeError {
             | TypeError::OrPatternBindingMismatch { span, .. }
             | TypeError::NonExhaustive { span, .. }
             | TypeError::DuplicateDefinition { span, .. }
+            | TypeError::DuplicateType { span, .. }
             | TypeError::AnnotationMismatch { span, .. }
             | TypeError::RecordFieldCount { span, .. }
             | TypeError::MissingField { span, .. }
@@ -461,6 +484,7 @@ impl TypeError {
     }
 
     pub fn overlapping_impls(trait_name: &str, head1: Type, head2: Type, span: Span, existing_span: Span) -> TypeError {
+        let (head1, head2) = Type::qualify_clashes(head1, head2);
         TypeError::OverlappingImpls {
             trait_name: trait_name.to_string(),
             head1,
@@ -502,6 +526,7 @@ impl TypeError {
     }
 
     pub fn mismatch(expected: Type, found: Type, span: Span) -> TypeError {
+        let (expected, found) = Type::qualify_clashes(expected, found);
         TypeError::Mismatch {
             expected,
             found,
@@ -511,6 +536,7 @@ impl TypeError {
     }
 
     pub fn mismatch_at(expected: Type, found: Type, span: Span, expected_span: Span) -> TypeError {
+        let (expected, found) = Type::qualify_clashes(expected, found);
         TypeError::Mismatch {
             expected,
             found,
@@ -523,6 +549,14 @@ impl TypeError {
         TypeError::InfiniteType { var, ty, span }
     }
 
+    pub fn undefined_type(name: &str, span: Span, suggestion: Option<String>) -> TypeError {
+        TypeError::UndefinedType {
+            name: name.to_string(),
+            span,
+            help: suggestion.map(|s| format!("did you mean `{}`?", s)),
+        }
+    }
+
     pub fn undefined_variable(name: &str, span: Span, suggestion: Option<String>) -> TypeError {
         let help = Some(match (hints::foreign_name(name), suggestion) {
             (Some(help), _) => help.to_string(),
@@ -533,13 +567,6 @@ impl TypeError {
             name: name.to_string(),
             span,
             help,
-        }
-    }
-
-    pub fn undefined_type(name: &str, span: Span) -> TypeError {
-        TypeError::UndefinedType {
-            name: name.to_string(),
-            span,
         }
     }
 

@@ -73,24 +73,6 @@ pub fn unify_with_subst(t1: &Type, t2: &Type, subst: &mut Subst, span: Span) -> 
             Ok(())
         }
 
-        // Record types: must have same name and unify field types
-        (Type::Record(n1, fields1), Type::Record(n2, fields2)) => {
-            if n1 != n2 {
-                return Err(TypeError::mismatch(t1.clone(), t2.clone(), span));
-            }
-            if fields1.len() != fields2.len() {
-                return Err(TypeError::mismatch(t1.clone(), t2.clone(), span));
-            }
-            // Fields should be in same order for structural comparison
-            for ((name1, ty1), (name2, ty2)) in fields1.iter().zip(fields2.iter()) {
-                if name1 != name2 {
-                    return Err(TypeError::mismatch(t1.clone(), t2.clone(), span));
-                }
-                unify_with_subst(ty1, ty2, subst, span)?;
-            }
-            Ok(())
-        }
-
         // Mismatch
         _ => Err(TypeError::mismatch(t1, t2, span)),
     }
@@ -110,6 +92,8 @@ fn bind_var(var: TypeVar, ty: &Type, subst: &mut Subst, span: Span) -> TypeResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::TypeId;
+    use crate::types::TypeRef;
 
     fn span() -> Span {
         Span::new(0, 0)
@@ -210,8 +194,13 @@ mod tests {
     #[test]
     fn test_unify_named() {
         let a = TypeVar(0);
-        let t1 = Type::named_with("Option", vec![Type::Var(a)]);
-        let t2 = Type::named_with("Option", vec![Type::Int]);
+        let option = TypeRef {
+            id: TypeId(0),
+            name: "Option".into(),
+            module: None,
+        };
+        let t1 = Type::Named(option.clone(), vec![Type::Var(a)]);
+        let t2 = Type::Named(option, vec![Type::Int]);
 
         let result = unify(&t1, &t2, span());
         assert!(result.is_ok());
@@ -222,8 +211,13 @@ mod tests {
 
     #[test]
     fn test_unify_different_named() {
-        let t1 = Type::named_with("Option", vec![Type::Int]);
-        let t2 = Type::named_with("Result", vec![Type::Int]);
+        let point = |id, module: &str| TypeRef {
+            id: TypeId(id),
+            name: "Point".into(),
+            module: Some(module.into()),
+        };
+        let t1 = Type::Named(point(0, "Shapes"), vec![]);
+        let t2 = Type::Named(point(1, "Maps"), vec![]);
         assert!(unify(&t1, &t2, span()).is_err());
     }
 

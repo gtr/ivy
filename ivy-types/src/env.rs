@@ -1,36 +1,51 @@
+use crate::registry::{CtorId, TypeId, TypeRegistry};
 use crate::subst::Subst;
-use crate::types::{Scheme, Type, TypeVar};
+use crate::types::{Scheme, Type, TypeRef, TypeVar};
 use ivy_syntax::{Builtin, Spanned, TypeExpr};
 use std::collections::{HashMap, HashSet};
 
 pub const BUILTIN_VAR_OFFSET: u32 = 1_000_000;
 
-/// A type environment mapping names to type schemes
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+pub struct ModuleExports {
+    pub values: HashMap<String, Scheme>,
+    pub types: HashMap<String, TypeId>,
+    pub constructors: HashMap<String, CtorId>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TypeEnv {
-    /// Loaded bindings: name -> type scheme
     bindings: HashMap<String, Scheme>,
-    /// Loaded modules: module name -> (export name -> type scheme)
-    modules: HashMap<String, HashMap<String, Scheme>>,
+    pub(crate) types: HashMap<String, TypeId>,
+    pub(crate) constructors: HashMap<String, CtorId>,
+    modules: HashMap<String, ModuleExports>,
 }
 
 impl TypeEnv {
     pub fn new() -> TypeEnv {
-        TypeEnv {
-            bindings: HashMap::new(),
-            modules: HashMap::new(),
-        }
+        TypeEnv::default()
     }
 
+    /// Builtins whose signatures name a prelude type (`Option`, `Ordering`) arrive with `insert_builtins` while the
+    /// prelude is checked, so without the prelude they are missing
     pub fn with_builtins() -> TypeEnv {
         let mut env = TypeEnv::new();
-        for &builtin in Builtin::ALL {
-            let scheme = builtin_scheme(builtin);
+        env.insert_builtins(&TypeRegistry::new());
+        env
+    }
+
+    pub fn insert_builtins(&mut self, registry: &TypeRegistry) {
+        let resolve = |name: &str| self.types.get(name).map(|&id| registry.type_ref(id));
+        let schemes: Vec<(Builtin, Scheme)> = Builtin::ALL
+            .iter()
+            .filter(|builtin| !self.bindings.contains_key(builtin.name()))
+            .filter_map(|&builtin| builtin_scheme(builtin, &resolve).map(|scheme| (builtin, scheme)))
+            .collect();
+        for (builtin, scheme) in schemes {
             for name in builtin.names() {
-                env.insert(name.to_string(), scheme.clone());
+                self.insert(name.to_string(), scheme.clone());
             }
         }
-        env
     }
 
     pub fn get(&self, name: &str) -> Option<&Scheme> {
@@ -49,23 +64,23 @@ impl TypeEnv {
         self.bindings.remove(name);
     }
 
-    pub fn insert_module(&mut self, name: String, exports: HashMap<String, Scheme>) {
+    pub fn insert_module(&mut self, name: String, exports: ModuleExports) {
         self.modules.insert(name, exports);
     }
 
-    pub fn get_module(&self, name: &str) -> Option<&HashMap<String, Scheme>> {
+    pub fn get_module(&self, name: &str) -> Option<&ModuleExports> {
         self.modules.get(name)
     }
 
     pub fn get_module_export(&self, module: &str, name: &str) -> Option<&Scheme> {
-        self.modules.get(module).and_then(|exports| exports.get(name))
+        self.modules.get(module).and_then(|exports| exports.values.get(name))
     }
 
     pub fn module_export_names(&self, module: &str) -> impl Iterator<Item = &str> {
         self.modules
             .get(module)
             .into_iter()
-            .flat_map(|exports| exports.keys().map(String::as_str))
+            .flat_map(|exports| exports.values.keys().map(String::as_str))
     }
 
     pub fn is_module(&self, name: &str) -> bool {
@@ -87,6 +102,8 @@ impl TypeEnv {
                 .iter()
                 .map(|(name, scheme)| (name.clone(), subst.apply_scheme(scheme)))
                 .collect(),
+            types: self.types.clone(),
+            constructors: self.constructors.clone(),
             modules: self.modules.clone(),
         }
     }
@@ -112,17 +129,22 @@ impl TypeEnv {
     }
 }
 
-fn builtin_scheme(builtin: Builtin) -> Scheme {
+type ResolveType<'a> = dyn Fn(&str) -> Option<TypeRef> + 'a;
+
+fn builtin_scheme(builtin: Builtin, resolve: &ResolveType) -> Option<Scheme> {
     let signature = ivy_parse::parse_type(builtin.signature())
         .unwrap_or_else(|error| panic!("builtin `{}` has an unparseable signature: {error}", builtin.name()));
     let mut vars = Vec::new();
-    let ty = signature_type(&signature, &mut vars);
-    Scheme::poly(vars.into_iter().map(|(_, var)| var).collect(), ty)
+    let ty = signature_type(&signature, &mut vars, resolve)?;
+    Some(Scheme::poly(vars.into_iter().map(|(_, var)| var).collect(), ty))
 }
 
-fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>) -> Type {
-    match &ty.node {
-        TypeExpr::Named(ident) => Type::primitive(&ident.name).unwrap_or_else(|| Type::named(&ident.name)),
+fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>, resolve: &ResolveType) -> Option<Type> {
+    Some(match &ty.node {
+        TypeExpr::Named(ident) => match Type::primitive(&ident.name) {
+            Some(primitive) => primitive,
+            None => Type::Named(resolve(&ident.name)?, vec![]),
+        },
         TypeExpr::Var(ident) => {
             let var = match vars.iter().find(|(name, _)| *name == ident.name) {
                 Some((_, var)) => *var,
@@ -134,22 +156,25 @@ fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>) -> 
             };
             Type::Var(var)
         }
-        TypeExpr::Function { param, result } => Type::fun(signature_type(param, vars), signature_type(result, vars)),
-        TypeExpr::Apply { base, args } => {
-            Type::named_with(&base.name, args.iter().map(|arg| signature_type(arg, vars)).collect())
-        }
-        TypeExpr::Tuple { elements } => {
-            Type::Tuple(elements.iter().map(|element| signature_type(element, vars)).collect())
-        }
-        TypeExpr::List { element } => Type::list(signature_type(element, vars)),
+        TypeExpr::Function { param, result } => Type::fun(
+            signature_type(param, vars, resolve)?,
+            signature_type(result, vars, resolve)?,
+        ),
+        TypeExpr::Apply { base, args } => Type::Named(
+            resolve(&base.name)?,
+            args.iter()
+                .map(|arg| signature_type(arg, vars, resolve))
+                .collect::<Option<_>>()?,
+        ),
+        TypeExpr::Tuple { elements } => Type::Tuple(
+            elements
+                .iter()
+                .map(|element| signature_type(element, vars, resolve))
+                .collect::<Option<_>>()?,
+        ),
+        TypeExpr::List { element } => Type::list(signature_type(element, vars, resolve)?),
         TypeExpr::Unit => Type::Unit,
-    }
-}
-
-impl Default for TypeEnv {
-    fn default() -> Self {
-        TypeEnv::new()
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -186,23 +211,6 @@ impl Default for TypeVarGen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infer::arity_of;
-
-    #[test]
-    fn every_builtin_has_a_scheme_with_its_arity() {
-        let env = TypeEnv::with_builtins();
-        for &builtin in Builtin::ALL {
-            for name in builtin.names() {
-                let scheme = env.get(name).unwrap_or_else(|| panic!("`{name}` has no type"));
-                assert_eq!(
-                    arity_of(&scheme.ty).unwrap_or(0),
-                    builtin.arity(),
-                    "`{name}`: {}",
-                    builtin.signature()
-                );
-            }
-        }
-    }
 
     #[test]
     fn test_env_lookup() {

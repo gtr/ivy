@@ -202,7 +202,7 @@ impl ReplState {
     fn typecheck_and_evaluate(&mut self, program: &Program, source: &str, name: &str) -> bool {
         match ivy_types::check_program_with_env(program, &mut self.type_checker, &mut self.type_env, &mut self.loader) {
             Ok(()) => {
-                print_warnings(program, &self.type_checker, source, name);
+                print_warnings(program, &self.type_checker, &self.type_env, source, name);
                 match self.interp.eval_program_with_loader(program, &mut self.loader) {
                     Ok(value) => {
                         if !matches!(value, Value::Unit) {
