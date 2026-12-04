@@ -1,7 +1,7 @@
 use crate::error::{LexError, ParseError, ParseResult};
 use crate::lexer;
 use crate::token::{Token, TokenKind};
-use ivy_syntax::ast::{Ident, Program};
+use ivy_syntax::ast::{Ident, Program, QualifiedName};
 use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, GuardedExpr, RecordField, TraitItem, TypeBody, Variant};
 use ivy_syntax::expr::{Expr, FieldInit, MatchArm, Param};
 use ivy_syntax::lit::Literal;
@@ -793,7 +793,7 @@ impl<'a> Parser<'a> {
 
             // Type name or type variable
             TokenKind::TypeIdent => {
-                let name = self.parse_type_ident()?;
+                let name = self.parse_qualified_name()?;
                 let span = self.span_from(start);
                 Ok(Spanned::new(TypeExpr::Named(name), span))
             }
@@ -1343,7 +1343,7 @@ impl<'a> Parser<'a> {
                 Ok(Spanned::new(Expr::Var(name), span))
             }
             TokenKind::TypeIdent => {
-                let name = self.parse_type_ident()?;
+                let name = self.parse_qualified_name()?;
                 if self.check(TokenKind::LBrace) {
                     self.advance();
                     let mut fields = Vec::new();
@@ -1371,8 +1371,15 @@ impl<'a> Parser<'a> {
                     return Ok(Spanned::new(Expr::Record { name, fields }, span));
                 }
 
-                let span = name.span;
-                Ok(Spanned::new(Expr::Var(name), span))
+                let span = self.span_from(start);
+                let expr = match name.module {
+                    Some(module) => Expr::Field {
+                        object: Box::new(Spanned::new(Expr::Var(module.clone()), module.span)),
+                        field: name.name,
+                    },
+                    None => Expr::Var(name.name),
+                };
+                Ok(Spanned::new(expr, span))
             }
 
             // Parenthesized expression, unit, or tuple
@@ -1585,7 +1592,7 @@ impl<'a> Parser<'a> {
                 Ok(Spanned::new(Pattern::Var(name), span))
             }
             TokenKind::TypeIdent => {
-                let name = self.parse_type_ident()?;
+                let name = self.parse_qualified_name()?;
 
                 if self.match_token(TokenKind::LParen).is_some() {
                     let mut args = Vec::new();
@@ -1722,6 +1729,22 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.unexpected("type name"))
         }
+    }
+
+    fn parse_qualified_name(&mut self) -> ParseResult<QualifiedName> {
+        let first = self.parse_type_ident()?;
+        if self.check(TokenKind::Dot) && self.check_ahead(1, TokenKind::TypeIdent) {
+            self.advance();
+            let name = self.parse_type_ident()?;
+            return Ok(QualifiedName {
+                module: Some(first),
+                name,
+            });
+        }
+        Ok(QualifiedName {
+            module: None,
+            name: first,
+        })
     }
 
     /// Parse any identifier.

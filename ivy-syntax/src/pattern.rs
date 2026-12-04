@@ -1,4 +1,4 @@
-use crate::ast::Ident;
+use crate::ast::{Ident, QualifiedName};
 use crate::lit::Literal;
 use crate::span::{Span, Spanned};
 
@@ -15,7 +15,10 @@ pub enum Pattern {
     Var(Ident),
 
     /// Constructor pattern: Some(x), None
-    Constructor { name: Ident, args: Vec<Spanned<Pattern>> },
+    Constructor {
+        name: QualifiedName,
+        args: Vec<Spanned<Pattern>>,
+    },
 
     /// Tuple pattern: (a, b, c)
     Tuple { elements: Vec<Spanned<Pattern>> },
@@ -30,7 +33,10 @@ pub enum Pattern {
     },
 
     /// Record pattern: Person { name, age }
-    Record { name: Ident, fields: Vec<FieldPattern> },
+    Record {
+        name: QualifiedName,
+        fields: Vec<FieldPattern>,
+    },
 
     /// Or pattern: pat1 | pat2
     Or {

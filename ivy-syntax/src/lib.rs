@@ -9,7 +9,7 @@ pub mod pattern;
 pub mod span;
 pub mod types;
 
-pub use ast::{Ident, Program};
+pub use ast::{Ident, Program, QualifiedName};
 pub use builtins::Builtin;
 pub use decl::{
     collect_public_names, Decl, FnBody, FnDecl, GuardedExpr, RecordField, TypeBody, Variant, EQ_METHOD, EQ_TRAIT,

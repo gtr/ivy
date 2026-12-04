@@ -154,11 +154,15 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Vec
 
 fn type_expr_refs<'a>(ty: &'a TypeExpr, out: &mut HashSet<&'a str>) {
     match ty {
-        TypeExpr::Named(ident) => {
-            out.insert(&ident.name);
+        TypeExpr::Named(name) => {
+            if name.module.is_none() {
+                out.insert(&name.name.name);
+            }
         }
         TypeExpr::Apply { base, args } => {
-            out.insert(&base.name);
+            if base.module.is_none() {
+                out.insert(&base.name.name);
+            }
             args.iter().for_each(|arg| type_expr_refs(&arg.node, out));
         }
         TypeExpr::Function { param, result } => {

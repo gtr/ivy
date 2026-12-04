@@ -50,13 +50,13 @@ fn describe(pattern: &Pattern) -> String {
         Pattern::Lit(Literal::Char(c)) => format!("'{}'", c),
         Pattern::Lit(Literal::String(s)) => format!("\"{}\"", s),
         Pattern::Lit(Literal::Float(f)) => f.to_string(),
-        Pattern::Constructor { name, args } if args.is_empty() => name.name.clone(),
-        Pattern::Constructor { name, args } => format!("{}({})", name.name, describe_all(args)),
+        Pattern::Constructor { name, args } if args.is_empty() => name.to_string(),
+        Pattern::Constructor { name, args } => format!("{}({})", name, describe_all(args)),
         Pattern::Tuple { elements } => format!("({})", describe_all(elements)),
         Pattern::List { elements } if elements.is_empty() => "[]".to_string(),
         Pattern::List { elements } => format!("[{}]", describe_all(elements)),
         Pattern::Cons { head, tail } => format!("[{} | {}]", describe(&head.node), describe(&tail.node)),
-        Pattern::Record { name, .. } => format!("{} {{ ... }}", name.name),
+        Pattern::Record { name, .. } => format!("{} {{ ... }}", name),
         Pattern::Or { left, .. } => describe(&left.node),
     }
 }

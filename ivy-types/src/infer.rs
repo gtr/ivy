@@ -14,14 +14,13 @@ use crate::subst::Subst;
 use crate::suggest::did_you_mean;
 use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
-use ivy_syntax::hints;
 use ivy_syntax::{
     expr::{Expr, MatchArm, Param},
     lit::Literal,
     op::{BinOp, UnaryOp},
     pattern::Pattern,
     types::TypeExpr,
-    Ident, Span, Spanned,
+    Ident, QualifiedName, Span, Spanned,
 };
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -254,7 +253,7 @@ impl TypeChecker {
                 let (id, info) = self.record_named(name, env)?;
                 if fields.len() != info.fields.len() {
                     return Err(TypeError::record_field_count(
-                        &name.name,
+                        &name.to_string(),
                         info.fields.len(),
                         fields.len(),
                         span,
@@ -274,12 +273,16 @@ impl TypeChecker {
                         // unify with expected type (expected first for correct error messages)
                         unify_with_subst(&expected_ty, &field_ty, &mut self.subst, field.span)?;
                     } else {
-                        return Err(TypeError::undefined_field(&name.name, &field.name.name, field.span));
+                        return Err(TypeError::undefined_field(
+                            &name.to_string(),
+                            &field.name.name,
+                            field.span,
+                        ));
                     }
                 }
                 for expected in &info.fields {
                     if !fields.iter().any(|f| f.name.name == expected.name) {
-                        return Err(TypeError::missing_field(&name.name, &expected.name, span));
+                        return Err(TypeError::missing_field(&name.to_string(), &expected.name, span));
                     }
                 }
 
@@ -589,13 +592,15 @@ impl TypeChecker {
             }
             if env.is_module(module_name) {
                 let suggestion = did_you_mean(field, env.module_export_names(module_name));
-                let help = hints::module_member(module_name, field, suggestion.as_deref());
-                return Err(TypeError::UndefinedModuleMember {
-                    module: module_name.clone(),
-                    member: field.to_string(),
+                return Err(TypeError::undefined_module_member(
+                    module_name,
+                    field,
                     span,
-                    help,
-                });
+                    suggestion.as_deref(),
+                ));
+            }
+            if ident.is_type_name() && env.get(module_name).is_none() {
+                return Err(Self::unknown_module(ident, env));
             }
         }
 
@@ -840,9 +845,25 @@ impl TypeChecker {
             }
 
             Pattern::Constructor { name, args } => {
-                // Look up constructor in environment
-                if let Some(scheme) = env.get(&name.name) {
-                    let scheme = scheme.clone();
+                let scheme = match &name.module {
+                    None => env.get(&name.name.name).cloned(),
+                    Some(module) => {
+                        let exports = Self::module_exports(module, env)?;
+                        let member = &name.name;
+                        let Some(scheme) = exports.values.get(&member.name) else {
+                            let suggestion =
+                                did_you_mean(&member.name, exports.constructors.keys().map(String::as_str));
+                            return Err(TypeError::undefined_module_member(
+                                &module.name,
+                                &member.name,
+                                member.span,
+                                suggestion.as_deref(),
+                            ));
+                        };
+                        Some(scheme.clone())
+                    }
+                };
+                if let Some(scheme) = scheme {
                     let ctor_ty = self.instantiate(&scheme, span);
 
                     // The constructor should be a function type (for constructors with args)
@@ -861,7 +882,7 @@ impl TypeChecker {
                                 }
                                 _ => {
                                     return Err(TypeError::arity_mismatch(
-                                        &name.name,
+                                        &name.to_string(),
                                         arg_types.len(),
                                         args.len(),
                                         span,
@@ -876,10 +897,12 @@ impl TypeChecker {
                         }
                     }
                 } else {
-                    for arg in args {
-                        let arg_ty = self.gen.fresh_type();
-                        self.collect_pattern_bindings(arg, &arg_ty, bindings, env)?;
-                    }
+                    let suggestion = did_you_mean(&name.name.name, env.constructors.keys().map(String::as_str));
+                    return Err(TypeError::undefined_constructor(
+                        &name.name.name,
+                        name.name.span,
+                        suggestion,
+                    ));
                 }
                 Ok(())
             }
@@ -896,11 +919,10 @@ impl TypeChecker {
                 unify_with_subst(&head_ty, &expected, &mut self.subst, span)?;
 
                 for field in fields {
-                    let declared = info
-                        .fields
-                        .iter()
-                        .find(|f| f.name == field.name.name)
-                        .ok_or_else(|| TypeError::undefined_field(&name.name, &field.name.name, field.span))?;
+                    let declared =
+                        info.fields.iter().find(|f| f.name == field.name.name).ok_or_else(|| {
+                            TypeError::undefined_field(&name.to_string(), &field.name.name, field.span)
+                        })?;
                     let field_ty = substitute_type(&declared.ty, &param_subst);
                     if let Some(pat) = &field.pattern {
                         self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
@@ -999,7 +1021,7 @@ impl TypeChecker {
     }
 
     /// A declared type applied to `args`, or to fresh type vars when none are written; an alias expands
-    fn named_type(&mut self, id: TypeId, args: Vec<Type>, ident: &Ident) -> TypeResult<Type> {
+    fn named_type(&mut self, id: TypeId, args: Vec<Type>, name: &QualifiedName) -> TypeResult<Type> {
         let def = self.registry.type_def(id);
         let args = if args.is_empty() {
             (0..def.params).map(|_| self.gen.fresh_type()).collect()
@@ -1007,10 +1029,10 @@ impl TypeChecker {
             args
         } else {
             return Err(TypeError::arity_mismatch(
-                &ident.name,
+                &name.to_string(),
                 def.params,
                 args.len(),
-                ident.span,
+                name.name.span,
             ));
         };
         Ok(match &def.kind {
@@ -1019,19 +1041,50 @@ impl TypeChecker {
         })
     }
 
-    fn record_named(&self, name: &Ident, env: &TypeEnv) -> TypeResult<(TypeId, RecordInfo)> {
-        let id = env
-            .types
-            .get(&name.name)
-            .copied()
-            .ok_or_else(|| Self::unknown_type(name, env))?;
+    fn record_named(&self, name: &QualifiedName, env: &TypeEnv) -> TypeResult<(TypeId, RecordInfo)> {
+        let id = Self::resolve_type(name, env)?;
         match self.registry.get_record(id) {
             Some(info) => Ok((id, info.clone())),
             None => Err(TypeError::not_a_record(
                 Type::Named(self.registry.type_ref(id), vec![]),
-                name.span,
+                name.name.span,
             )),
         }
+    }
+
+    fn module_exports<'e>(module: &Ident, env: &'e TypeEnv) -> TypeResult<&'e ModuleExports> {
+        env.get_module(&module.name)
+            .ok_or_else(|| Self::unknown_module(module, env))
+    }
+
+    fn unknown_module(module: &Ident, env: &TypeEnv) -> TypeError {
+        let suggestion = did_you_mean(&module.name, env.modules.keys().map(String::as_str));
+        TypeError::UndefinedModule {
+            name: module.name.clone(),
+            span: module.span,
+            // TODO: inside module Geo, `Geo.Shape` lands here and suggests `import Geo;`, a circular import, until a
+            // module can name itself
+            help: match suggestion {
+                Some(suggestion) => format!("did you mean `{suggestion}`?"),
+                None => format!("add `import {};` to use its definitions", module.name),
+            },
+        }
+    }
+
+    fn resolve_type(name: &QualifiedName, env: &TypeEnv) -> TypeResult<TypeId> {
+        let member = &name.name;
+        let Some(module) = &name.module else {
+            return env
+                .types
+                .get(&member.name)
+                .copied()
+                .ok_or_else(|| Self::unknown_type(member, env));
+        };
+        let exports = Self::module_exports(module, env)?;
+        exports.types.get(&member.name).copied().ok_or_else(|| {
+            let suggestion = did_you_mean(&member.name, exports.types.keys().map(String::as_str));
+            TypeError::undefined_module_member(&module.name, &member.name, member.span, suggestion.as_deref())
+        })
     }
 
     fn unknown_type(ident: &Ident, env: &TypeEnv) -> TypeError {
@@ -1051,14 +1104,17 @@ impl TypeChecker {
         mut scope: Option<&mut HashMap<String, Type>>,
     ) -> TypeResult<Type> {
         Ok(match ty_expr {
-            TypeExpr::Named(ident) => {
+            TypeExpr::Named(name @ QualifiedName { module: Some(_), .. }) => {
+                self.named_type(Self::resolve_type(name, env)?, vec![], name)?
+            }
+            TypeExpr::Named(qualified @ QualifiedName { name: ident, .. }) => {
                 let name = &ident.name;
                 if let Some(primitive) = Type::primitive(name) {
                     primitive
                 } else if let Some(ty) = scope.as_ref().and_then(|sc| sc.get(name)) {
                     ty.clone()
                 } else if let Some(id) = env.types.get(name).copied() {
-                    self.named_type(id, vec![], ident)?
+                    self.named_type(id, vec![], qualified)?
                 } else if let (Some(sc), true) = (scope, Self::looks_like_type_var(name)) {
                     let fresh = self.gen.fresh_type();
                     sc.insert(name.clone(), fresh.clone());
@@ -1068,9 +1124,7 @@ impl TypeChecker {
                 }
             }
             TypeExpr::Apply { base, args } => {
-                let Some(id) = env.types.get(&base.name).copied() else {
-                    return Err(Self::unknown_type(base, env));
-                };
+                let id = Self::resolve_type(base, env)?;
                 let mut type_args = Vec::new();
                 for a in args {
                     type_args.push(self.type_expr_to_type_scoped(&a.node, env, scope.as_deref_mut())?);
@@ -1149,7 +1203,10 @@ pub(crate) fn arity_of(ty: &Type) -> Option<usize> {
 fn callee_name(callee: &Spanned<Expr>) -> String {
     match &callee.node {
         Expr::Var(ident) => ident.name.clone(),
-        Expr::Field { field, .. } => field.name.clone(),
+        Expr::Field { object, field } => match &object.node {
+            Expr::Var(module) => format!("{module}.{field}"),
+            _ => field.name.clone(),
+        },
         _ => "function".to_string(),
     }
 }
@@ -1158,6 +1215,7 @@ fn callee_name(callee: &Spanned<Expr>) -> String {
 mod tests {
     use super::*;
     use ivy_syntax::decl::Decl;
+    use ivy_syntax::hints;
     use ivy_syntax::Builtin;
     use ivy_syntax::Spanned;
 
@@ -1745,7 +1803,7 @@ mod tests {
                 Err("type mismatch: expected B.Point, found A.Point".to_string()),
             ),
             (
-                "from A import Point, size;\nfrom B import Point, size;\nfn describe(point: Point): String => B.label(point);",
+                "import B;\nfrom A import Point, size;\nfrom B import Point, size;\nfn describe(point: Point): String => B.label(point);",
                 Ok(()),
             ),
         ];
@@ -1765,6 +1823,111 @@ mod tests {
             })
             .collect();
         assert_eq!(shadowed, [("Point", "A".to_string()), ("size", "A".to_string())]);
+    }
+
+    #[test]
+    fn test_qualified_names() {
+        use miette::Diagnostic;
+        let geo = "module Geo;\npub type Shape = | Dot(Int) | Square(Int);\npub type Point = { x: Int };\n\
+                   pub type Box<a> = | Box(a);\ntype Secret = { code: Int };\npub fn size(shape: Shape): Int => 1;";
+        let member = |name: &str, suggestion| {
+            let help = hints::module_member("Geo", name, suggestion);
+            Err((format!("module Geo has no public `{name}`"), Some(help)))
+        };
+        let clash = |name: &str| {
+            let help = format!(
+                "`{name}.` could then mean either one: rename the constructor, or import the module as another name"
+            );
+            Err((
+                format!("`{name}` names both a constructor and an imported module"),
+                Some(help),
+            ))
+        };
+        let undefined_geo = Err((
+            "undefined module: Geo".to_string(),
+            Some("add `import Geo;` to use its definitions".to_string()),
+        ));
+        let cases = [
+            ("import Geo;\nlet shape: Geo.Shape = Geo.Dot(1);", Ok(())),
+            (
+                "import Geo as Shapes;\nfn area(shape: Shapes.Shape): Int =>\n  \
+                 match shape with | Shapes.Dot(side) -> side | Shapes.Square(side) -> side * side end;",
+                Ok(()),
+            ),
+            (
+                "type Color = | Dot | Ring;\nimport Geo;\n\
+                 let side = match Geo.Dot(2) with | Geo.Dot(side) -> side | Geo.Square(side) -> side end;",
+                Ok(()),
+            ),
+            (
+                "import Geo;\nlet side = match Geo.Dot(2) with | Geo.Dot(side) -> side end;",
+                Err((
+                    "non-exhaustive patterns, missing: Geo.Square(_)".to_string(),
+                    Some("add arms for: Geo.Square(_), or use `_` to catch all".to_string()),
+                )),
+            ),
+            (
+                "import Geo;\ntype Shape = Geo.Shape;\nlet shape: Shape = Geo.Dot(1);",
+                Ok(()),
+            ),
+            (
+                "import Geo;\nlet column = match Geo.Point { x: 0 } with | Geo.Point { x } -> x end;",
+                Ok(()),
+            ),
+            (
+                "import Geo;\nlet shape: Geo.Shap = Geo.Dot(1);",
+                member("Shap", Some("Shape")),
+            ),
+            (
+                "import Geo;\nlet secret = Geo.Secret { code: 0 };",
+                member("Secret", None),
+            ),
+            (
+                "import Geo;\nlet side = match Geo.Dot(1) with | Geo.Circle(side) -> side | _ -> 0 end;",
+                member("Circle", None),
+            ),
+            (
+                "import Geo;\nlet shape: Gep.Shape = Geo.Dot(1);",
+                Err((
+                    "undefined module: Gep".to_string(),
+                    Some("did you mean `Geo`?".to_string()),
+                )),
+            ),
+            ("import Geo as Shapes;\nlet measure = Geo.size;", undefined_geo.clone()),
+            ("from Geo import size;\nlet measure = Geo.size;", undefined_geo),
+            (
+                "import Geo;\nlet boxed: Geo.Box<Int, Int> = Geo.Box(1);",
+                Err(("Geo.Box expects 1 argument, but 2 were provided".to_string(), None)),
+            ),
+            (
+                "import Geo;\nlet shape = Geo.Dot(1, 2);",
+                Err(("Geo.Dot expects 1 argument, but 2 were provided".to_string(), None)),
+            ),
+            (
+                "import Geo;\nlet shape = Gep.Dot(1);",
+                Err((
+                    "undefined module: Gep".to_string(),
+                    Some("did you mean `Geo`?".to_string()),
+                )),
+            ),
+            (
+                "import Geo;\nlet side = match Geo.Square(3) with | Dot(side) -> side | _ -> 0 end;",
+                Err(("undefined constructor: Dot".to_string(), None)),
+            ),
+            ("import Geo;\ntype Wrap = | Geo(Int);", clash("Geo")),
+            ("type Box = | Wrap(Int);\nimport Geo as Wrap;", clash("Wrap")),
+            ("import Geo as Some;", clash("Some")),
+        ];
+        for (code, expected) in cases {
+            let (mut checker, mut env, mut loader) = with_prelude();
+            let module = ivy_parse::parse(geo).expect("parse failed");
+            let exports = crate::type_check_module(&module, &mut checker, &mut loader, "Geo").unwrap();
+            checker.checked_modules.insert("Geo".to_string(), exports);
+            let program = ivy_parse::parse(code).expect("parse failed");
+            let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+                .map_err(|error| (error.to_string(), error.help().map(|help| help.to_string())));
+            assert_eq!(result, expected, "{code}");
+        }
     }
 
     #[test]

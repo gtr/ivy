@@ -107,6 +107,8 @@ pub enum TypeError {
         name: String,
         #[label("constructor '{name}' not found")]
         span: Span,
+        #[help]
+        help: Option<String>,
     },
 
     #[error("{name} expects {expected} argument{}, but {found} {} provided", plural(*expected), was_were(*found))]
@@ -158,6 +160,27 @@ pub enum TypeError {
     AmbiguousField {
         field: String,
         #[label("the type of the value accessed here is unknown")]
+        span: Span,
+    },
+
+    #[error("undefined module: {name}")]
+    #[diagnostic(code(ivy::types::undefined_module))]
+    UndefinedModule {
+        name: String,
+        #[label("no module '{name}' is imported")]
+        span: Span,
+        #[help]
+        help: String,
+    },
+
+    #[error("`{name}` names both a constructor and an imported module")]
+    #[diagnostic(
+        code(ivy::types::constructor_module_clash),
+        help("`{name}.` could then mean either one: rename the constructor, or import the module as another name")
+    )]
+    ConstructorModuleClash {
+        name: String,
+        #[label("'{name}' is already in use")]
         span: Span,
     },
 
@@ -421,6 +444,8 @@ impl TypeError {
             | TypeError::UndefinedField { span, .. }
             | TypeError::AmbiguousField { span, .. }
             | TypeError::AssignInCondition { span }
+            | TypeError::UndefinedModule { span, .. }
+            | TypeError::ConstructorModuleClash { span, .. }
             | TypeError::UndefinedModuleMember { span, .. }
             | TypeError::NotIndexable { span, .. }
             | TypeError::PatternMismatch { span, .. }
@@ -557,6 +582,15 @@ impl TypeError {
         }
     }
 
+    pub fn undefined_module_member(module: &str, member: &str, span: Span, suggestion: Option<&str>) -> TypeError {
+        TypeError::UndefinedModuleMember {
+            module: module.to_string(),
+            member: member.to_string(),
+            span,
+            help: hints::module_member(module, member, suggestion),
+        }
+    }
+
     pub fn undefined_variable(name: &str, span: Span, suggestion: Option<String>) -> TypeError {
         let help = Some(match (hints::foreign_name(name), suggestion) {
             (Some(help), _) => help.to_string(),
@@ -570,10 +604,11 @@ impl TypeError {
         }
     }
 
-    pub fn undefined_constructor(name: &str, span: Span) -> TypeError {
+    pub fn undefined_constructor(name: &str, span: Span, suggestion: Option<String>) -> TypeError {
         TypeError::UndefinedConstructor {
             name: name.to_string(),
             span,
+            help: suggestion.map(|s| format!("did you mean `{}`?", s)),
         }
     }
 

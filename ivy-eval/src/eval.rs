@@ -23,6 +23,24 @@ const ORDERING_TYPE: &str = "Ordering";
 /// A trait's or impl's methods by name, with the scope in which they were defined
 type ScopedMethods = (Env, HashMap<String, Vec<FnClause>>);
 
+/// A tree-walking interpreter that runs a parsed program directly on the AST.
+///
+/// A program runs in two passes.
+///
+/// 1. Imports: each module is parsed by the loader, run once in a fresh copy of the prelude's scope and its public
+///    names are kept in `modules`. The declarations then run in source order, with every clause of a `fn` gathered at
+///    its first clause. A later clause still belongs to the same function.
+///
+/// 2. Names are looked up by string in `env`: one global table plus a stack of local scopes. A closure forks the
+///    environment, sharing the global table and copying the locals. Because the global table is shared, a function sees
+///    globals defined after it. `Env::detached` copies the global table instead, which is what keeps the prelude, user
+///    code and each module from rewriting one another's names.
+///
+/// Trait calls are dispatched at run time on the first argument's type tag through `trait_impls` and then
+/// `trait_defaults`. A call in tail position comes back as a `Reduction::TailCall` that `apply` runs in a loop.
+///
+/// TODO(gtr): when we switch to typed IR, names become IDs instead of string lookups, detached goes away, and trait
+/// dispatch moves to dictionaries.
 pub struct Interpreter {
     pub(crate) env: Env,
     pub(crate) modules: HashMap<String, HashMap<String, Value>>,
@@ -105,26 +123,16 @@ impl Interpreter {
     }
 
     pub fn list_module_exports(&self) -> Vec<(String, Vec<String>)> {
-        let imported_modules: Vec<String> = self
-            .env
+        self.env
             .all_bindings()
             .into_iter()
-            .filter_map(|(_name, value)| {
-                if let Value::Module { name: module_name } = value {
-                    Some(module_name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        self.modules
-            .iter()
-            .filter(|(module_name, _)| imported_modules.contains(module_name))
-            .map(|(module_name, exports)| {
-                let mut export_names: Vec<String> = exports.keys().cloned().collect();
+            .filter_map(|(binding, value)| {
+                let Value::Module { name } = value else {
+                    return None;
+                };
+                let mut export_names: Vec<String> = self.modules.get(&name)?.keys().cloned().collect();
                 export_names.sort();
-                (module_name.clone(), export_names)
+                Some((binding, export_names))
             })
             .collect()
     }
@@ -410,7 +418,7 @@ impl Interpreter {
                     field_values.insert(field.name.name.clone(), val);
                 }
                 Ok(Value::Record {
-                    type_name: name.name.clone(),
+                    type_name: name.name.name.clone(),
                     fields: field_values,
                 })
             }

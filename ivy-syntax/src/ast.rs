@@ -57,3 +57,18 @@ impl fmt::Display for Ident {
         write!(f, "{}", self.name)
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct QualifiedName {
+    pub module: Option<Ident>,
+    pub name: Ident,
+}
+
+impl fmt::Display for QualifiedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.module {
+            Some(module) => write!(f, "{module}.{}", self.name),
+            None => write!(f, "{}", self.name),
+        }
+    }
+}

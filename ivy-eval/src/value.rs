@@ -160,8 +160,11 @@ pub trait DispatchTag {
 impl DispatchTag for TypeExpr {
     fn dispatch_tag(&self) -> String {
         match self {
-            TypeExpr::Named(ident) => ident.name.clone(),
-            TypeExpr::Apply { base, .. } => base.name.clone(),
+            // TODO: the tag is the bare type name. Impls for a local `Shape` and for `Geo.Shape` share it. The overlap
+            // check rejects that pair today because it compares names. Once it compares type IDs, this will
+            // mis-dispatch.
+            TypeExpr::Named(name) => name.name.name.clone(),
+            TypeExpr::Apply { base, .. } => base.name.name.clone(),
             TypeExpr::Function { .. } => "Fun".into(),
             TypeExpr::Tuple { elements } => format!("Tuple{}", elements.len()),
             TypeExpr::List { .. } => "List".into(),

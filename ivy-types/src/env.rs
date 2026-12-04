@@ -1,7 +1,7 @@
 use crate::registry::{CtorId, TypeId, TypeRegistry};
 use crate::subst::Subst;
 use crate::types::{Scheme, Type, TypeRef, TypeVar};
-use ivy_syntax::{Builtin, Spanned, TypeExpr};
+use ivy_syntax::{Builtin, QualifiedName, Spanned, TypeExpr};
 use std::collections::{HashMap, HashSet};
 
 pub const BUILTIN_VAR_OFFSET: u32 = 1_000_000;
@@ -18,7 +18,7 @@ pub struct TypeEnv {
     bindings: HashMap<String, Scheme>,
     pub(crate) types: HashMap<String, TypeId>,
     pub(crate) constructors: HashMap<String, CtorId>,
-    modules: HashMap<String, ModuleExports>,
+    pub(crate) modules: HashMap<String, ModuleExports>,
 }
 
 impl TypeEnv {
@@ -141,9 +141,11 @@ fn builtin_scheme(builtin: Builtin, resolve: &ResolveType) -> Option<Scheme> {
 
 fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>, resolve: &ResolveType) -> Option<Type> {
     Some(match &ty.node {
-        TypeExpr::Named(ident) => match Type::primitive(&ident.name) {
+        // TODO: the module is dropped. A qualified name in a builtin signature would resolve to whatever prelude type
+        // has the same bare name. No signature uses one yet.
+        TypeExpr::Named(QualifiedName { name, .. }) => match Type::primitive(&name.name) {
             Some(primitive) => primitive,
-            None => Type::Named(resolve(&ident.name)?, vec![]),
+            None => Type::Named(resolve(&name.name)?, vec![]),
         },
         TypeExpr::Var(ident) => {
             let var = match vars.iter().find(|(name, _)| *name == ident.name) {
@@ -161,7 +163,7 @@ fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>, res
             signature_type(result, vars, resolve)?,
         ),
         TypeExpr::Apply { base, args } => Type::Named(
-            resolve(&base.name)?,
+            resolve(&base.name.name)?,
             args.iter()
                 .map(|arg| signature_type(arg, vars, resolve))
                 .collect::<Option<_>>()?,

@@ -1,4 +1,4 @@
-use crate::ast::Ident;
+use crate::ast::{Ident, QualifiedName};
 use crate::lit::Literal;
 use crate::op::{BinOp, UnaryOp};
 use crate::pattern::Pattern;
@@ -86,7 +86,10 @@ pub enum Expr {
     List { elements: Vec<Spanned<Expr>> },
 
     /// Record construction: Person { name: "Alice", age: 30 }
-    Record { name: Ident, fields: Vec<FieldInit> },
+    Record {
+        name: QualifiedName,
+        fields: Vec<FieldInit>,
+    },
 
     /// Record update: { person | age: 31 }
     RecordUpdate {

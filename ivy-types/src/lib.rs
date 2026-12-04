@@ -65,7 +65,7 @@ fn check_declarations(
     }
     for (&(name, params, body), id) in type_decls.iter().zip(type_ids) {
         if let TypeBody::Sum(variants) = body {
-            check_constructor_names(checker, decls, name, variants)?;
+            check_constructor_names(checker, decls, name, variants, env)?;
         }
         define_type(checker, id, params, body, env)?;
     }
@@ -166,6 +166,7 @@ fn check_constructor_names(
     decls: &[Spanned<Decl>],
     type_name: &Ident,
     variants: &[Variant],
+    env: &TypeEnv,
 ) -> TypeResult<()> {
     // Redeclaring a type replaces its constructors, so the ones it drops are free again
     checker
@@ -174,6 +175,12 @@ fn check_constructor_names(
         .retain(|_, definition| !matches!(definition, Definition::Constructor(owner) if *owner == type_name.name));
     for (i, variant) in variants.iter().enumerate() {
         let ctor = &variant.name;
+        if env.is_module(&ctor.name) {
+            return Err(TypeError::ConstructorModuleClash {
+                name: ctor.name.clone(),
+                span: ctor.span,
+            });
+        }
         let earlier = match checker.names.defined.get(&ctor.name) {
             _ if variants[..i].iter().any(|v| v.name.name == ctor.name) => Some(type_name.name.clone()),
             Some(Definition::Constructor(owner)) if *owner != type_name.name => Some(owner.clone()),
@@ -789,8 +796,7 @@ fn check_import(
     let module_name = path_strings.join(".");
 
     if let Some(exports) = checker.checked_modules.get(&module_name).cloned() {
-        env.insert_module(module_name.clone(), exports);
-        return handle_import_kind(checker, env, &module_name, kind, span);
+        return handle_import_kind(checker, env, &module_name, exports, kind, span);
     }
 
     // Check for circular import
@@ -827,9 +833,7 @@ fn check_import(
 
     checker.loaded_modules.remove(&module_name);
     checker.checked_modules.insert(module_name.clone(), exports.clone());
-    env.insert_module(module_name.clone(), exports);
-
-    handle_import_kind(checker, env, &module_name, kind, span)
+    handle_import_kind(checker, env, &module_name, exports, kind, span)
 }
 
 fn import_name(
@@ -857,14 +861,23 @@ fn handle_import_kind(
     checker: &mut TypeChecker,
     env: &mut TypeEnv,
     module_name: &str,
+    exports: ModuleExports,
     kind: &ImportKind,
     span: Span,
 ) -> TypeResult<()> {
-    let Some(exports) = env.get_module(module_name).cloned() else {
-        return Ok(());
+    let bound = match kind {
+        ImportKind::Qualified => Some((module_name, span)),
+        ImportKind::Alias(alias) => Some((alias.name.as_str(), alias.span)),
+        ImportKind::All | ImportKind::Items(_) => None,
     };
+    if let Some((name, span)) = bound.filter(|(name, _)| env.constructors.contains_key(*name)) {
+        return Err(TypeError::ConstructorModuleClash {
+            name: name.to_string(),
+            span,
+        });
+    }
     match kind {
-        ImportKind::Qualified => {}
+        ImportKind::Qualified => env.insert_module(module_name.to_string(), exports),
         ImportKind::Alias(alias) => env.insert_module(alias.name.clone(), exports),
         ImportKind::All => {
             for name in exports.values.keys().chain(exports.types.keys()) {

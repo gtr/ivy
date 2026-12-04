@@ -1,5 +1,5 @@
 use crate::value::{ListValue, Value};
-use ivy_syntax::{Literal, Pattern};
+use ivy_syntax::{Literal, Pattern, QualifiedName};
 
 pub type MatchResult = Option<Vec<(String, Value)>>;
 
@@ -17,7 +17,10 @@ pub fn match_pattern(pattern: &Pattern, value: &Value) -> MatchResult {
 
         Pattern::Var(ident) => Some(vec![(ident.name.clone(), value.clone())]),
 
-        Pattern::Constructor { name, args } => match value {
+        Pattern::Constructor {
+            name: QualifiedName { name, .. },
+            args,
+        } => match value {
             Value::Constructor { variant, fields, .. } => {
                 if variant != &name.name {
                     return None;
@@ -100,7 +103,10 @@ pub fn match_pattern(pattern: &Pattern, value: &Value) -> MatchResult {
             _ => None,
         },
 
-        Pattern::Record { name, fields } => match value {
+        Pattern::Record {
+            name: QualifiedName { name, .. },
+            fields,
+        } => match value {
             Value::Record {
                 type_name,
                 fields: val_fields,

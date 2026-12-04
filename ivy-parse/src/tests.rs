@@ -436,4 +436,13 @@ mod parser_tests {
             assert_eq!(help(code), Some(expected), "{code}");
         }
     }
+
+    #[test]
+    fn test_parse_deeply_nested_qualified_names() {
+        let depth = 60;
+        let wrapped = format!("{}side{}", "Geo.Wrap(".repeat(depth), ")".repeat(depth));
+        let boxed = format!("{}Int{}", "Geo.Box<".repeat(depth), ">".repeat(depth));
+        assert!(parse(&format!("fn unwrap({wrapped}): {boxed} => side;")).is_ok());
+        assert!(parse(&format!("let wrapped = {wrapped};")).is_ok());
+    }
 }

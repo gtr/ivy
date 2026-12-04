@@ -1,11 +1,11 @@
-use crate::ast::Ident;
+use crate::ast::{Ident, QualifiedName};
 use crate::span::Spanned;
 
 /// Type expression variants.
 #[derive(Debug, Clone)]
 pub enum TypeExpr {
     /// Named type: Int, String, Person
-    Named(Ident),
+    Named(QualifiedName),
 
     /// Type variable: a, b, T
     Var(Ident),
@@ -17,7 +17,10 @@ pub enum TypeExpr {
     },
 
     /// Generic application: Option<Int>, Result<T, E>
-    Apply { base: Ident, args: Vec<Spanned<TypeExpr>> },
+    Apply {
+        base: QualifiedName,
+        args: Vec<Spanned<TypeExpr>>,
+    },
 
     /// Tuple type: (Int, String)
     Tuple { elements: Vec<Spanned<TypeExpr>> },

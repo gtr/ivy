@@ -680,6 +680,29 @@ mod interpreter_tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(result, Ok(Value::Int(2))), "{result:?}");
     }
+
+    #[test]
+    fn test_qualified_constructors_and_records() {
+        let dir = env::temp_dir().join(format!("ivy-qualified-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("geo.ivy"),
+            "module Geo;\npub type Shape = | Dot(Int) | Square(Int);\npub type Point = { x: Int };\n",
+        )
+        .unwrap();
+        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
+        let program = ivy_parse::parse(
+            "import Geo as Shapes;\nlet point = Shapes.Point { x: 3 };\n\
+             match Shapes.Square(point.x) with | Shapes.Dot(side) -> side | Shapes.Square(side) -> side * side end;",
+        )
+        .unwrap();
+        let mut interp = Interpreter::new();
+        let result = interp.eval_program_with_loader(&program, &mut loader);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(result, Ok(Value::Int(9))), "{result:?}");
+        let bound: Vec<String> = interp.list_module_exports().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(bound, ["Shapes"]);
+    }
 }
 
 #[cfg(test)]

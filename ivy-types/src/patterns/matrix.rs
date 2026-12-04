@@ -3,7 +3,7 @@
 //! Based on Maranget, "Warnings for Pattern Matching" (2007)
 //! http://moscova.inria.fr/~maranget/papers/warn/warn.pdf
 
-use ivy_syntax::ast::Ident;
+use ivy_syntax::ast::{Ident, QualifiedName};
 use ivy_syntax::lit::Literal;
 use ivy_syntax::pattern::Pattern;
 use ivy_syntax::{Span, Spanned};
@@ -20,8 +20,12 @@ pub(crate) struct ConstructorScope<'a> {
 }
 
 impl ConstructorScope<'_> {
-    fn siblings(&self, name: &str) -> Option<Vec<(String, usize)>> {
-        let ctor = self.env.constructors.get(name).copied()?;
+    fn siblings(&self, name: &QualifiedName) -> Option<Vec<(String, usize)>> {
+        let constructors = match &name.module {
+            Some(module) => &self.env.get_module(&module.name)?.constructors,
+            None => &self.env.constructors,
+        };
+        let ctor = constructors.get(&name.name.name).copied()?;
         let siblings = self.registry.constructors_of(self.registry.constructor(ctor).owner);
         if !siblings.contains(&ctor) {
             return None;
@@ -61,8 +65,11 @@ fn deconstruct(pattern: &Pattern) -> Option<(Head, Vec<Pattern>)> {
         Pattern::Lit(Literal::Char(c)) => Some((Head::Char(*c), vec![])),
         Pattern::Lit(Literal::String(s)) => Some((Head::Str(s.clone()), vec![])),
         Pattern::Lit(Literal::Float(f)) => Some((Head::Float(f.to_bits()), vec![])),
+        // TODO: constructors are compared by name alone: `Dot` and `Geo.Dot` are one constructor. This is safe while
+        // the checker keeps every pattern at one position the same type. An ill-typed match could merge two different
+        // `Dot`s and pass as complete. We will compare by CtorId once the typed IR resolves patterns.
         Pattern::Constructor { name, args } => Some((
-            Head::Variant(name.name.clone()),
+            Head::Variant(name.name.name.clone()),
             args.iter().map(|a| a.node.clone()).collect(),
         )),
         Pattern::Tuple { elements } => Some((
@@ -223,7 +230,26 @@ fn column_heads(matrix: &[Vec<Pattern>]) -> Vec<Head> {
     heads
 }
 
-fn complete_signature(heads: &[Head], scope: ConstructorScope) -> Option<Vec<(Head, usize)>> {
+fn column_constructor(matrix: &[Vec<Pattern>]) -> Option<&QualifiedName> {
+    matrix.iter().find_map(|row| match &row[0] {
+        Pattern::Constructor { name, .. } => Some(name),
+        _ => None,
+    })
+}
+
+/// A witness (or type evidence?) for a constructor the column names qualified is qualified too.
+fn witness_name(ctor: String, column: Option<&QualifiedName>) -> QualifiedName {
+    QualifiedName {
+        module: column.and_then(|name| name.module.clone()),
+        name: Ident::new(ctor, Span::new(0, 0)),
+    }
+}
+
+fn complete_signature(
+    heads: &[Head],
+    column: Option<&QualifiedName>,
+    scope: ConstructorScope,
+) -> Option<Vec<(Head, usize)>> {
     let first = heads.first()?;
     match first {
         Head::Bool(_) => {
@@ -237,8 +263,8 @@ fn complete_signature(heads: &[Head], scope: ConstructorScope) -> Option<Vec<(He
         Head::Nil | Head::Cons => {
             (heads.contains(&Head::Nil) && heads.contains(&Head::Cons)).then(|| vec![(Head::Nil, 0), (Head::Cons, 2)])
         }
-        Head::Variant(name) => {
-            let ctors = scope.siblings(name)?;
+        Head::Variant(_) => {
+            let ctors = scope.siblings(column?)?;
             let all_present = ctors.iter().all(|(c, _)| heads.contains(&Head::Variant(c.clone())));
             all_present.then(|| ctors.into_iter().map(|(c, arity)| (Head::Variant(c), arity)).collect())
         }
@@ -258,7 +284,7 @@ pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], scope: Constructo
             rest.extend_from_slice(&row[1..]);
             useful(&specialized, &rest, scope)
         }
-        None => match complete_signature(&column_heads(matrix), scope) {
+        None => match complete_signature(&column_heads(matrix), column_constructor(matrix), scope) {
             Some(full) => full.iter().any(|(head, arity)| {
                 let specialized = specialize(matrix, head, *arity);
                 let mut rest = vec![Pattern::Wildcard; *arity];
@@ -270,10 +296,10 @@ pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], scope: Constructo
     }
 }
 
-fn head_to_pattern(head: &Head, args: Vec<Pattern>) -> Pattern {
+fn head_to_pattern(head: &Head, args: Vec<Pattern>, column: Option<&QualifiedName>) -> Pattern {
     match head {
         Head::Variant(name) => Pattern::Constructor {
-            name: Ident::new(name.clone(), Span::new(0, 0)),
+            name: witness_name(name.clone(), column),
             args: args.into_iter().map(dummy).collect(),
         },
         Head::Bool(b) => Pattern::Lit(Literal::Bool(*b)),
@@ -298,7 +324,7 @@ fn head_to_pattern(head: &Head, args: Vec<Pattern>) -> Pattern {
     }
 }
 
-fn missing_heads(heads: &[Head], scope: ConstructorScope) -> Vec<Pattern> {
+fn missing_heads(heads: &[Head], column: Option<&QualifiedName>, scope: ConstructorScope) -> Vec<Pattern> {
     match heads.first() {
         Some(Head::Bool(_)) => vec![Pattern::Lit(Literal::Bool(!heads.contains(&Head::Bool(true))))],
         Some(Head::Nil | Head::Cons) => {
@@ -311,12 +337,12 @@ fn missing_heads(heads: &[Head], scope: ConstructorScope) -> Vec<Pattern> {
                 }]
             }
         }
-        Some(Head::Variant(name)) => match scope.siblings(name) {
+        Some(Head::Variant(_)) => match column.and_then(|name| scope.siblings(name)) {
             Some(ctors) => ctors
                 .into_iter()
                 .filter(|(ctor, _)| !heads.contains(&Head::Variant(ctor.clone())))
                 .map(|(ctor, arity)| Pattern::Constructor {
-                    name: Ident::new(ctor, Span::new(0, 0)),
+                    name: witness_name(ctor, column),
                     args: (0..arity).map(|_| dummy(Pattern::Wildcard)).collect(),
                 })
                 .collect(),
@@ -339,14 +365,15 @@ pub(super) fn missing_patterns(
         return if matrix.is_empty() { vec![vec![]] } else { vec![] };
     }
     let heads = column_heads(matrix);
+    let column = column_constructor(matrix);
     let mut found = Vec::new();
-    match complete_signature(&heads, scope) {
+    match complete_signature(&heads, column, scope) {
         Some(full) => {
             for (head, arity) in &full {
                 let specialized = specialize(matrix, head, *arity);
                 for sub in missing_patterns(&specialized, arity + width - 1, limit - found.len(), scope) {
                     let (ctor_args, rest) = sub.split_at(*arity);
-                    let mut witness = vec![head_to_pattern(head, ctor_args.to_vec())];
+                    let mut witness = vec![head_to_pattern(head, ctor_args.to_vec(), column)];
                     witness.extend_from_slice(rest);
                     found.push(witness);
                 }
@@ -357,7 +384,7 @@ pub(super) fn missing_patterns(
         }
         None => {
             let rests = missing_patterns(&default_matrix(matrix), width - 1, limit, scope);
-            for head in missing_heads(&heads, scope) {
+            for head in missing_heads(&heads, column, scope) {
                 for rest in &rests {
                     if found.len() == limit {
                         return found;
