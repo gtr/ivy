@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::{LexError, ParseError, ParseResult};
 use crate::lexer;
 use crate::token::{Token, TokenKind};
@@ -12,13 +14,39 @@ use ivy_syntax::{BinOp, UnaryOp};
 use ivy_syntax::{Span, Spanned};
 
 pub fn parse(source: &str) -> ParseResult<Program> {
-    let tokens = lex(source)?;
+    parse_keeping_surface(source).map(|parsed| parsed.program)
+}
+
+/// A surface form the parser rewrites into a core form
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Sugar {
+    Pipe,
+    Interpolation,
+    LetIn,
+    Newtype,
+    TopLevelExpr,
+    LetSig,
+}
+
+pub(crate) struct Parsed {
+    pub program: Program,
+    pub comments: Vec<Span>,
+    pub sugar: HashSet<(Span, Sugar)>,
+}
+
+pub(crate) fn parse_keeping_surface(source: &str) -> ParseResult<Parsed> {
+    let (tokens, comments) = lexer::lex_with_comments(source).map_err(|error| lex_error(&error))?;
     let mut parser = Parser::new(&tokens);
-    parser.parse_program()
+    let program = parser.parse_program()?;
+    Ok(Parsed {
+        program,
+        comments,
+        sugar: parser.sugar,
+    })
 }
 
 pub fn parse_type(source: &str) -> ParseResult<Spanned<TypeExpr>> {
-    let tokens = lex(source)?;
+    let tokens = lexer::lex(source).map_err(|error| lex_error(&error))?;
     let mut parser = Parser::new(&tokens);
     let ty = parser.parse_type_expr()?;
     if !parser.is_at_end() {
@@ -27,8 +55,8 @@ pub fn parse_type(source: &str) -> ParseResult<Spanned<TypeExpr>> {
     Ok(ty)
 }
 
-fn lex(source: &str) -> ParseResult<Vec<Token>> {
-    lexer::lex(source).map_err(|e| match e {
+fn lex_error(error: &LexError) -> ParseError {
+    match *error {
         LexError::UnexpectedChar { ch, span } => ParseError::UnexpectedChar {
             ch,
             span,
@@ -44,17 +72,22 @@ fn lex(source: &str) -> ParseResult<Vec<Token>> {
             sequence: format!("\\{}", ch),
             span,
         },
-    })
+    }
 }
 
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    sugar: HashSet<(Span, Sugar)>,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            sugar: HashSet::new(),
+        }
     }
 
     fn current(&self) -> &Token {
@@ -157,8 +190,9 @@ impl<'a> Parser<'a> {
 
         // Check for pub modifier
         let is_pub = self.match_token(TokenKind::Pub).is_some();
+        let keyword = self.peek();
 
-        let decl = match self.peek() {
+        let decl = match keyword {
             TokenKind::Module => self.parse_module_decl()?,
             TokenKind::Import | TokenKind::From => self.parse_import_decl()?,
             TokenKind::Type => self.parse_type_decl(is_pub)?,
@@ -175,6 +209,7 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr()?;
                 self.expect(TokenKind::Semi)?;
                 let span = self.span_from(start);
+                self.sugar.insert((span, Sugar::TopLevelExpr));
                 return Ok(Spanned::new(
                     Decl::Let {
                         is_pub: false,
@@ -189,6 +224,9 @@ impl<'a> Parser<'a> {
         };
 
         let span = self.span_from(start);
+        if keyword == TokenKind::Newtype {
+            self.sugar.insert((span, Sugar::Newtype));
+        }
         Ok(Spanned::new(decl, span))
     }
 
@@ -438,8 +476,13 @@ impl<'a> Parser<'a> {
             // Check if this is just a signature (;) or has a body (=>)
             if self.match_token(TokenKind::Semi).is_some() {
                 let span = self.span_from(start);
-                let ty = self.build_fn_type_from_params(&params, return_ty, span)?;
-                Ok(TraitItem::Signature { name, ty, span })
+                let ty = self.build_fn_type_from_params(&params, return_ty.clone(), span)?;
+                Ok(TraitItem::Signature {
+                    name,
+                    ty,
+                    as_written: Some((params, return_ty)),
+                    span,
+                })
             } else if self.match_token(TokenKind::FatArrow).is_some() {
                 let body_expr = self.parse_expr()?;
                 self.expect(TokenKind::Semi)?;
@@ -481,7 +524,12 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type_expr()?;
             self.expect(TokenKind::Semi)?;
             let span = self.span_from(start);
-            Ok(TraitItem::Signature { name, ty, span })
+            Ok(TraitItem::Signature {
+                name,
+                ty,
+                as_written: None,
+                span,
+            })
         } else {
             Err(self.unexpected("'(' or ':'"))
         }
@@ -673,6 +721,7 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type_expr()?;
             self.expect(TokenKind::Semi)?;
             let span = self.span_from(start);
+            self.sugar.insert((span, Sugar::LetSig));
             return Ok(Decl::TypeSig { is_pub, name, ty, span });
         }
 
@@ -851,6 +900,7 @@ impl<'a> Parser<'a> {
         if self.match_token(TokenKind::In).is_some() {
             let body = self.parse_expr()?;
             let span = self.span_from(start);
+            self.sugar.insert((span, Sugar::LetIn));
             Ok(Spanned::new(
                 Expr::Do {
                     body: vec![let_expr, body],
@@ -998,6 +1048,7 @@ impl<'a> Parser<'a> {
         while self.match_token(TokenKind::PipeGt).is_some() {
             let right = self.parse_concat_expr()?;
             let span = self.span_from(start);
+            self.sugar.insert((span, Sugar::Pipe));
             left = Spanned::new(
                 Expr::Call {
                     callee: Box::new(right),
@@ -1505,6 +1556,7 @@ impl<'a> Parser<'a> {
         }
 
         let span = self.span_from(start);
+        self.sugar.insert((span, Sugar::Interpolation));
         let mut parts = parts.into_iter().rev();
         let last = parts.next().expect("an interpolated string has at least one hole");
         let expr = parts.fold(last, |right, left| {

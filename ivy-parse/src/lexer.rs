@@ -6,8 +6,13 @@ use ivy_syntax::Span;
 
 /// Lex the entire input into a vector of tokens.
 pub fn lex(input: &str) -> LexResult<Vec<Token>> {
+    lex_with_comments(input).map(|(tokens, _)| tokens)
+}
+
+pub(crate) fn lex_with_comments(input: &str) -> LexResult<(Vec<Token>, Vec<Span>)> {
     let mut lexer = Lexer::new(input);
-    lexer.tokenize()
+    let tokens = lexer.tokenize()?;
+    Ok((tokens, lexer.comments))
 }
 
 /// The lexer state.
@@ -20,6 +25,7 @@ struct Lexer<'a> {
     tokens: Vec<Token>,
     /// One entry per open interpolation hole.
     holes: Vec<Hole>,
+    comments: Vec<Span>,
 }
 
 struct Hole {
@@ -35,6 +41,7 @@ impl<'a> Lexer<'a> {
             offset: 0,
             tokens: Vec::new(),
             holes: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -110,14 +117,15 @@ impl<'a> Lexer<'a> {
 
             // Skip line comments: --
             if self.starts_with("--") {
+                let start = self.offset;
                 self.advance_by(2);
                 while let Some(ch) = self.peek() {
                     if ch == '\n' {
-                        self.advance();
                         break;
                     }
                     self.advance();
                 }
+                self.comments.push(Span::new(start, self.offset));
                 continue;
             }
 
@@ -126,6 +134,7 @@ impl<'a> Lexer<'a> {
                 let start = self.offset;
                 self.advance_by(2);
                 self.skip_block_comment(start)?;
+                self.comments.push(Span::new(start, self.offset));
                 continue;
             }
 

@@ -14,3 +14,7 @@ ivy-utils.workspace = true
 ivy-syntax.workspace = true
 thiserror.workspace = true
 miette.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+similar-asserts.workspace = true

@@ -182,6 +182,7 @@ pub enum TraitItem {
     Signature {
         name: Ident,
         ty: Spanned<TypeExpr>,
+        as_written: Option<(Vec<Param>, Option<Spanned<TypeExpr>>)>,
         span: Span,
     },
     DefaultImpl(FnDecl),

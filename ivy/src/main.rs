@@ -11,6 +11,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  ivy <file>        Run an Ivy program");
     println!("  ivy               Start the Ivy REPL");
+    println!("  ivy fmt <file>... Print files formatted (--write rewrites them in place)");
     println!();
     println!("Options:");
     println!("  -c, --check       Type check without running");
@@ -21,6 +22,11 @@ fn print_usage() {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "fmt") {
+        let paths = args[2..].to_vec();
+        on_large_stack(move || driver::format_files(&paths));
+        return;
+    }
 
     let mut show_tree = false;
     let mut type_check = false;
@@ -55,13 +61,17 @@ fn main() {
         i += 1;
     }
 
-    // TODO(gtr): temporary until we build a vm interpreter
+    on_large_stack(move || match file_path {
+        Some(path) => driver::run_file(&path, show_tree, type_check, no_prelude),
+        None => repl::repl(no_prelude),
+    });
+}
+
+// TODO(gtr): the evaluator needs this until we build the VM
+fn on_large_stack(run: impl FnOnce() + Send + 'static) {
     let child = Builder::new()
         .stack_size(256 * MB)
-        .spawn(move || match file_path {
-            Some(path) => driver::run_file(&path, show_tree, type_check, no_prelude),
-            None => repl::repl(no_prelude),
-        })
-        .expect("failed to spawn interpreter thread");
-    child.join().expect("interpreter thread panicked");
+        .spawn(run)
+        .expect("failed to spawn the ivy thread");
+    child.join().expect("the ivy thread panicked");
 }

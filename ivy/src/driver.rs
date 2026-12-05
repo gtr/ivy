@@ -139,6 +139,42 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
     }
 }
 
+pub(crate) fn format_files(args: &[String]) {
+    let write = args.iter().any(|arg| arg == "--write");
+    let paths: Vec<_> = args.iter().filter(|arg| *arg != "--write").collect();
+    if paths.is_empty() {
+        eprintln!("Usage: ivy fmt [--write] <file>...");
+        process::exit(1);
+    }
+    let mut failed = false;
+    for path in paths {
+        let source = match fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("Error reading file '{}': {}", path, e);
+                failed = true;
+                continue;
+            }
+        };
+        match ivy_parse::format(&source) {
+            Ok(formatted) if write => {
+                if let Err(e) = fs::write(path, formatted) {
+                    eprintln!("Error writing file '{}': {}", path, e);
+                    failed = true;
+                }
+            }
+            Ok(formatted) => print!("{formatted}"),
+            Err(e) => {
+                print_parse_error(e, &source, path);
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        process::exit(1);
+    }
+}
+
 /// Build search paths for a file, prepending its parent directory.
 fn build_search_paths(path: &str) -> Vec<PathBuf> {
     let mut search_paths = ivy_utils::get_default_search_paths();
