@@ -1,12 +1,12 @@
 mod doc;
 mod spelling;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashSet;
 use std::ptr;
 
-use ivy_syntax::decl::{ImportKind, TraitItem};
+use ivy_syntax::decl::{ImportKind, TraitItem, Variant};
 use ivy_syntax::{
     BinOp, Decl, Expr, FieldInit, FnBody, FnDecl, Ident, Literal, MatchArm, Param, Pattern, Program, Span, Spanned,
     TypeBody, TypeExpr, UnaryOp,
@@ -256,14 +256,34 @@ impl Printer<'_> {
                 ));
                 let body = match body {
                     TypeBody::Sum(variants) if newtype => concat([text(" "), ty(&variants[0].fields[0])]),
-                    TypeBody::Sum(variants) => nest(self.vertical(
-                        variants,
-                        |variant| variant.span,
-                        |_, variant| match variant.fields.as_slice() {
-                            [] => text(format!("| {}", variant.name)),
-                            fields => text(format!("| {}({})", variant.name, types(fields))),
-                        },
-                    )),
+                    TypeBody::Sum(variants) => {
+                        let variant_text = |variant: &Variant| match variant.fields.as_slice() {
+                            [] => variant.name.to_string(),
+                            fields => format!("{}({})", variant.name, types(fields)),
+                        };
+                        let spaced = variants
+                            .iter()
+                            .skip(1)
+                            .any(|variant| self.blank_line_before(variant.span.start));
+                        let flat = !spaced && !self.has_comments_before(decl.span.end);
+                        let vertical = nest(self.vertical(
+                            variants,
+                            |variant| variant.span,
+                            |_, variant| text(format!("| {}", variant_text(variant))),
+                        ));
+                        if flat {
+                            let line = variants.iter().map(variant_text).collect::<Vec<_>>().join(" | ");
+                            // A lone constructor without fields needs its `|`, or it reads as an alias
+                            let bar = if matches!(variants.as_slice(), [only] if only.fields.is_empty()) {
+                                "| "
+                            } else {
+                                ""
+                            };
+                            Doc::Choice(Box::new(text(format!(" {bar}{line}"))), Box::new(vertical))
+                        } else {
+                            vertical
+                        }
+                    }
                     TypeBody::Record(fields) => {
                         let mut items = Vec::new();
                         for field in fields {
@@ -336,6 +356,7 @@ impl Printer<'_> {
                 let keyword = if self.is(*span, Sugar::LetSig) { "let" } else { "fn" };
                 text(format!("{}{keyword} {name} :: {};", visibility(*is_pub), type_text(ty)))
             }
+            Decl::Measure { is_pub, name } => text(format!("{}measure {name};", visibility(*is_pub))),
         }
     }
 
@@ -367,16 +388,9 @@ impl Printer<'_> {
         ]);
         let clause = match &fn_decl.body {
             FnBody::Expr(body) => self.hang(concat([head, text(" =>")]), body),
-            FnBody::Guards(guards) => {
-                let guards = self.vertical(
-                    guards,
-                    |guarded| guarded.span,
-                    |p, guarded| {
-                        let condition = p.expr(&guarded.guard);
-                        p.hang(spelling::guard(condition), &guarded.body)
-                    },
-                );
-                concat([head, nest(guards)])
+            FnBody::Guarded(guarded) => {
+                let head = self.guarded(head, &guarded.guard);
+                self.hang(head, &guarded.body)
             }
         };
         concat([clause, text(";")])
@@ -432,7 +446,7 @@ impl Printer<'_> {
                     tail = right;
                 }
                 let tail = self.expr(tail);
-                spelling::cons(heads, tail)
+                spelling::cons(heads, Some(tail))
             }
             Expr::Binary { .. } => self.binary(expr),
             Expr::Unary { op, operand } => {
@@ -605,15 +619,28 @@ impl Printer<'_> {
                 self.delimited(open, updates, Doc::Line, expr.span.end, "}", breaks)
             }
             Expr::Paren { inner } => concat([text("("), self.expr(inner), text(")")]),
+            Expr::Try { inner } => concat([self.expr(inner), text("?")]),
         }
     }
 
     fn arm(&mut self, arm: &MatchArm) -> Doc {
-        let pattern = self.pattern(&arm.pattern);
-        self.hang(
-            concat([text("| "), pattern, text(format!(" {}", spelling::ARM_ARROW))]),
-            &arm.body,
-        )
+        let head = concat([text("| "), self.pattern(&arm.pattern)]);
+        let head = match &arm.guard {
+            Some(guard) => self.guarded(head, guard),
+            None => concat([head, text(format!(" {}", spelling::ARM_ARROW))]),
+        };
+        self.hang(head, &arm.body)
+    }
+
+    /// `head`, then `if guard =>`; comments before the guard go before `if`, which moves to an indented line
+    fn guarded(&mut self, head: Doc, guard: &Spanned<Expr>) -> Doc {
+        let separator = if self.has_comments_before(guard.span.start) {
+            self.comments(guard.span.start)
+        } else {
+            text(" ")
+        };
+        let condition = self.expr(guard);
+        concat([head, nest(separator), spelling::guard(condition)])
     }
 
     fn field_inits(&mut self, fields: &[FieldInit]) -> Vec<Doc> {
@@ -748,7 +775,10 @@ impl Printer<'_> {
                     heads.push(self.primary_pattern(head));
                     tail = rest;
                 }
-                let tail = self.pattern(tail);
+                let tail = match tail.node {
+                    Pattern::Wildcard => None,
+                    _ => Some(self.pattern(tail)),
+                };
                 spelling::cons(heads, tail)
             }
             Pattern::Record { name, fields } => {

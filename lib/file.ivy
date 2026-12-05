@@ -12,9 +12,9 @@ module File;
 
 -- Join lines with newlines
 fn joinLines(xs: [String]): String => match xs with
-  | [] -> ""
-  | [x] -> x
-  | [x | rest] -> x ++ "\n" ++ joinLines(rest)
+    | [] => ""
+    | [x] => x
+    | [x, ..rest] => x ++ "\n" ++ joinLines(rest)
 end;
 
 -- Read the entire contents of a file as a string
@@ -31,13 +31,12 @@ pub fn appendFile(path: String, content: String): () => __appendFile(path, conte
 
 -- Write a list of lines to a file
 pub fn writeLines(path: String, lines: [String]): () => do {
-  let content = joinLines(lines);
-  __writeFile(path, content)
+    let content = joinLines(lines);
+    __writeFile(path, content)
 };
 
 -- Append a line to a file
-pub fn appendLine(path: String, line: String): () =>
-  __appendFile(path, line ++ "\n");
+pub fn appendLine(path: String, line: String): () => __appendFile(path, line ++ "\n");
 
 -- Check if a file exists
 pub fn exists(path: String): Bool => __fileExists(path);

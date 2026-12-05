@@ -8,7 +8,7 @@ pub enum Pattern {
     /// Wildcard: _
     Wildcard,
 
-    /// Literal pattern: 0, "hello", true
+    /// Literal pattern: 0, "hello", True
     Lit(Literal),
 
     /// Variable binding: x, name
@@ -26,7 +26,7 @@ pub enum Pattern {
     /// List pattern: [a, b, c]
     List { elements: Vec<Spanned<Pattern>> },
 
-    /// Cons pattern: head :: tail
+    /// Cons pattern: [first, ..rest]
     Cons {
         head: Box<Spanned<Pattern>>,
         tail: Box<Spanned<Pattern>>,
@@ -45,7 +45,7 @@ pub enum Pattern {
     },
 }
 
-/// Field pattern: name or name: pattern
+/// Field pattern: name or name = pattern
 #[derive(Debug, Clone)]
 pub struct FieldPattern {
     /// The field name.

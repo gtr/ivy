@@ -33,6 +33,9 @@ fn expr_refs(expr: &Expr, out: &mut HashSet<String>) {
         Expr::Match { scrutinee, arms } => {
             expr_refs(&scrutinee.node, out);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    expr_refs(&guard.node, out);
+                }
                 expr_refs(&arm.body.node, out);
             }
         }
@@ -43,7 +46,7 @@ fn expr_refs(expr: &Expr, out: &mut HashSet<String>) {
                 expr_refs(&arg.node, out);
             }
         }
-        Expr::Field { object, .. } => expr_refs(&object.node, out),
+        Expr::Field { object, .. } | Expr::Try { inner: object } => expr_refs(&object.node, out),
         Expr::Index { object, index } => {
             expr_refs(&object.node, out);
             expr_refs(&index.node, out);
@@ -76,11 +79,9 @@ fn expr_refs(expr: &Expr, out: &mut HashSet<String>) {
 fn fn_body_refs(body: &FnBody, out: &mut HashSet<String>) {
     match body {
         FnBody::Expr(e) => expr_refs(&e.node, out),
-        FnBody::Guards(guards) => {
-            for g in guards {
-                expr_refs(&g.guard.node, out);
-                expr_refs(&g.body.node, out);
-            }
+        FnBody::Guarded(guarded) => {
+            expr_refs(&guarded.guard.node, out);
+            expr_refs(&guarded.body.node, out);
         }
     }
 }

@@ -32,7 +32,7 @@ fn shape(source: &str) -> String {
     )
 }
 
-fn without_spans(debug: &str) -> String {
+pub(crate) fn without_spans(debug: &str) -> String {
     let mut out = String::new();
     let mut rest = debug;
     while let Some(start) = rest.find("Span { start: ") {
@@ -70,23 +70,19 @@ trait Show<a> {
 }
 type Handler = (Int -> Int) -> [Option<Int>];
 impl Eq for Unit {}
-fn classify(n: Int): String
-    | n < 0 => "negative"
-
-    | true => "positive";
 type T =
     | A
 
     | B;
 let m = match x with
-    | A -> 1
+    | A => 1
 
-    | B -> 2
+    | B => 2
 end;
-fn first([(A | B) | rest]) => rest;
+fn first([(A | B), ..rest]) => rest;
 fn either((A | B) | C) => - -1;
-fn rec(Point { x, y: 0 }) => Point { x: x, y: 1.0 };
-fn upd(p) => { p | x: 2, y: 'q' };
+fn rec(Point { x, y = 0 }) => Point { x = x, y = 1.0 };
+fn upd(p) => { p | x = 2, y = 'q' };
 fn chars() => ['\'', '\\', '\n', '{'];
 fn get(x) => x[0].field;
 let xs =
@@ -95,6 +91,29 @@ let xs =
 let e = match x with end;
 let x = [1, 2 {- c -}];
 fn p(x: (Int, Int) {- c -}) => x;
+fn positive(n) if n > 0 => True;
+fn pair([_, ..]) => False;
+fn skip([first, second, ..rest]) => [first, ..rest];
+let flip = not ready and done;
+let differs = (not a) == b;
+let negated = not (a == b);
+let sign = match number with
+    | value if value > 0 => 1
+    | _ => 0
+end;
+fn classify(temperature) if temperature > 30
+    and temperature < 100
+    and temperature != 50
+    and temperature != 60
+    and temperature != 70 => "hot";
+fn sign(number) -- positive numbers only
+    if number > 0 => 1;
+let size = match value with
+    | Some(number)
+        -- a guard after a comment
+        if number > 0 => number
+    | _ => 0
+end;
 -- at the end
 "#;
     assert_formats(source, source);
@@ -112,9 +131,9 @@ let xs = [1, -- first
   2,
   {- inline -} 3];
 fn h(x) => match x with
-| A -> 1 -- one
+| A => 1 -- one
 -- before B
-| B -> 2
+| B => 2
 end;
 let escaped = "\{new\}";
 type Shape = | Circle(Float) | Rect(Float, Float);
@@ -130,26 +149,30 @@ fn g() => x {- before the semicolon -};
 fn f(x, -- c
   y) => a;
 let s = "a{x {- c -}}b";
-let t = "n {match x with | A -> 1 | B -> 2 end} m";
+let t = "n {match x with | A => 1 | B => 2 end} m";
 let y = do { a {- c -} };
-let w = match y with | A -> 1 {- c -} end;
+let w = match y with | A => 1 {- c -} end;
 let wide = {- é
 éééééééééééééééééééé -} f(argument, argument, argument, argument, argument, argument, argument);
 let point = Point {
-  x: 1, y: 2 };
-let flat = Point { x: 1, y: 2 };
+  x = 1, y = 2 };
+let flat = Point { x = 1, y = 2 };
 let xs = [
   1, 2, 3];
 let call = f(
   a, b);
 let moved = { p |
-  x: 1 };
+  x = 1 };
 type Pair = {
   left: Int, right: Int };
 let hug = f(
   a, fn (x) => x);
 let t = (
   1, 2);
+type Coin = Heads | Tails;
+type Wrapper = Wrapper(Int);
+type Unit = Only;
+type Lone = | Only;
 "#,
         r#"module Demo;
 -- two blank lines below collapse to one
@@ -162,14 +185,12 @@ let xs = [
     3
 ];
 fn h(x) => match x with
-    | A -> 1 -- one
+    | A => 1 -- one
     -- before B
-    | B -> 2
+    | B => 2
 end;
 let escaped = "\{new}";
-type Shape =
-    | Circle(Float)
-    | Rect(Float, Float);
+type Shape = Circle(Float) | Rect(Float, Float);
 type Point<a> = { x: a, y: a };
 impl Show for Pair<a, b> where Show<a>, Show<b> {
     fn show(Pair(x, y)) => "pair";
@@ -199,23 +220,23 @@ fn f(
 let s = "a{x {- c -} }b";
 let t =
     "n {match x with
-        | A -> 1
-        | B -> 2
+        | A => 1
+        | B => 2
     end} m";
 let y = do {
     a {- c -}
 };
 let w = match y with
-    | A -> 1 {- c -}
+    | A => 1 {- c -}
 end;
 let wide = {- é
 éééééééééééééééééééé -}
     f(argument, argument, argument, argument, argument, argument, argument);
 let point = Point {
-    x: 1,
-    y: 2
+    x = 1,
+    y = 2
 };
-let flat = Point { x: 1, y: 2 };
+let flat = Point { x = 1, y = 2 };
 let xs = [
     1,
     2,
@@ -226,7 +247,7 @@ let call = f(
     b
 );
 let moved = { p |
-    x: 1
+    x = 1
 };
 type Pair = {
     left: Int,
@@ -240,6 +261,10 @@ let t = (
     1,
     2
 );
+type Coin = Heads | Tails;
+type Wrapper = Wrapper(Int);
+type Unit = Only;
+type Lone = | Only;
 "#,
     );
 }
@@ -247,21 +272,21 @@ let t = (
 #[test]
 fn long_lines_break() {
     assert_formats(
-        r#"fn keyword(characters: [Char], expectedWord: String, value: Json): Option<Parsed<Json>> => match matchKeyword(characters, expectedWord) with | Some(rest) -> ok(value, rest) | None -> None end;
-fn elements(characters: [Char]): Option<Parsed<Json>> => andThen(parseValue(characters), fn (parsed) => match parsed.rest with | [] -> None | _ -> Some(parsed) end);
+        r#"fn keyword(characters: [Char], expectedWord: String, value: Json): Option<Parsed<Json>> => match matchKeyword(characters, expectedWord) with | Some(rest) => ok(value, rest) | None => None end;
+fn elements(characters: [Char]): Option<Parsed<Json>> => andThen(parseValue(characters), fn (parsed) => match parsed.rest with | [] => None | _ => Some(parsed) end);
 fn totals(orders) => orders |> filter(fn (order) => order.paid and order.shipped) |> map(fn (order) => order.amount * order.quantity) |> sum;
 fn describe(shape: Shape, label: String, verbose: Bool): String => "{label}: " ++ describeShape(shape, verbose) ++ " (area " ++ show(area(shape)) ++ ")";
-let origin = Point { x: 0.0, y: 0.0, label: "the origin of the coordinate system", visible: true, weight: 1, tags: ["center", "zero"] };
+let origin = Point { x = 0.0, y = 0.0, label = "the origin of the coordinate system", visible = True, weight = 1, tags = ["center", "zero"] };
 "#,
         r#"fn keyword(characters: [Char], expectedWord: String, value: Json): Option<Parsed<Json>> =>
     match matchKeyword(characters, expectedWord) with
-        | Some(rest) -> ok(value, rest)
-        | None -> None
+        | Some(rest) => ok(value, rest)
+        | None => None
     end;
 fn elements(characters: [Char]): Option<Parsed<Json>> =>
     andThen(parseValue(characters), fn (parsed) => match parsed.rest with
-        | [] -> None
-        | _ -> Some(parsed)
+        | [] => None
+        | _ => Some(parsed)
     end);
 fn totals(orders) =>
     orders
@@ -271,12 +296,12 @@ fn totals(orders) =>
 fn describe(shape: Shape, label: String, verbose: Bool): String =>
     "{label}: " ++ describeShape(shape, verbose) ++ " (area " ++ show(area(shape)) ++ ")";
 let origin = Point {
-    x: 0.0,
-    y: 0.0,
-    label: "the origin of the coordinate system",
-    visible: true,
-    weight: 1,
-    tags: ["center", "zero"]
+    x = 0.0,
+    y = 0.0,
+    label = "the origin of the coordinate system",
+    visible = True,
+    weight = 1,
+    tags = ["center", "zero"]
 };
 "#,
     );
@@ -310,7 +335,7 @@ fn deep_nesting() {
             let parens = format!("let x = {}1{};", "(".repeat(depth), ")".repeat(depth));
             let mut matches = String::from("1");
             for _ in 0..depth {
-                matches = format!("match x with | A -> {matches} | _ -> fn (y) => if y then 0 else 1 end");
+                matches = format!("match x with | A => {matches} | _ => fn (y) => if y then 0 else 1 end");
             }
             let matches = format!("let x = {matches};");
             for source in [lists, parens, matches] {
@@ -392,9 +417,15 @@ fn pattern() -> impl Strategy<Value = Spanned<Pattern>> + Clone {
             (qualified_name(), vec(inner.clone(), 1..3)).prop_map(|(name, args)| Pattern::Constructor { name, args }),
             vec(inner.clone(), 2..4).prop_map(|elements| Pattern::Tuple { elements }),
             vec(inner.clone(), 0..3).prop_map(|elements| Pattern::List { elements }),
-            (inner.clone(), inner.clone()).prop_map(|(head, tail)| Pattern::Cons {
-                head: Box::new(head),
-                tail: Box::new(tail),
+            (vec(inner.clone(), 1..3), prop::option::of(value_name())).prop_map(|(heads, rest)| {
+                let tail = spanned(rest.map_or(Pattern::Wildcard, Pattern::Var));
+                let cons = heads.into_iter().rev().fold(tail, |tail, head| {
+                    spanned(Pattern::Cons {
+                        head: Box::new(head),
+                        tail: Box::new(tail),
+                    })
+                });
+                cons.node
             }),
             (qualified_name(), vec(field, 0..3)).prop_map(|(name, fields)| Pattern::Record { name, fields }),
             (inner.clone(), inner).prop_map(|(left, right)| Pattern::Or {
@@ -415,6 +446,7 @@ fn is_atomic(expr: &Expr) -> bool {
         | Expr::Call { .. }
         | Expr::Field { .. }
         | Expr::Index { .. }
+        | Expr::Try { .. }
         | Expr::Paren { .. }
         | Expr::Tuple { .. }
         | Expr::List { .. }
@@ -442,7 +474,9 @@ fn binary(left: Spanned<Expr>, op: BinOp, right: Spanned<Expr>) -> Expr {
                 let inner = super::precedence(inner.node);
                 inner as u8 > level as u8 || (inner == level && associative && own_side)
             }
-            Expr::Unary { .. } => true,
+            Expr::Unary { op: unary, .. } => {
+                unary.node == UnaryOp::Neg || matches!(level, super::Precedence::Or | super::Precedence::And)
+            }
             expr => is_atomic(expr),
         }
     };
@@ -488,7 +522,8 @@ fn expr() -> impl Strategy<Value = Spanned<Expr>> {
                 value: Box::new(value),
             })),
         ];
-        let arm = (pattern(), inner.clone()).prop_map(|(pattern, body)| MatchArm::new(pattern, body, Span::default()));
+        let arm = (pattern(), prop::option::of(inner.clone()), inner.clone())
+            .prop_map(|(pattern, guard, body)| MatchArm::new(pattern, guard, body, Span::default()));
         prop_oneof![
             (inner.clone(), ops, inner.clone()).prop_map(|(left, op, right)| binary(left, op, right)),
             (inner.clone(), inner.clone()).prop_map(|(head, tail)| Expr::Binary {
@@ -499,8 +534,13 @@ fn expr() -> impl Strategy<Value = Spanned<Expr>> {
             (prop::sample::select(&[UnaryOp::Neg, UnaryOp::Not][..]), inner.clone()).prop_map(|(op, operand)| {
                 Expr::Unary {
                     op: spanned(op),
-                    operand: Box::new(parenthesized(operand, |expr| {
-                        is_atomic(expr) || matches!(expr, Expr::Unary { .. })
+                    operand: Box::new(parenthesized(operand, |expr| match expr {
+                        Expr::Unary { op: inner, .. } => op == UnaryOp::Not || inner.node == UnaryOp::Neg,
+                        Expr::Binary { op: inner, .. } if op == UnaryOp::Not && inner.node != BinOp::Cons => !matches!(
+                            super::precedence(inner.node),
+                            super::Precedence::Or | super::Precedence::And
+                        ),
+                        expr => is_atomic(expr),
                     })),
                 }
             }),
@@ -532,6 +572,9 @@ fn expr() -> impl Strategy<Value = Spanned<Expr>> {
                 object: Box::new(parenthesized(object, is_atomic)),
                 index: Box::new(index),
             }),
+            inner.clone().prop_map(|inner| Expr::Try {
+                inner: Box::new(parenthesized(inner, is_atomic)),
+            }),
             vec(statement, 0..4).prop_map(|body| Expr::Do { body }),
             vec(inner.clone(), 2..4).prop_map(|elements| Expr::Tuple { elements }),
             vec(inner.clone(), 0..4).prop_map(|elements| Expr::List { elements }),
@@ -549,12 +592,7 @@ fn expr() -> impl Strategy<Value = Spanned<Expr>> {
 fn decl() -> impl Strategy<Value = Spanned<Decl>> {
     let body = prop_oneof![
         expr().prop_map(FnBody::Expr),
-        vec((expr(), expr()), 1..3).prop_map(|guards| FnBody::Guards(
-            guards
-                .into_iter()
-                .map(|(guard, body)| GuardedExpr::new(guard, body, Span::default()))
-                .collect()
-        )),
+        (expr(), expr()).prop_map(|(guard, body)| FnBody::Guarded(GuardedExpr::new(guard, body, Span::default()))),
     ];
     let variant =
         (type_name(), vec(type_expr(), 0..3)).prop_map(|(name, fields)| Variant::new(name, fields, Span::default()));

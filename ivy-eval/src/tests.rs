@@ -139,7 +139,7 @@ mod value_tests {
     #[test]
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Unit), "()");
-        assert_eq!(format!("{}", Value::Bool(true)), "true");
+        assert_eq!(format!("{}", Value::Bool(true)), "True");
         assert_eq!(format!("{}", Value::Int(42)), "42");
         assert_eq!(format!("{}", Value::String("hi".to_string())), "hi");
         assert_eq!(format!("{:?}", Value::String("hi".to_string())), "\"hi\"");
@@ -161,8 +161,8 @@ mod interpreter_tests {
     #[test]
     fn test_literals() {
         assert!(matches!(eval("42;"), Ok(Value::Int(42))));
-        assert!(matches!(eval("true;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("false;"), Ok(Value::Bool(false))));
+        assert!(matches!(eval("True;"), Ok(Value::Bool(true))));
+        assert!(matches!(eval("False;"), Ok(Value::Bool(false))));
         assert!(matches!(eval("();"), Ok(Value::Unit)));
     }
 
@@ -258,18 +258,18 @@ mod interpreter_tests {
 
     #[test]
     fn test_boolean_ops() {
-        assert!(matches!(eval("true and true;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("true and false;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("false or true;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("false or false;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("!true;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("!false;"), Ok(Value::Bool(true))));
+        assert!(matches!(eval("True and True;"), Ok(Value::Bool(true))));
+        assert!(matches!(eval("True and False;"), Ok(Value::Bool(false))));
+        assert!(matches!(eval("False or True;"), Ok(Value::Bool(true))));
+        assert!(matches!(eval("False or False;"), Ok(Value::Bool(false))));
+        assert!(matches!(eval("not True;"), Ok(Value::Bool(false))));
+        assert!(matches!(eval("not False;"), Ok(Value::Bool(true))));
     }
 
     #[test]
     fn test_short_circuit() {
-        assert!(matches!(eval("false and (1/0 == 1);"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("true or (1/0 == 1);"), Ok(Value::Bool(true))));
+        assert!(matches!(eval("False and (1/0 == 1);"), Ok(Value::Bool(false))));
+        assert!(matches!(eval("True or (1/0 == 1);"), Ok(Value::Bool(true))));
     }
 
     #[test]
@@ -293,9 +293,9 @@ mod interpreter_tests {
 
     #[test]
     fn test_string_interpolation_ignores_local_show() {
-        let example = r#"fn display(show: Bool): String => "flag={show}"; display(true);"#;
+        let example = r#"fn display(show: Bool): String => "flag={show}"; display(True);"#;
         if let Ok(Value::String(s)) = eval(example) {
-            assert_eq!(s, "flag=true");
+            assert_eq!(s, "flag=True");
         } else {
             panic!("Expected string");
         }
@@ -323,8 +323,8 @@ mod interpreter_tests {
 
     #[test]
     fn test_if_expression() {
-        assert!(matches!(eval("if true then 1 else 2;"), Ok(Value::Int(1))));
-        assert!(matches!(eval("if false then 1 else 2;"), Ok(Value::Int(2))));
+        assert!(matches!(eval("if True then 1 else 2;"), Ok(Value::Int(1))));
+        assert!(matches!(eval("if False then 1 else 2;"), Ok(Value::Int(2))));
     }
 
     #[test]
@@ -390,7 +390,7 @@ mod interpreter_tests {
 
     #[test]
     fn test_cons_operator() {
-        if let Ok(Value::List(l)) = eval("[1 | [2, 3]];") {
+        if let Ok(Value::List(l)) = eval("[1, ..[2, 3]];") {
             let vec = l.to_vec();
             assert_eq!(vec.len(), 3);
             assert!(matches!(vec[0], Value::Int(1)));
@@ -419,8 +419,8 @@ mod interpreter_tests {
         let code = r#"
       type Option<a> = | None | Some(a);
       match Some(42) with
-      | None -> 0
-      | Some(x) -> x
+      | None => 0
+      | Some(x) => x
       end;
     "#;
         assert!(matches!(eval(code), Ok(Value::Int(42))));
@@ -430,8 +430,8 @@ mod interpreter_tests {
     fn test_match_list() {
         let code = r#"
       match [1, 2, 3] with
-      | [] -> 0
-      | [x | _] -> x
+      | [] => 0
+      | [x, ..] => x
       end;
     "#;
         assert!(matches!(eval(code), Ok(Value::Int(1))));
@@ -466,7 +466,7 @@ mod interpreter_tests {
     fn test_record_type() {
         let code = r#"
       type Point = { x: Int, y: Int };
-      Point { x: 10, y: 20 };
+      Point { x = 10, y = 20 };
     "#;
         if let Ok(Value::Record { type_name, fields }) = eval(code) {
             assert_eq!(type_name, "Point");
@@ -481,7 +481,7 @@ mod interpreter_tests {
     fn test_record_field_access() {
         let code = r#"
       type Point = { x: Int, y: Int };
-      let p = Point { x: 10, y: 20 };
+      let p = Point { x = 10, y = 20 };
       p.x;
     "#;
         assert!(matches!(eval(code), Ok(Value::Int(10))));
@@ -501,17 +501,35 @@ mod interpreter_tests {
     #[test]
     fn test_guarded_function() {
         let code = r#"
-      fn classify(n)
-        | n < 0 => "negative"
-        | n == 0 => "zero"
-        | n > 0 => "positive";
-      classify(-5);
+      fn classify(n) if n < 0 => "negative";
+      fn classify(n) if n == 0 => "zero";
+      fn classify(n) if n > 0 => "positive";
+      classify(5);
     "#;
         if let Ok(Value::String(s)) = eval(code) {
-            assert_eq!(s, "negative");
+            assert_eq!(s, "positive");
         } else {
             panic!("Expected string");
         }
+    }
+
+    #[test]
+    fn test_match_guard_falls_through() {
+        let code = r#"
+      type Amount = | Count(Int) | Unknown;
+      fn describe(amount) => match amount with
+        | Count(number) if number > 10 => "large"
+        | Count(number) if number > 0 => "small"
+        | _ => "other"
+      end;
+      [describe(Count(50)), describe(Count(5)), describe(Count(-5)), describe(Unknown)];
+    "#;
+        let described = match eval(code) {
+            Ok(Value::List(described)) => described.to_vec(),
+            other => panic!("expected a list, got {other:?}"),
+        };
+        let described: Vec<String> = described.iter().map(ToString::to_string).collect();
+        assert_eq!(described, ["large", "small", "other", "other"]);
     }
 
     #[test]
@@ -526,7 +544,7 @@ mod interpreter_tests {
 
     #[test]
     fn test_type_error() {
-        assert!(eval("1 + true;").is_err());
+        assert!(eval("1 + True;").is_err());
     }
 
     #[test]
@@ -568,8 +586,8 @@ mod interpreter_tests {
     #[test]
     fn test_trait_dispatch_bool() {
         let code = "trait Show<a> { fn show(x: a): String; } \
-                    impl Show for Bool { fn show(true) => \"true\"; fn show(false) => \"false\"; } \
-                    show(true);";
+                    impl Show for Bool { fn show(True) => \"true\"; fn show(False) => \"false\"; } \
+                    show(True);";
         assert!(matches!(eval_no_prelude(code), Ok(Value::String(ref s)) if s == "true"));
     }
 
@@ -599,14 +617,14 @@ mod interpreter_tests {
     fn test_default_method_uses_trait_dispatch() {
         let code = "trait Eq<a> { \
                         fn eq(x: a, y: a): Bool; \
-                        fn neq(x: a, y: a): Bool => !(eq(x, y)); \
+                        fn neq(x: a, y: a): Bool => not (eq(x, y)); \
                     } \
                     impl Eq for Bool { \
-                        fn eq(true, true) => true; \
-                        fn eq(false, false) => true; \
-                        fn eq(_, _) => false; \
+                        fn eq(True, True) => True; \
+                        fn eq(False, False) => True; \
+                        fn eq(_, _) => False; \
                     } \
-                    neq(true, false);";
+                    neq(True, False);";
         assert!(matches!(eval_no_prelude(code), Ok(Value::Bool(true))));
     }
 
@@ -620,9 +638,9 @@ mod interpreter_tests {
 
     #[test]
     fn test_tco_mutual_recursion_deep() {
-        let code = "fn isEven(0) => true; \
+        let code = "fn isEven(0) => True; \
                     fn isEven(n) => isOdd(n - 1); \
-                    fn isOdd(0) => false; \
+                    fn isOdd(0) => False; \
                     fn isOdd(n) => isEven(n - 1); \
                     isEven(1000000);";
         assert!(matches!(eval(code), Ok(Value::Bool(true))));
@@ -631,7 +649,7 @@ mod interpreter_tests {
     #[test]
     fn test_tco_tail_call_in_match() {
         let code = "fn count(0, acc) => acc; \
-                    fn count(n, acc) => match n with | _ -> count(n - 1, acc + 1) end; \
+                    fn count(n, acc) => match n with | _ => count(n - 1, acc + 1) end; \
                     count(1000000, 0);";
         assert!(matches!(eval(code), Ok(Value::Int(1000000))));
     }
@@ -675,10 +693,34 @@ mod interpreter_tests {
         .unwrap();
         let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
         let program =
-            ivy_parse::parse("from Shapes import Shape;\nmatch Blank with | Dot -> 1 | Blank -> 2 end;").unwrap();
+            ivy_parse::parse("from Shapes import Shape;\nmatch Blank with | Dot => 1 | Blank => 2 end;").unwrap();
         let result = Interpreter::new().eval_program_with_loader(&program, &mut loader);
         fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(result, Ok(Value::Int(2))), "{result:?}");
+    }
+
+    #[test]
+    fn test_importing_a_public_measure() {
+        let dir = env::temp_dir().join(format!("ivy-import-measure-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("units.ivy"),
+            "module Units;\npub measure meter;\nmeasure secret;\n",
+        )
+        .unwrap();
+        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
+        let mut run = |code: &str| {
+            let program = ivy_parse::parse(code).unwrap();
+            Interpreter::new().eval_program_with_loader(&program, &mut loader)
+        };
+        let public = run("from Units import meter;\n1;");
+        let private = run("from Units import secret;\n1;");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(public, Ok(Value::Int(1))), "{public:?}");
+        assert!(
+            matches!(private, Err(crate::EvalError::PrivateItem { .. })),
+            "{private:?}"
+        );
     }
 
     #[test]
@@ -692,8 +734,8 @@ mod interpreter_tests {
         .unwrap();
         let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
         let program = ivy_parse::parse(
-            "import Geo as Shapes;\nlet point = Shapes.Point { x: 3 };\n\
-             match Shapes.Square(point.x) with | Shapes.Dot(side) -> side | Shapes.Square(side) -> side * side end;",
+            "import Geo as Shapes;\nlet point = Shapes.Point { x = 3 };\n\
+             match Shapes.Square(point.x) with | Shapes.Dot(side) => side | Shapes.Square(side) => side * side end;",
         )
         .unwrap();
         let mut interp = Interpreter::new();

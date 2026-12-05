@@ -21,10 +21,7 @@ fn length(s: String): Int => __strLength(s);
 fn trim(s: String): String => __strTrim(s);
 
 -- Check if a string is empty
-fn empty?(s: String): Bool => __strLength(s) == 0;
-
--- Check if a string is not empty
-fn notEmpty?(s: String): Bool => __strLength(s) > 0;
+fn isEmpty(s: String): Bool => __strLength(s) == 0;
 
 -- =============================================================================
 -- Substring Operations
@@ -68,15 +65,13 @@ fn split(s: String, delimiter: String): [String] => __strSplit(s, delimiter);
 
 -- Join a list of strings with a separator
 fn join(xs: [String], sep: String): String => match xs with
-  | [] -> ""
-  | [x] -> x
-  | [x | rest] -> x ++ sep ++ join(rest, sep)
+    | [] => ""
+    | [x] => x
+    | [x, ..rest] => x ++ sep ++ join(rest, sep)
 end;
 
 -- Repeat a string n times
-fn repeat(s: String, n: Int): String =>
-  if n <= 0 then ""
-  else s ++ repeat(s, n - 1);
+fn repeat(s: String, n: Int): String => if n <= 0 then "" else s ++ repeat(s, n - 1);
 
 -- =============================================================================
 -- Character Operations
@@ -86,24 +81,18 @@ fn repeat(s: String, n: Int): String =>
 pub fn chars(s: String): [Char] => __strChars(s);
 
 -- Get the first character of a string (as a string)
-fn first(s: String): Option<String> =>
-  if __strLength(s) == 0 then None
-  else Some(__strSubstring(s, 0, 1));
+fn first(s: String): Option<String> => if __strLength(s) == 0 then None else Some(__strSubstring(s, 0, 1));
 
 -- Get the last character of a string (as a string)
 fn last(s: String): Option<String> =>
-  let len = __strLength(s) in
-  if len == 0 then None
-  else Some(__strSubstring(s, len - 1, len));
+    let len = __strLength(s) in if len == 0 then None else Some(__strSubstring(s, len - 1, len));
 
 -- =============================================================================
 -- Predicates
 -- =============================================================================
 
 -- Check if a string consists only of whitespace
-fn blank?(s: String): Bool => __strLength(__strTrim(s)) == 0;
+fn isBlank(s: String): Bool => __strLength(__strTrim(s)) == 0;
 
 -- Check if two strings are equal (case-insensitive)
-fn equalsIgnoreCase(s1: String, s2: String): Bool =>
-  __strToLower(s1) == __strToLower(s2);
-
+fn equalsIgnoreCase(s1: String, s2: String): Bool => __strToLower(s1) == __strToLower(s2);

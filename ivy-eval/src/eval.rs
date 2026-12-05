@@ -281,8 +281,11 @@ impl Interpreter {
                             }),
                             _ => None,
                         });
+                        let measure = declarations.iter().any(
+                            |decl| matches!(&decl.node, Decl::Measure { is_pub: true, name } if name.name == item.name),
+                        );
                         let value = module_exports.get(&item.name);
-                        if value.is_none() && constructors.is_none() {
+                        if value.is_none() && constructors.is_none() && !measure {
                             return Err(EvalError::PrivateItem {
                                 name: item.name.clone(),
                                 module: module_name.clone(),
@@ -356,6 +359,14 @@ impl Interpreter {
                         for (name, val) in bindings {
                             self.env.define(&name, val, false);
                         }
+                        let passes = arm.guard.as_ref().map_or(Ok(true), |guard| {
+                            Ok(matches!(self.eval_expr(guard)?, Value::Bool(true)))
+                        });
+                        if !matches!(passes, Ok(true)) {
+                            self.env.pop_scope();
+                            passes?;
+                            continue;
+                        }
                         let result = self.eval_expr(&arm.body);
                         self.env.pop_scope();
                         return result;
@@ -390,6 +401,8 @@ impl Interpreter {
                 let idx = self.eval_expr(index)?;
                 self.access_index(&obj, &idx, span)
             }
+
+            Expr::Try { .. } => todo!("Result chaining"),
 
             Expr::Do { body } => {
                 self.env.push_scope();
@@ -473,6 +486,14 @@ impl Interpreter {
                         for (name, val) in bindings {
                             self.env.define(&name, val, false);
                         }
+                        let passes = arm.guard.as_ref().map_or(Ok(true), |guard| {
+                            Ok(matches!(self.eval_expr(guard)?, Value::Bool(true)))
+                        });
+                        if !matches!(passes, Ok(true)) {
+                            self.env.pop_scope();
+                            passes?;
+                            continue;
+                        }
                         let result = self.eval_expr_tail(&arm.body);
                         self.env.pop_scope();
                         return result;
@@ -537,13 +558,10 @@ impl Interpreter {
             }
             self.env.define(&method_name, value, false);
             if let TraitItem::DefaultImpl(fn_decl) = item {
-                defaults.insert(
-                    method_name,
-                    vec![FnClause {
-                        params: fn_decl.params.clone(),
-                        body: fn_decl.body.clone(),
-                    }],
-                );
+                defaults.entry(method_name).or_default().push(FnClause {
+                    params: fn_decl.params.clone(),
+                    body: fn_decl.body.clone(),
+                });
             }
         }
         self.trait_defaults
@@ -821,7 +839,8 @@ impl Interpreter {
     }
 
     fn run_multi_clause_body(&mut self, multi: &MultiClauseFn, args: &[Value], span: Span) -> EvalResult<Reduction> {
-        for clause in &multi.clauses {
+        let mut recursive = None;
+        'clauses: for clause in &multi.clauses {
             if clause.params.len() != args.len() {
                 continue;
             }
@@ -848,29 +867,21 @@ impl Interpreter {
                 }
 
                 if multi.recursion == RecursionMode::SelfBind {
-                    self.env
-                        .define(&multi.name, Value::MultiClause(Rc::new((*multi).clone())), false);
+                    // Built once per call: a guarded clause that falls through would otherwise copy the function again
+                    let value = recursive.get_or_insert_with(|| Value::MultiClause(Rc::new((*multi).clone())));
+                    self.env.define(&multi.name, value.clone(), false);
                 }
 
                 let result = match &clause.body {
                     FnBody::Expr(expr) => self.eval_expr_tail(expr),
-                    FnBody::Guards(guards) => 'guards: {
-                        let mut selected = None;
-                        for guard in guards {
-                            match self.eval_expr(&guard.guard) {
-                                Ok(Value::Bool(true)) => {
-                                    selected = Some(&guard.body);
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(e) => break 'guards Err(e),
-                            }
+                    FnBody::Guarded(guarded) => match self.eval_expr(&guarded.guard) {
+                        Ok(Value::Bool(true)) => self.eval_expr_tail(&guarded.body),
+                        Ok(_) => {
+                            self.env = saved_env;
+                            continue 'clauses;
                         }
-                        match selected {
-                            Some(body) => self.eval_expr_tail(body),
-                            None => Err(EvalError::MatchFailed { span }),
-                        }
-                    }
+                        Err(e) => Err(e),
+                    },
                 };
 
                 self.env = saved_env;
@@ -988,7 +999,7 @@ impl Interpreter {
                         self.env
                             .define(&fn_decl.name.name, Value::Closure(Rc::new(closure)), false);
                     }
-                    FnBody::Guards(_) => {
+                    FnBody::Guarded(_) => {
                         let clause = FnClause {
                             params: fn_decl.params.clone(),
                             body: fn_decl.body.clone(),
@@ -1008,6 +1019,8 @@ impl Interpreter {
 
             // Type signatures (were) handled by the type checker, noop in runtime
             Decl::TypeSig { .. } => Ok(Value::Unit),
+
+            Decl::Measure { .. } => Ok(Value::Unit),
         }
     }
 }

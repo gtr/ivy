@@ -2,16 +2,15 @@ fn factorial(0) => 1;
 fn factorial(number) => number * factorial(number - 1);
 
 fn countdown(0, accumulated) => accumulated;
-fn countdown(number, accumulated) => countdown(number - 1, [number | accumulated]);
+fn countdown(number, accumulated) => countdown(number - 1, [number, ..accumulated]);
 
-fn classify(number)
-  | number < 0 => "negative"
-  | number == 0 => "zero"
-  | true => "positive";
+fn classify(number) if number < 0 => "negative";
+fn classify(number) if number == 0 => "zero";
+fn classify(number) => "positive";
 
-fn isEven(0) => true;
+fn isEven(0) => True;
 fn isEven(number) => isOdd(number - 1);
-fn isOdd(0) => false;
+fn isOdd(0) => False;
 fn isOdd(number) => isEven(number - 1);
 
 let addTen = fn (first, second) => first + second;

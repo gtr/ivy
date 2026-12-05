@@ -1,11 +1,14 @@
 --- stdout
 red
 green and <0, 0>
-false
-true
-true
+False
+True
+True
 (red, <0, 0>)
-true
+True
 [red, green]
+True and False
+[True, False]
+Some(True)
 --- stderr
 --- exit 0

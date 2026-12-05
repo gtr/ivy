@@ -4,7 +4,7 @@ use super::matrix::{contains_record, row_count, rows, useful, ConstructorScope, 
 use crate::env::TypeEnv;
 use crate::error::TypeWarning;
 use crate::registry::TypeRegistry;
-use ivy_syntax::decl::{Decl, FnDecl};
+use ivy_syntax::decl::{Decl, FnBody, FnDecl};
 use ivy_syntax::pattern::Pattern;
 use ivy_syntax::{Param, Spanned};
 
@@ -60,6 +60,7 @@ pub fn unreachable_clause_warnings(
                 let covered_by = clauses[..index]
                     .iter()
                     .rev()
+                    .filter(|earlier| matches!(earlier.body, FnBody::Expr(_)))
                     .find(|earlier| {
                         let earlier_rows = rows(&columns(&earlier.params));
                         clause_rows.iter().all(|row| !useful(&earlier_rows, row, scope))
@@ -71,7 +72,10 @@ pub fn unreachable_clause_warnings(
                     covered_by,
                 });
             }
-            matrix.extend(clause_rows);
+            // A guarded clause can fall through: it doesn't cover the values it matches
+            if matches!(clause.body, FnBody::Expr(_)) {
+                matrix.extend(clause_rows);
+            }
         }
     }
     warnings
@@ -86,6 +90,29 @@ mod tests {
         let program = ivy_parse::parse(code).expect("parse failed");
         let (registry, env) = with_option();
         unreachable_clause_warnings(&program.declarations, &registry, &env)
+    }
+
+    #[test]
+    fn test_guarded_clause_covers_nothing() {
+        assert!(warnings("fn f(n) if n > 0 => 1;\nfn f(n) => 2;").is_empty());
+        let code = "fn f(n) => 2;\nfn f(n) if n > 0 => 1;\nfn f(m) => 3;";
+        let found: Vec<_> = warnings(code)
+            .into_iter()
+            .map(|warning| {
+                let TypeWarning::UnreachableClause { span, covered_by, .. } = warning else {
+                    panic!("expected an unreachable clause, got {warning:?}");
+                };
+                let covered_by = covered_by.expect("the first clause covers it");
+                (&code[span.start..span.end], &code[covered_by.start..covered_by.end])
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("fn f(n) if n > 0 => 1;", "fn f(n) => 2;"),
+                ("fn f(m) => 3;", "fn f(n) => 2;")
+            ]
+        );
     }
 
     #[test]
@@ -127,7 +154,7 @@ mod tests {
 
     #[test]
     fn test_bool_true_false_shadow_wildcard() {
-        let code = "fn f(true) => 1;\nfn f(false) => 2;\nfn f(_) => 3;";
+        let code = "fn f(True) => 1;\nfn f(False) => 2;\nfn f(_) => 3;";
         assert_eq!(warnings(code).len(), 1);
     }
 
@@ -139,13 +166,13 @@ mod tests {
 
     #[test]
     fn test_list_nil_cons_shadow_wildcard() {
-        let code = "fn f([]) => 0;\nfn f([_ | _]) => 1;\nfn f(_) => 2;";
+        let code = "fn f([]) => 0;\nfn f([_, ..]) => 1;\nfn f(_) => 2;";
         assert_eq!(warnings(code).len(), 1);
     }
 
     #[test]
     fn test_incomplete_bool_wildcard_reachable() {
-        let code = "fn f(true) => 1;\nfn f(_) => 2;";
+        let code = "fn f(True) => 1;\nfn f(_) => 2;";
         assert!(warnings(code).is_empty());
     }
 
@@ -163,28 +190,28 @@ mod tests {
 
     #[test]
     fn test_record_patterns_skip_analysis() {
-        let code = "type P = { x: Int };\nfn f(P { x: 0 }) => 0;\nfn f(P { x: _ }) => 1;";
+        let code = "type P = { x: Int };\nfn f(P { x = 0 }) => 0;\nfn f(P { x = _ }) => 1;";
         assert!(warnings(code).is_empty());
     }
 
     #[test]
     fn test_or_pattern_blowup_is_skipped() {
-        let small = ["true|false"; 3].join(", ");
+        let small = ["True|False"; 3].join(", ");
         assert_eq!(warnings(&format!("fn f(({small})) => 0;\nfn f(t) => 1;")).len(), 1);
 
-        let positions = ["true|false"; 22].join(", ");
+        let positions = ["True|False"; 22].join(", ");
         let code = format!("fn f(({positions})) => 0;\nfn f(t) => 1;");
         assert!(warnings(&code).is_empty());
     }
 
     #[test]
     fn test_small_or_product_still_analyzed() {
-        let code = "fn f(1|2, _) => 0;\nfn f(3, _) => 1;\nfn f(2, true) => 2;";
+        let code = "fn f(1|2, _) => 0;\nfn f(3, _) => 1;\nfn f(2, True) => 2;";
         let found = warnings(code);
         assert_eq!(found.len(), 1);
         let TypeWarning::UnreachableClause { span, .. } = &found[0] else {
             panic!("expected an unreachable clause, got {:?}", found[0]);
         };
-        assert_eq!(&code[span.start..span.end], "fn f(2, true) => 2;");
+        assert_eq!(&code[span.start..span.end], "fn f(2, True) => 2;");
     }
 }

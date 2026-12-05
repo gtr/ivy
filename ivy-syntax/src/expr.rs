@@ -8,7 +8,7 @@ use ivy_utils::{Span, Spanned};
 /// Expression variants
 #[derive(Debug, Clone)]
 pub enum Expr {
-    /// Literal value: 42, "hello", true, ()
+    /// Literal value: 42, "hello", True, ()
     Lit(Literal),
 
     /// Variable reference: x, myFunc
@@ -21,7 +21,7 @@ pub enum Expr {
         right: Box<Spanned<Expr>>,
     },
 
-    /// Unary operation: -x, !flag
+    /// Unary operation: -count, not ready
     Unary {
         op: Spanned<UnaryOp>,
         operand: Box<Spanned<Expr>>,
@@ -48,7 +48,7 @@ pub enum Expr {
         else_branch: Box<Spanned<Expr>>,
     },
 
-    /// Match expression: match x with | pat -> expr end
+    /// Match expression: match x with | pat => expr end
     Match {
         scrutinee: Box<Spanned<Expr>>,
         arms: Vec<MatchArm>,
@@ -76,6 +76,9 @@ pub enum Expr {
         index: Box<Spanned<Expr>>,
     },
 
+    /// Result chaining: result?
+    Try { inner: Box<Spanned<Expr>> },
+
     /// Do block: do { stmt; stmt; expr }
     Do { body: Vec<Spanned<Expr>> },
 
@@ -85,13 +88,13 @@ pub enum Expr {
     /// List literal: [1, 2, 3]
     List { elements: Vec<Spanned<Expr>> },
 
-    /// Record construction: Person { name: "Alice", age: 30 }
+    /// Record construction: Person { name = "Alice", age = 30 }
     Record {
         name: QualifiedName,
         fields: Vec<FieldInit>,
     },
 
-    /// Record update: { person | age: 31 }
+    /// Record update: { person | age = 31 }
     RecordUpdate {
         base: Box<Spanned<Expr>>,
         updates: Vec<FieldInit>,
@@ -101,17 +104,23 @@ pub enum Expr {
     Paren { inner: Box<Spanned<Expr>> },
 }
 
-/// A match arm: | pattern -> expr
+/// A match arm: | pattern => expr, or | pattern if guard => expr
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: Spanned<Pattern>,
+    pub guard: Option<Spanned<Expr>>,
     pub body: Spanned<Expr>,
     pub span: Span,
 }
 
 impl MatchArm {
-    pub fn new(pattern: Spanned<Pattern>, body: Spanned<Expr>, span: Span) -> Self {
-        Self { pattern, body, span }
+    pub fn new(pattern: Spanned<Pattern>, guard: Option<Spanned<Expr>>, body: Spanned<Expr>, span: Span) -> Self {
+        Self {
+            pattern,
+            guard,
+            body,
+            span,
+        }
     }
 }
 

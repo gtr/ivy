@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod parser_tests {
     use crate::parse;
+    use crate::printer::tests::without_spans;
+    use ivy_syntax::Decl;
 
     #[test]
     fn test_parse_integer() {
@@ -19,10 +21,35 @@ mod parser_tests {
         assert!(parse(r#""hello";"#).is_ok());
     }
 
+    /// The value of the `let` that `code` declares, without spans
+    fn let_value(code: &str) -> String {
+        match parse(code).unwrap().declarations.remove(0).node {
+            Decl::Let { value, .. } => without_spans(&format!("{:?}", value.node)),
+            decl => panic!("expected a let, got {decl:?}"),
+        }
+    }
+
     #[test]
     fn test_parse_boolean() {
-        assert!(parse("true;").is_ok());
-        assert!(parse("false;").is_ok());
+        similar_asserts::assert_eq!(let_value("let flag = True;"), "Lit(Bool(true))");
+    }
+
+    #[test]
+    fn test_not_binds_looser_than_comparison() {
+        similar_asserts::assert_eq!(
+            let_value("let same = not ready == done;"),
+            "Unary { op: Spanned { node: Not, span:  }, \
+             operand: Spanned { node: Binary { left: Spanned { node: Var(Ident { name: \"ready\", span:  }), \
+             span:  }, op: Spanned { node: Eq, span:  }, right: Spanned { node: Var(Ident { name: \"done\", \
+             span:  }), span:  } }, span:  } }"
+        );
+        similar_asserts::assert_eq!(
+            let_value("let both = not ready and done;"),
+            "Binary { left: Spanned { node: Unary { op: Spanned { node: Not, span:  }, \
+             operand: Spanned { node: Var(Ident { name: \"ready\", span:  }), span:  } }, span:  }, \
+             op: Spanned { node: And, span:  }, right: Spanned { node: Var(Ident { name: \"done\", span:  }), \
+             span:  } }"
+        );
     }
 
     #[test]
@@ -67,25 +94,24 @@ mod parser_tests {
     #[test]
     fn test_parse_guarded_function() {
         let code = r#"
-      fn sign(n)
-        | n < 0 => -1
-        | n == 0 => 0
-        | n > 0 => 1;
+      fn sign(n) if n < 0 => -1;
+      fn sign(n) if n == 0 => 0;
+      fn sign(n) if n > 0 => 1;
     "#;
         assert!(parse(code).is_ok());
     }
 
     #[test]
     fn test_parse_if_expression() {
-        assert!(parse("if true then 1 else 2;").is_ok());
+        assert!(parse("if True then 1 else 2;").is_ok());
     }
 
     #[test]
     fn test_parse_match() {
         let code = r#"
       match x with
-      | None -> 0
-      | Some(y) -> y
+      | None => 0
+      | Some(y) => y
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -188,8 +214,8 @@ mod parser_tests {
     fn test_parse_cons_pattern() {
         let code = r#"
       match xs with
-      | [] -> 0
-      | [x | rest] -> x
+      | [] => 0
+      | [x, ..rest] => x
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -199,7 +225,7 @@ mod parser_tests {
     fn test_parse_record_pattern() {
         let code = r#"
       match p with
-      | Point { x, y } -> x + y
+      | Point { x, y } => x + y
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -209,7 +235,7 @@ mod parser_tests {
     fn test_parse_wildcard_pattern() {
         let code = r#"
       match x with
-      | _ -> 0
+      | _ => 0
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -233,7 +259,7 @@ mod parser_tests {
     #[test]
     fn test_parse_nested_expressions() {
         assert!(parse("((1 + 2) * 3);").is_ok());
-        assert!(parse("if if true then true else false then 1 else 2;").is_ok());
+        assert!(parse("if if True then True else False then 1 else 2;").is_ok());
     }
 
     #[test]
@@ -245,7 +271,7 @@ mod parser_tests {
     #[test]
     fn test_parse_unary_operators() {
         assert!(parse("-42;").is_ok());
-        assert!(parse("!true;").is_ok());
+        assert!(parse("not True;").is_ok());
         assert!(parse("--42;").is_ok());
     }
 
@@ -272,8 +298,8 @@ mod parser_tests {
 
     #[test]
     fn test_parse_cons_operator() {
-        assert!(parse("[1 | []];").is_ok());
-        assert!(parse("[1 | [2 | []]];").is_ok());
+        assert!(parse("[1, ..[]];").is_ok());
+        assert!(parse("[1, 2, ..[]];").is_ok());
     }
 
     #[test]
@@ -300,12 +326,12 @@ mod parser_tests {
 
     #[test]
     fn test_parse_record_creation() {
-        assert!(parse("Point { x: 1, y: 2 };").is_ok());
+        assert!(parse("Point { x = 1, y = 2 };").is_ok());
     }
 
     #[test]
     fn test_parse_record_update() {
-        assert!(parse("{ p | x: 10 };").is_ok());
+        assert!(parse("{ p | x = 10 };").is_ok());
     }
 
     #[test]
@@ -323,8 +349,8 @@ mod parser_tests {
     fn test_parse_empty_list_pattern() {
         let code = r#"
       match xs with
-      | [] -> true
-      | _ -> false
+      | [] => True
+      | _ => False
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -334,8 +360,8 @@ mod parser_tests {
     fn test_parse_or_pattern() {
         let code = r#"
       match x with
-      | 1 | 2 | 3 -> "small"
-      | _ -> "large"
+      | 1 | 2 | 3 => "small"
+      | _ => "large"
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -345,8 +371,8 @@ mod parser_tests {
     fn test_parse_constructor_pattern_nested() {
         let code = r#"
       match x with
-      | Some(Some(y)) -> y
-      | _ -> 0
+      | Some(Some(y)) => y
+      | _ => 0
       end;
     "#;
         assert!(parse(code).is_ok());
@@ -354,9 +380,9 @@ mod parser_tests {
 
     #[test]
     fn test_parse_boolean_operators() {
-        assert!(parse("true and false;").is_ok());
-        assert!(parse("true or false;").is_ok());
-        assert!(parse("!true;").is_ok());
+        assert!(parse("True and False;").is_ok());
+        assert!(parse("True or False;").is_ok());
+        assert!(parse("not True;").is_ok());
     }
 
     #[test]
@@ -429,12 +455,68 @@ mod parser_tests {
             ),
             ("fn f(Pair(from, to)) => to;", hints::keyword_as_name("from")),
             ("fn f([a, b | rest]) => a;", hints::LIST_HEADS.to_string()),
+            ("fn f([first | rest]) => first;", hints::LIST_HEADS.to_string()),
+            ("let x = match y with | A -> 1 end;", hints::VALUE_ARROW.to_string()),
+            ("let f = fn (x) -> x;", hints::VALUE_ARROW.to_string()),
+            ("let x = 1 == not 2;", hints::NOT_PRECEDENCE.to_string()),
+            ("let p = Point { x: 1 };", hints::FIELD_VALUE.to_string()),
+            ("fn f(Point { x: 0 }) => 0;", hints::FIELD_VALUE.to_string()),
+            ("let no = !done;", hints::NOT.to_string()),
+            ("fn sign(n) | n > 0 => 1;", hints::GUARD.to_string()),
+            ("fn same(value) -> value;", hints::VALUE_ARROW.to_string()),
+            ("fn empty?(list) => True;", hints::QUESTION_IN_NAME.to_string()),
+            ("let ready? = True;", hints::QUESTION_IN_NAME.to_string()),
+            ("fn f([first, ..[second]]) => first;", hints::LIST_REST.to_string()),
+            ("fn f([first, .._]) => first;", hints::LIST_REST.to_string()),
             (r#"fn f("hi {name}") => 1;"#, hints::INTERPOLATED_PATTERN.to_string()),
             ("fn f(x) => return x;", hints::NO_RETURN.to_string()),
         ];
         for (code, expected) in cases {
             assert_eq!(help(code), Some(expected), "{code}");
         }
+    }
+
+    #[test]
+    fn test_list_pattern_rest_is_a_name() {
+        assert!(parse("fn f([first, ..rest]) => rest;").is_ok());
+        assert!(parse("fn f([first, ..]) => first;").is_ok());
+        assert!(parse("fn f([first, ..[second]]) => first;").is_err());
+        assert!(parse("fn f([first, .._]) => first;").is_err());
+    }
+
+    #[test]
+    fn test_true_and_false_are_names() {
+        similar_asserts::assert_eq!(let_value("let flag = false;"), "Var(Ident { name: \"false\", span:  })");
+    }
+
+    #[test]
+    fn test_parse_effectful_names_and_result_chaining() {
+        assert!(parse("fn report!(count) => println!(count);").is_ok());
+        assert!(parse("let text = File.readFile!(path)?;").is_ok());
+    }
+
+    #[test]
+    fn test_parse_measure() {
+        assert!(parse("measure meter;").is_ok());
+        assert!(parse("pub measure second;").is_ok());
+        assert!(parse("measure Meter;").is_err());
+    }
+
+    #[test]
+    fn test_parse_match_guard() {
+        let code = "let size = match value with | Some(number) if number > 0 => number | _ => 0 end;";
+        similar_asserts::assert_eq!(
+            let_value(code),
+            "Match { scrutinee: Spanned { node: Var(Ident { name: \"value\", span:  }), span:  }, \
+             arms: [MatchArm { pattern: Spanned { node: Constructor { name: QualifiedName { module: None, \
+             name: Ident { name: \"Some\", span:  } }, args: [Spanned { node: Var(Ident { name: \"number\", \
+             span:  }), span:  }] }, span:  }, \
+             guard: Some(Spanned { node: Binary { left: Spanned { node: Var(Ident { name: \"number\", \
+             span:  }), span:  }, op: Spanned { node: Gt, span:  }, right: Spanned { node: Lit(Int(0)), \
+             span:  } }, span:  }), body: Spanned { node: Var(Ident { name: \"number\", span:  }), span:  }, \
+             span:  }, MatchArm { pattern: Spanned { node: Wildcard, span:  }, guard: None, \
+             body: Spanned { node: Lit(Int(0)), span:  }, span:  }] }"
+        );
     }
 
     #[test]

@@ -81,6 +81,11 @@ pub enum Decl {
         ty: Spanned<TypeExpr>,
         span: Span,
     },
+    /// Unit of measure: `measure meter;`
+    Measure {
+        is_pub: bool,
+        name: Ident,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -118,11 +123,11 @@ impl FnDecl {
 pub enum FnBody {
     /// Simple: => expr
     Expr(Spanned<Expr>),
-    /// Guarded: | cond1 => expr1 | cond2 => expr2
-    Guards(Vec<GuardedExpr>),
+    /// Guarded: if cond => expr; when the guard fails, the next clause is tried
+    Guarded(GuardedExpr),
 }
 
-/// A guarded expression: | condition => result
+/// A guarded expression: if condition => result
 #[derive(Debug, Clone)]
 pub struct GuardedExpr {
     pub guard: Spanned<Expr>,
@@ -213,6 +218,9 @@ pub fn collect_public_names(decls: &[Spanned<Decl>]) -> HashSet<String> {
         match &decl.node {
             Decl::Fn(fn_decl) if fn_decl.is_pub => {
                 names.insert(fn_decl.name.name.clone());
+            }
+            Decl::Measure { is_pub: true, name } => {
+                names.insert(name.name.clone());
             }
             Decl::Let {
                 is_pub: true, pattern, ..

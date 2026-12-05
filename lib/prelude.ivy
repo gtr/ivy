@@ -5,7 +5,7 @@
 --- Date         : August 30, 2022
 ---
 --- The Ivy programming language standard prelude, which is automatically loaded
---- for all ivy programs invoked from the ivy REPL and the ivy compiler. 
+--- for all ivy programs invoked from the ivy REPL and the ivy compiler.
 ---
 --- Some base data types and functions (such as those dealing with I/O or time)
 --- are implemented using Rust. To disable the ivy compiler from automatically
@@ -27,25 +27,15 @@ module Prelude;
 -- =============================================================================
 
 -- Ordering represents the result of comparing two values.
-type Ordering =
-| Less
-| Equal
-| Greater
-;
+type Ordering = Less | Equal | Greater;
 
 -- Option represents a value that may or may not exist.
 -- Use this instead of null/nil.
-type Option<a> =
-| None
-| Some(a)
-;
+type Option<a> = None | Some(a);
 
 -- Result represents a computation that may fail.
 -- Use this instead of exceptions.
-type Result<T, E> =
-| Ok(T)
-| Err(E)
-;
+type Result<T, E> = Ok(T) | Err(E);
 
 -- =============================================================================
 -- Core Traits
@@ -53,44 +43,44 @@ type Result<T, E> =
 
 -- Show: Convert a value to its string representation.
 trait Show<a> {
-  fn show(x: a): String;
+    fn show(x: a): String;
 }
 
 -- Eq: Structural equality.
 trait Eq<a> {
-  fn eq(x: a, y: a): Bool;
+    fn eq(x: a, y: a): Bool;
 
-  -- Default implementation
-  fn neq(x: a, y: a): Bool => !(eq(x, y));
+    -- Default implementation
+    fn neq(x: a, y: a): Bool => not eq(x, y);
 }
 
 -- Ord: Total ordering. Requires Eq.
 trait Ord<a> {
-  fn compare(x: a, y: a): Ordering;
+    fn compare(x: a, y: a): Ordering;
 
-  -- Default implementations using compare
-  fn lt(x: a, y: a): Bool => match compare(x, y) with
-  | Less -> true
-  | _ -> false
-  end;
+    -- Default implementations using compare
+    fn lt(x: a, y: a): Bool => match compare(x, y) with
+        | Less => True
+        | _ => False
+    end;
 
-  fn le(x: a, y: a): Bool => match compare(x, y) with
-  | Greater -> false
-  | _ -> true
-  end;
+    fn le(x: a, y: a): Bool => match compare(x, y) with
+        | Greater => False
+        | _ => True
+    end;
 
-  fn gt(x: a, y: a): Bool => match compare(x, y) with
-  | Greater -> true
-  | _ -> false
-  end;
+    fn gt(x: a, y: a): Bool => match compare(x, y) with
+        | Greater => True
+        | _ => False
+    end;
 
-  fn ge(x: a, y: a): Bool => match compare(x, y) with
-  | Less -> false
-  | _ -> true
-  end;
+    fn ge(x: a, y: a): Bool => match compare(x, y) with
+        | Less => False
+        | _ => True
+    end;
 
-  fn max(x: a, y: a): a => if gt(x, y) then x else y;
-  fn min(x: a, y: a): a => if lt(x, y) then x else y;
+    fn max(x: a, y: a): a => if gt(x, y) then x else y;
+    fn min(x: a, y: a): a => if lt(x, y) then x else y;
 }
 
 -- =============================================================================
@@ -98,82 +88,82 @@ trait Ord<a> {
 -- =============================================================================
 
 impl Show for Bool {
-  fn show(true) => "true";
-  fn show(false) => "false";
+    fn show(True) => "True";
+    fn show(False) => "False";
 }
 
 impl Show for Int {
-  fn show(n) => __intToString(n);  -- Rust builtin
+    fn show(n) => __intToString(n); -- Rust builtin
 }
 
 impl Show for String {
-  fn show(s) => s;
+    fn show(s) => s;
 }
 
 impl Show for Ordering {
-  fn show(Less) => "Less";
-  fn show(Equal) => "Equal";
-  fn show(Greater) => "Greater";
+    fn show(Less) => "Less";
+    fn show(Equal) => "Equal";
+    fn show(Greater) => "Greater";
 }
 
 impl Show for Option<a> where Show<a> {
-  fn show(None) => "None";
-  fn show(Some(x)) => "Some(" ++ show(x) ++ ")";
+    fn show(None) => "None";
+    fn show(Some(x)) => "Some(" ++ show(x) ++ ")";
 }
 
 impl Show for Result<T, E> where Show<T>, Show<E> {
-  fn show(Ok(x)) => "Ok(" ++ show(x) ++ ")";
-  fn show(Err(e)) => "Err(" ++ show(e) ++ ")";
+    fn show(Ok(x)) => "Ok(" ++ show(x) ++ ")";
+    fn show(Err(e)) => "Err(" ++ show(e) ++ ")";
 }
 
 impl Eq for Bool {
-  fn eq(true, true) => true;
-  fn eq(false, false) => true;
-  fn eq(_, _) => false;
+    fn eq(True, True) => True;
+    fn eq(False, False) => True;
+    fn eq(_, _) => False;
 }
 
 impl Ord for Bool {
-  fn compare(false, true) => Less;
-  fn compare(true, false) => Greater;
-  fn compare(_, _) => Equal;
+    fn compare(False, True) => Less;
+    fn compare(True, False) => Greater;
+    fn compare(_, _) => Equal;
 }
 
 impl Eq for Int {
-  fn eq(x, y) => __intEq(x, y);
+    fn eq(x, y) => __intEq(x, y);
 }
 
 impl Ord for Int {
-  fn compare(x, y) => __intCompare(x, y);
+    fn compare(x, y) => __intCompare(x, y);
 }
 
 impl Eq for String {
-  fn eq(x, y) => __strEq(x, y);
+    fn eq(x, y) => __strEq(x, y);
 }
 
 impl Ord for String {
-  fn compare(x, y) => __strCompare(x, y);
+    fn compare(x, y) => __strCompare(x, y);
 }
 
 impl Eq for Float {
-  fn eq(x, y) => __floatEq(x, y);
+    fn eq(x, y) => __floatEq(x, y);
 }
 
 impl Ord for Float {
-  fn compare(x, y) => __floatCompare(x, y);
+    fn compare(x, y) => __floatCompare(x, y);
 }
 
 impl Show for Float {
-  fn show(f) => __floatToString(f);
+    fn show(f) => __floatToString(f);
 }
 
 impl Show for Char {
-  fn show(c) => __charToString(c);
+    fn show(c) => __charToString(c);
 }
 
 impl Eq for Option<a> where Eq<a> {
-  fn eq(None, None) => true;
-  fn eq(Some(x), Some(y)) => eq(x, y);
-  fn eq(_, _) => false;
+    fn eq(None, None) => True;
+    fn eq(Some(x), Some(y)) => eq(x, y);
+    fn eq(_, _) => False;
 }
 
 -- =============================================================================
@@ -182,26 +172,26 @@ impl Eq for Option<a> where Eq<a> {
 
 fn showElems([]): String => "";
 fn showElems([x]): String => show(x);
-fn showElems([x | xs]): String => show(x) ++ ", " ++ showElems(xs);
+fn showElems([x, ..xs]): String => show(x) ++ ", " ++ showElems(xs);
 
 impl Show for [a] where Show<a> {
-  fn show(xs) => "[" ++ showElems(xs) ++ "]";
+    fn show(xs) => "[" ++ showElems(xs) ++ "]";
 }
 
 impl Eq for [a] where Eq<a> {
-  fn eq([], []) => true;
-  fn eq([x | xs], [y | ys]) => eq(x, y) and eq(xs, ys);
-  fn eq(_, _) => false;
+    fn eq([], []) => True;
+    fn eq([x, ..xs], [y, ..ys]) => eq(x, y) and eq(xs, ys);
+    fn eq(_, _) => False;
 }
 
 impl Ord for [a] where Ord<a> {
-  fn compare([], []) => Equal;
-  fn compare([], [_ | _]) => Less;
-  fn compare([_ | _], []) => Greater;
-  fn compare([x | xs], [y | ys]) => match compare(x, y) with
-  | Equal -> compare(xs, ys)
-  | other -> other
-  end;
+    fn compare([], []) => Equal;
+    fn compare([], [_, ..]) => Less;
+    fn compare([_, ..], []) => Greater;
+    fn compare([x, ..xs], [y, ..ys]) => match compare(x, y) with
+        | Equal => compare(xs, ys)
+        | other => other
+    end;
 }
 
 -- =============================================================================
@@ -209,26 +199,19 @@ impl Ord for [a] where Ord<a> {
 -- =============================================================================
 
 impl Show for () {
-  fn show(()) => "()";
+    fn show(()) => "()";
 }
 
 impl Eq for () {
-  fn eq((), ()) => true;
+    fn eq((), ()) => True;
 }
 
 impl Ord for () {
-  fn compare((), ()) => Equal;
+    fn compare((), ()) => Equal;
 }
 
 -- note: tuples get Show/Eq/Ord for ANY arity via structural dispatch built into the
 -- compiler (a tuple satisfies the trait iff every element does)
-
--- =============================================================================
--- Boolean Functions
--- =============================================================================
-
-fn not(true): Bool => false;
-fn not(false): Bool => true;
 
 -- =============================================================================
 -- Char Functions
@@ -249,10 +232,10 @@ fn digitToInt(c: Char): Int => __charToInt(c) - __charToInt('0');
 -- Option Functions
 -- =============================================================================
 
-fn some?(None): Bool => false;
-fn some?(Some(_)): Bool => true;
+fn isSome(None): Bool => False;
+fn isSome(Some(_)): Bool => True;
 
-fn none?(opt) => !some?(opt);
+fn isNone(opt) => not isSome(opt);
 
 fn unwrap(Some(x)) => x;
 -- Note: unwrap(None) is a runtime error
@@ -270,10 +253,10 @@ fn flatMapOption(f, Some(x)) => f(x);
 -- Result Functions
 -- =============================================================================
 
-fn ok?(Ok(_)): Bool => true;
-fn ok?(Err(_)): Bool => false;
+fn isOk(Ok(_)): Bool => True;
+fn isOk(Err(_)): Bool => False;
 
-fn err?(r) => !ok?(r);
+fn isErr(r) => not isOk(r);
 
 fn unwrapOk(Ok(x)) => x;
 -- Note: unwrapOk(Err(_)) is a runtime error
@@ -292,47 +275,43 @@ fn mapErr(f: E -> F, Err(e)): Result<T, F> => Err(f(e));
 -- =============================================================================
 
 fn head([]): Option<a> => None;
-fn head([x | _]): Option<a> => Some(x);
+fn head([x, ..]): Option<a> => Some(x);
 
 fn tail([]): Option<[a]> => None;
-fn tail([_ | xs]): Option<[a]> => Some(xs);
+fn tail([_, ..xs]): Option<[a]> => Some(xs);
 
 fn length(xs: [a]): Int => foldl(fn (n, _) => n + 1, 0, xs);
 
-fn isEmpty?([]): Bool => true;
-fn isEmpty?([_ | _]): Bool => false;
+fn isEmpty([]): Bool => True;
+fn isEmpty([_, ..]): Bool => False;
 
-fn map(f: a -> b, xs: [a]): [b] => reverse(foldl(fn (acc, x) => [f(x) | acc], [], xs));
+fn map(f: a -> b, xs: [a]): [b] => reverse(foldl(fn (acc, x) => [f(x), ..acc], [], xs));
 
-fn filter(pred: a -> Bool, xs: [a]): [a] =>
-  reverse(foldl(fn (acc, x) => if pred(x) then [x | acc] else acc, [], xs));
+fn filter(pred: a -> Bool, xs: [a]): [a] => reverse(foldl(fn (acc, x) => if pred(x) then [x, ..acc] else acc, [], xs));
 
 fn foldl(f: b -> a -> b, acc: b, []): b => acc;
-fn foldl(f: b -> a -> b, acc: b, [x | xs]): b => foldl(f, f(acc, x), xs);
+fn foldl(f: b -> a -> b, acc: b, [x, ..xs]): b => foldl(f, f(acc, x), xs);
 
-fn foldr(f: a -> b -> b, acc: b, xs: [a]): b =>
-  foldl(fn (accum, x) => f(x, accum), acc, reverse(xs));
+fn foldr(f: a -> b -> b, acc: b, xs: [a]): b => foldl(fn (accum, x) => f(x, accum), acc, reverse(xs));
 
-fn reverse(xs: [a]): [a] => foldl(fn (acc, x) => [x | acc], [], xs);
+fn reverse(xs: [a]): [a] => foldl(fn (acc, x) => [x, ..acc], [], xs);
 
-fn concat(xs: [a], ys: [a]): [a] => foldl(fn (acc, x) => [x | acc], ys, reverse(xs));
+fn concat(xs: [a], ys: [a]): [a] => foldl(fn (acc, x) => [x, ..acc], ys, reverse(xs));
 
-fn any(pred: a -> Bool, []): Bool => false;
-fn any(pred: a -> Bool, [x | xs]): Bool =>
-  if pred(x) then true else any(pred, xs);
+fn any(pred: a -> Bool, []): Bool => False;
+fn any(pred: a -> Bool, [x, ..xs]): Bool => if pred(x) then True else any(pred, xs);
 
-fn all(pred: a -> Bool, []): Bool => true;
-fn all(pred: a -> Bool, [x | xs]): Bool =>
-  if pred(x) then all(pred, xs) else false;
+fn all(pred: a -> Bool, []): Bool => True;
+fn all(pred: a -> Bool, [x, ..xs]): Bool => if pred(x) then all(pred, xs) else False;
 
 fn take(n: Int, xs: [a]): [a] => takeInto(n, xs, []);
 fn takeInto(0, _, acc: [a]): [a] => reverse(acc);
 fn takeInto(_, [], acc: [a]): [a] => reverse(acc);
-fn takeInto(n: Int, [x | xs], acc: [a]): [a] => takeInto(n - 1, xs, [x | acc]);
+fn takeInto(n: Int, [x, ..xs], acc: [a]): [a] => takeInto(n - 1, xs, [x, ..acc]);
 
 fn drop(0, xs: [a]): [a] => xs;
 fn drop(_, []): [a] => [];
-fn drop(n: Int, [_ | xs]): [a] => drop(n - 1, xs);
+fn drop(n: Int, [_, ..xs]): [a] => drop(n - 1, xs);
 
 -- =============================================================================
 -- I/O Functions (implemented in Rust)

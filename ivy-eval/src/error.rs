@@ -37,7 +37,7 @@ pub enum EvalError {
     #[error("Pattern match failed: no matching clause")]
     #[diagnostic(
         code(ivy::eval::match_failed),
-        help("consider adding a wildcard arm `_ -> ...` to handle unmatched values")
+        help("consider adding a wildcard arm `_ => ...` to handle unmatched values")
     )]
     MatchFailed {
         #[label("no pattern matched this value")]

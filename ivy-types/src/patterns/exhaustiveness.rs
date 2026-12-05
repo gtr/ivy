@@ -17,7 +17,11 @@ pub(crate) fn check_exhaustiveness(
     let missing = find_missing_patterns(scrutinee_ty, patterns, scope);
 
     if !missing.is_empty() {
-        return Err(TypeError::NonExhaustive { missing, span });
+        return Err(TypeError::NonExhaustive {
+            missing,
+            guarded: "",
+            span,
+        });
     }
 
     Ok(())
@@ -44,7 +48,8 @@ fn find_missing_patterns(ty: &Type, patterns: &[&Pattern], scope: ConstructorSco
 fn describe(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Wildcard | Pattern::Var(_) => "_".to_string(),
-        Pattern::Lit(Literal::Bool(b)) => b.to_string(),
+        Pattern::Lit(Literal::Bool(true)) => "True".to_string(),
+        Pattern::Lit(Literal::Bool(false)) => "False".to_string(),
         Pattern::Lit(Literal::Unit) => "()".to_string(),
         Pattern::Lit(Literal::Int(n)) => n.to_string(),
         Pattern::Lit(Literal::Char(c)) => format!("'{}'", c),
@@ -55,7 +60,22 @@ fn describe(pattern: &Pattern) -> String {
         Pattern::Tuple { elements } => format!("({})", describe_all(elements)),
         Pattern::List { elements } if elements.is_empty() => "[]".to_string(),
         Pattern::List { elements } => format!("[{}]", describe_all(elements)),
-        Pattern::Cons { head, tail } => format!("[{} | {}]", describe(&head.node), describe(&tail.node)),
+        Pattern::Cons { .. } => {
+            let mut heads = Vec::new();
+            let mut tail = pattern;
+            while let Pattern::Cons { head, tail: rest } = tail {
+                heads.push(describe(&head.node));
+                tail = &rest.node;
+            }
+            match tail {
+                Pattern::List { elements } => {
+                    heads.extend(elements.iter().map(|element| describe(&element.node)));
+                    format!("[{}]", heads.join(", "))
+                }
+                Pattern::Wildcard | Pattern::Var(_) => format!("[{}, ..]", heads.join(", ")),
+                tail => format!("[{}, ..{}]", heads.join(", "), describe(tail)),
+            }
+        }
         Pattern::Record { name, .. } => format!("{} {{ ... }}", name),
         Pattern::Or { left, .. } => describe(&left.node),
     }
@@ -95,37 +115,37 @@ mod tests {
     fn test_option_cases() {
         let (_, env) = with_option();
         let option = &env.get("None").expect("None is defined").ty;
-        assert!(missing_for_arms(option, "| _ -> 0").is_empty());
-        assert_eq!(missing_for_arms(option, "| Some(_) -> 1"), vec!["None"]);
-        assert!(missing_for_arms(option, "| Some(_) -> 1 | None -> 0").is_empty());
-        assert_eq!(missing_for_arms(option, "| Some(1) -> 1 | None -> 0"), vec!["Some(_)"]);
+        assert!(missing_for_arms(option, "| _ => 0").is_empty());
+        assert_eq!(missing_for_arms(option, "| Some(_) => 1"), vec!["None"]);
+        assert!(missing_for_arms(option, "| Some(_) => 1 | None => 0").is_empty());
+        assert_eq!(missing_for_arms(option, "| Some(1) => 1 | None => 0"), vec!["Some(_)"]);
     }
 
     #[test]
     fn test_bool_and_list_cases() {
-        assert_eq!(missing_for_arms(&Type::Bool, "| true -> 1"), vec!["false"]);
-        assert!(missing_for_arms(&Type::Bool, "| true -> 1 | false -> 0").is_empty());
-        assert_eq!(missing_for_arms(&Type::list(Type::Int), "| [_ | _] -> 1"), vec!["[]"]);
+        assert_eq!(missing_for_arms(&Type::Bool, "| True => 1"), vec!["False"]);
+        assert!(missing_for_arms(&Type::Bool, "| True => 1 | False => 0").is_empty());
+        assert_eq!(missing_for_arms(&Type::list(Type::Int), "| [_, ..] => 1"), vec!["[]"]);
     }
 
     #[test]
     fn test_reports_every_missing_case() {
         let ty = Type::Tuple(vec![Type::Bool, Type::Bool]);
-        let missing = missing_for_arms(&ty, "| (true, true) -> 1 | (false, false) -> 0");
-        assert_eq!(missing, vec!["(true, false)", "(false, true)"]);
+        let missing = missing_for_arms(&ty, "| (True, True) => 1 | (False, False) => 0");
+        assert_eq!(missing, vec!["(True, False)", "(False, True)"]);
     }
 
     #[test]
     fn test_long_missing_list_is_truncated() {
-        let small = ["true|false"; 3].join(", ");
+        let small = ["True|False"; 3].join(", ");
         let ty = Type::Tuple(vec![Type::Bool; 4]);
-        let missing = missing_for_arms(&ty, &format!("| ({small}, true) -> 0"));
+        let missing = missing_for_arms(&ty, &format!("| ({small}, True) => 0"));
         assert_eq!(
             missing,
             vec![
-                "(true, true, true, false)",
-                "(true, true, false, false)",
-                "(true, false, true, false)",
+                "(True, True, True, False)",
+                "(True, True, False, False)",
+                "(True, False, True, False)",
                 "..."
             ]
         );
@@ -133,8 +153,8 @@ mod tests {
 
     #[test]
     fn test_or_pattern_blowup_is_skipped() {
-        let wide = ["true|false"; 22].join(", ");
+        let wide = ["True|False"; 22].join(", ");
         let ty = Type::Tuple(vec![Type::Bool; 23]);
-        assert!(missing_for_arms(&ty, &format!("| ({wide}, true) -> 0")).is_empty());
+        assert!(missing_for_arms(&ty, &format!("| ({wide}, True) => 0")).is_empty());
     }
 }

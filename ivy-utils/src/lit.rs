@@ -26,7 +26,8 @@ impl fmt::Display for Literal {
             Literal::Float(n) => write!(f, "{}", n),
             Literal::String(s) => write!(f, "\"{}\"", s),
             Literal::Char(c) => write!(f, "'{}'", c),
-            Literal::Bool(b) => write!(f, "{}", b),
+            Literal::Bool(true) => write!(f, "True"),
+            Literal::Bool(false) => write!(f, "False"),
             Literal::Unit => write!(f, "()"),
         }
     }

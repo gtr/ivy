@@ -1,10 +1,16 @@
 pub const OR_OPERATOR: &str = "ivy spells logical or as `or`: `a or b`";
-
-pub const LIST_HEADS: &str = "`|` separates one head from the rest. for more heads, nest them: `[a | [b | rest]]`";
-
+pub const LIST_HEADS: &str = "write the rest of a list after `..`: `[first, ..rest]`";
+pub const LIST_REST: &str = "after `..` comes a name for the rest, or nothing: `[first, ..rest]` or `[first, ..]`";
+pub const VALUE_ARROW: &str = "`->` is only for types; values take `=>`: `| Some(value) => value`";
+pub const FIELD_VALUE: &str = "a record field takes `=`: `Point { x = 1 }`";
+pub const BOOL_CONSTRUCTORS: &str = "`True` and `False` are the booleans; no other constructor can use those names";
+pub const NOT: &str = "ivy spells negation as `not`: `not done`";
+pub const NOT_PRECEDENCE: &str =
+    "`not` binds looser than comparisons and arithmetic, and tighter than `and` and `or`; wrap it: `done == (not ready)`";
+pub const GUARD: &str = "a guard is written with `if`, one per clause: `fn sign(number) if number > 0 => 1;`";
 pub const INTERPOLATED_PATTERN: &str =
     "an interpolated string can't be a pattern. bind a name instead and compare it in a guard";
-
+pub const QUESTION_IN_NAME: &str = "names can't contain `?`; a predicate starts with `is`: `isEmpty(list)`";
 pub const NO_RETURN: &str = "ivy has no `return`; a function's value is its body";
 
 pub fn unexpected_char(ch: char) -> Option<&'static str> {
@@ -23,6 +29,7 @@ pub fn foreign_name(name: &str) -> Option<&'static str> {
         "null" | "nil" => {
             Some("ivy has no null. for a value that might be missing, use an Option: `Some(x)` or `None`")
         }
+        "true" | "false" => Some("booleans are `True` and `False`"),
         "len" => Some("the length of a list is `length(xs)`"),
         "toString" | "to_string" => Some("turn a value into a string with `show(x)`, or put it in a string as \"{x}\""),
         "puts" | "printf" => Some("print a line with `println(x)`"),

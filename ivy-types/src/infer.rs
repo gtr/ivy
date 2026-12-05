@@ -16,6 +16,7 @@ use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
 use ivy_syntax::{
     expr::{Expr, MatchArm, Param},
+    hints,
     pattern::Pattern,
     types::TypeExpr,
     BinOp, Ident, Literal, QualifiedName, Span, Spanned, UnaryOp,
@@ -229,11 +230,21 @@ impl TypeChecker {
 
             Expr::Match { scrutinee, arms } => self.infer_match(scrutinee, arms, env),
 
+            Expr::Try { .. } => Err(TypeError::ResultChainingUnsupported { span, help: None }),
+
             Expr::Lambda {
                 params,
                 return_ty,
                 body,
             } => self.infer_lambda(params, return_ty.as_deref(), body, env),
+
+            // A `?` right before a call's arguments is an old predicate name, such as `isEmpty?(list)`
+            Expr::Call { callee, .. } if matches!(&callee.node, Expr::Try { inner } if matches!(inner.node, Expr::Var(_) | Expr::Field { .. })) => {
+                Err(TypeError::ResultChainingUnsupported {
+                    span: callee.span,
+                    help: Some(hints::QUESTION_IN_NAME.to_string()),
+                })
+            }
 
             Expr::Call { callee, args } => self.infer_call(callee, args, env, span),
 
@@ -473,6 +484,9 @@ impl TypeChecker {
         for arm in arms {
             let bindings = self.infer_pattern(&arm.pattern, &scrutinee_ty, env)?;
             let arm_env = env.extend(bindings);
+            if let Some(guard) = &arm.guard {
+                self.check_condition(guard, &arm_env)?;
+            }
             let body_ty = self.infer(&arm.body, &arm_env)?;
 
             match &result_ty {
@@ -484,13 +498,28 @@ impl TypeChecker {
                 }
             }
         }
-        let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern.node).collect();
+        let patterns: Vec<&Pattern> = arms
+            .iter()
+            .filter(|arm| arm.guard.is_none())
+            .map(|arm| &arm.pattern.node)
+            .collect();
         let resolved_ty = self.subst.apply(&scrutinee_ty);
         let scope = ConstructorScope {
             registry: &self.registry,
             env,
         };
-        exhaustiveness::check_exhaustiveness(&resolved_ty, &patterns, scope, scrutinee.span)?;
+        exhaustiveness::check_exhaustiveness(&resolved_ty, &patterns, scope, scrutinee.span).map_err(|error| {
+            match error {
+                TypeError::NonExhaustive { missing, span, .. } if arms.iter().any(|arm| arm.guard.is_some()) => {
+                    TypeError::NonExhaustive {
+                        missing,
+                        guarded: " (an arm with a guard doesn't count)",
+                        span,
+                    }
+                }
+                error => error,
+            }
+        })?;
 
         Ok(result_ty.unwrap_or_else(|| self.gen.fresh_type()))
     }
@@ -1265,13 +1294,13 @@ mod tests {
 
     #[test]
     fn test_infer_tuple() {
-        let ty = check("(1, true);").unwrap();
+        let ty = check("(1, True);").unwrap();
         assert_eq!(ty, Type::Tuple(vec![Type::Int, Type::Bool]));
     }
 
     #[test]
     fn test_infer_if() {
-        assert_eq!(check("if true then 1 else 2;").unwrap(), Type::Int);
+        assert_eq!(check("if True then 1 else 2;").unwrap(), Type::Int);
     }
 
     #[test]
@@ -1283,12 +1312,12 @@ mod tests {
 
     #[test]
     fn test_type_error() {
-        assert!(check("1 + true;").is_err());
+        assert!(check("1 + True;").is_err());
     }
 
     #[test]
     fn test_if_branch_mismatch() {
-        assert!(check("if true then 1 else \"no\";").is_err());
+        assert!(check("if True then 1 else \"no\";").is_err());
     }
 
     /// Run the full type-checking pipeline (handles type decls, including aliases).
@@ -1359,7 +1388,7 @@ mod tests {
     fn test_newtype_unwrap_via_match() {
         let code = "newtype Latitude = Float; \
                     let lat = Latitude(45.0); \
-                    let raw = match lat with | Latitude(f) -> f end;";
+                    let raw = match lat with | Latitude(f) => f end;";
         assert!(check_program(code).is_ok());
     }
 
@@ -1374,22 +1403,50 @@ mod tests {
     #[test]
     fn test_record_pattern_uses_registry() {
         let code = "type Person = { name: String, age: Int }; \
-                    fn f(p) => match p with | Person { age: a } -> a + \"oops\" end;";
+                    fn f(p) => match p with | Person { age = a } => a + \"oops\" end;";
         assert!(check_program(code).is_err());
     }
 
     // or-patterns must bind matching name sets
     #[test]
     fn test_or_pattern_requires_matching_bindings() {
-        let code = "let r = match Some(1) with | Some(x) | None -> x end;";
+        let code = "let r = match Some(1) with | Some(x) | None => x end;";
         assert!(check_program(code).is_err());
+    }
+
+    #[test]
+    fn test_match_guards() {
+        let guarded = "fn sign(number: Int): Int => match number with | value if value > 0 => 1 | _ => 0 end;";
+        assert!(check_program(guarded).is_ok());
+        let not_bool = "fn sign(number: Int): Int => match number with | value if value => 1 | _ => 0 end;";
+        assert!(check_program(not_bool).is_err());
+        let only_guarded = "fn sign(number: Int): Int => match number with | value if value > 0 => 1 end;";
+        let error = check_program(only_guarded).expect_err("a guarded arm covers nothing");
+        assert!(matches!(error, TypeError::NonExhaustive { .. }));
+        assert_eq!(
+            miette::Diagnostic::help(&error).map(|help| help.to_string()),
+            Some("add arms for: _, or use `_` to catch all (an arm with a guard doesn't count)".to_string())
+        );
+    }
+
+    #[test]
+    fn test_result_chaining_is_rejected_without_the_name_hint() {
+        use miette::Diagnostic;
+        let error = check_program("fn first(result) => result?;").expect_err("`?` is not supported yet");
+        assert!(matches!(error, TypeError::ResultChainingUnsupported { .. }));
+        assert!(error.help().is_none());
+    }
+
+    #[test]
+    fn test_true_and_false_are_ordinary_names() {
+        assert!(check_program("fn check(false) => false;\nlet one: Int = check(1);").is_ok());
     }
 
     // or-pattern bindings must unify across sides
     #[test]
     fn test_or_pattern_unifies_binding_types() {
         let code = "type Either = | L(Int) | R(String); \
-                    fn f(e) => match e with | L(x) | R(x) -> x end;";
+                    fn f(e) => match e with | L(x) | R(x) => x end;";
         assert!(check_program(code).is_err());
     }
 
@@ -1405,7 +1462,7 @@ mod tests {
     fn test_no_impl_found_grounds_error() {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
-                    let r = show(true);";
+                    let r = show(True);";
         assert!(check_program(code).is_err());
     }
 
@@ -1423,7 +1480,7 @@ mod tests {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
                     fn greet(x) => show(x); \
-                    let r = greet(true);";
+                    let r = greet(True);";
         assert!(check_program(code).is_err());
     }
 
@@ -1481,7 +1538,7 @@ mod tests {
     #[test]
     fn test_blanket_impl_rejected() {
         let code = "trait T<a> { fn t(x: a): Bool; } \
-                    impl T for a { fn t(_) => true; }";
+                    impl T for a { fn t(_) => True; }";
         assert!(check_program(code).is_err());
     }
 
@@ -1493,8 +1550,8 @@ mod tests {
                         fn myneq(x: a, y: a): Bool; \
                     } \
                     impl MyEq for Foo { \
-                        fn myeq(Bar, Bar) => true; \
-                        fn myneq(x, y) => !myeq(x, y); \
+                        fn myeq(Bar, Bar) => True; \
+                        fn myneq(x, y) => not myeq(x, y); \
                     }";
         assert!(check_program(code).is_ok());
     }
@@ -1503,10 +1560,10 @@ mod tests {
     fn test_default_impl_method() {
         let code = "trait Eq<a> { \
                         fn eq(x: a, y: a): Bool; \
-                        fn neq(x: a, y: a): Bool => !(eq(x, y)); \
+                        fn neq(x: a, y: a): Bool => not (eq(x, y)); \
                     } \
-                    impl Eq for Bool { fn eq(true, true) => true; fn eq(false, false) => true; fn eq(_, _) => false; } \
-                    let r = neq(true, false);";
+                    impl Eq for Bool { fn eq(True, True) => True; fn eq(False, False) => True; fn eq(_, _) => False; } \
+                    let r = neq(True, False);";
         assert!(check_program(code).is_ok());
     }
 
@@ -1518,9 +1575,9 @@ mod tests {
 
     #[test]
     fn test_mutual_recursion() {
-        let code = "fn isEven(0): Bool => true; \
+        let code = "fn isEven(0): Bool => True; \
                     fn isEven(n: Int): Bool => isOdd(n - 1); \
-                    fn isOdd(0): Bool => false; \
+                    fn isOdd(0): Bool => False; \
                     fn isOdd(n: Int): Bool => isEven(n - 1); \
                     let r = isEven(10);";
         assert!(check_program(code).is_ok());
@@ -1538,7 +1595,7 @@ mod tests {
     fn test_forward_referenced_helper_generalizes() {
         let code = "fn myLen(xs: [a]): Int => myFold(fn (n, _) => n + 1, 0, xs); \
                     fn myFold(f: b -> a -> b, acc: b, []): b => acc; \
-                    fn myFold(f: b -> a -> b, acc: b, [x | xs]): b => myFold(f, f(acc, x), xs); \
+                    fn myFold(f: b -> a -> b, acc: b, [x, ..xs]): b => myFold(f, f(acc, x), xs); \
                     let p = myLen([1, 2, 3]); \
                     let q = myLen([[1], [2]]);";
         assert!(check_program(code).is_ok());
@@ -1549,14 +1606,14 @@ mod tests {
         let code = "module M; \
                     pub fn replicate(n: Int, x: a): [a] => go(n, x, []); \
                     fn go(0, _: a, acc: [a]): [a] => acc; \
-                    fn go(n: Int, x: a, acc: [a]): [a] => go(n - 1, x, [x | acc]);";
+                    fn go(n: Int, x: a, acc: [a]): [a] => go(n - 1, x, [x, ..acc]);";
         assert!(check_module(code).is_ok());
     }
 
     #[test]
     fn test_record_field_access_typechecks() {
         let code = "type Point = { x: Int, y: Int }; \
-                    let p = Point { x: 1, y: 2 }; \
+                    let p = Point { x = 1, y = 2 }; \
                     let a: Int = p.x;";
         assert!(check_program(code).is_ok());
     }
@@ -1564,8 +1621,8 @@ mod tests {
     #[test]
     fn test_record_generic_at_two_types() {
         let code = "type Box<a> = { value: a }; \
-                    let b = Box { value: 1 }; \
-                    let c = Box { value: \"hi\" }; \
+                    let b = Box { value = 1 }; \
+                    let c = Box { value = \"hi\" }; \
                     let n: Int = b.value; \
                     let s: String = c.value;";
         assert!(check_program(code).is_ok());
@@ -1574,8 +1631,8 @@ mod tests {
     #[test]
     fn test_record_update_typechecks() {
         let code = "type Point = { x: Int, y: Int }; \
-                    let p = Point { x: 1, y: 2 }; \
-                    let q = { p | y: 99 }; \
+                    let p = Point { x = 1, y = 2 }; \
+                    let q = { p | y = 99 }; \
                     let a: Int = q.x;";
         assert!(check_program(code).is_ok());
     }
@@ -1583,7 +1640,7 @@ mod tests {
     #[test]
     fn test_record_undefined_field_rejected() {
         let code = "type Point = { x: Int, y: Int }; \
-                    let p = Point { x: 1, y: 2 }; \
+                    let p = Point { x = 1, y = 2 }; \
                     let a = p.z;";
         assert!(check_program(code).is_err());
     }
@@ -1592,7 +1649,7 @@ mod tests {
     fn test_field_access_on_inferred_lambda_param() {
         let code = "type Box = { value: Int }; \
                     fn apply(f: Box -> Int, b: Box): Int => f(b); \
-                    let r = apply(fn (x) => x.value, Box { value: 5 });";
+                    let r = apply(fn (x) => x.value, Box { value = 5 });";
         assert!(check_program(code).is_ok());
     }
 
@@ -1612,7 +1669,7 @@ mod tests {
     fn test_hints_for_common_mistakes() {
         let cases = [
             (
-                "fn f(n: Int): Bool => if n = 0 then true else false;",
+                "fn f(n: Int): Bool => if n = 0 then True else False;",
                 "to compare two values, use `==`".to_string(),
             ),
             (
@@ -1624,6 +1681,11 @@ mod tests {
                 hints::module_member("List", "enumerat", Some("enumerate")),
             ),
             ("fn f(n: Int) => range(0, n);", hints::import_module("range", "List")),
+            ("let flag = true;", hints::foreign_name("true").unwrap().to_string()),
+            (
+                "fn f(list: [Int]) => isEmpty?(list);",
+                hints::QUESTION_IN_NAME.to_string(),
+            ),
         ];
         for (code, expected) in cases {
             assert_eq!(help(code), Some(expected), "{code}");
@@ -1780,7 +1842,7 @@ mod tests {
         let modules = [
             (
                 "A",
-                "module A;\npub type Point = { x: Int };\npub fn origin(): Point => Point { x: 0 };\n\
+                "module A;\npub type Point = { x: Int };\npub fn origin(): Point => Point { x = 0 };\n\
                  pub fn horizontal(point: Point): Int => point.x;\npub fn size(): Int => 1;",
             ),
             (
@@ -1849,16 +1911,16 @@ mod tests {
             ("import Geo;\nlet shape: Geo.Shape = Geo.Dot(1);", Ok(())),
             (
                 "import Geo as Shapes;\nfn area(shape: Shapes.Shape): Int =>\n  \
-                 match shape with | Shapes.Dot(side) -> side | Shapes.Square(side) -> side * side end;",
+                 match shape with | Shapes.Dot(side) => side | Shapes.Square(side) => side * side end;",
                 Ok(()),
             ),
             (
                 "type Color = | Dot | Ring;\nimport Geo;\n\
-                 let side = match Geo.Dot(2) with | Geo.Dot(side) -> side | Geo.Square(side) -> side end;",
+                 let side = match Geo.Dot(2) with | Geo.Dot(side) => side | Geo.Square(side) => side end;",
                 Ok(()),
             ),
             (
-                "import Geo;\nlet side = match Geo.Dot(2) with | Geo.Dot(side) -> side end;",
+                "import Geo;\nlet side = match Geo.Dot(2) with | Geo.Dot(side) => side end;",
                 Err((
                     "non-exhaustive patterns, missing: Geo.Square(_)".to_string(),
                     Some("add arms for: Geo.Square(_), or use `_` to catch all".to_string()),
@@ -1869,7 +1931,7 @@ mod tests {
                 Ok(()),
             ),
             (
-                "import Geo;\nlet column = match Geo.Point { x: 0 } with | Geo.Point { x } -> x end;",
+                "import Geo;\nlet column = match Geo.Point { x = 0 } with | Geo.Point { x } => x end;",
                 Ok(()),
             ),
             (
@@ -1877,11 +1939,11 @@ mod tests {
                 member("Shap", Some("Shape")),
             ),
             (
-                "import Geo;\nlet secret = Geo.Secret { code: 0 };",
+                "import Geo;\nlet secret = Geo.Secret { code = 0 };",
                 member("Secret", None),
             ),
             (
-                "import Geo;\nlet side = match Geo.Dot(1) with | Geo.Circle(side) -> side | _ -> 0 end;",
+                "import Geo;\nlet side = match Geo.Dot(1) with | Geo.Circle(side) => side | _ => 0 end;",
                 member("Circle", None),
             ),
             (
@@ -1891,8 +1953,8 @@ mod tests {
                     Some("did you mean `Geo`?".to_string()),
                 )),
             ),
-            ("import Geo as Shapes;\nlet measure = Geo.size;", undefined_geo.clone()),
-            ("from Geo import size;\nlet measure = Geo.size;", undefined_geo),
+            ("import Geo as Shapes;\nlet sizer = Geo.size;", undefined_geo.clone()),
+            ("from Geo import size;\nlet sizer = Geo.size;", undefined_geo),
             (
                 "import Geo;\nlet boxed: Geo.Box<Int, Int> = Geo.Box(1);",
                 Err(("Geo.Box expects 1 argument, but 2 were provided".to_string(), None)),
@@ -1909,7 +1971,7 @@ mod tests {
                 )),
             ),
             (
-                "import Geo;\nlet side = match Geo.Square(3) with | Dot(side) -> side | _ -> 0 end;",
+                "import Geo;\nlet side = match Geo.Square(3) with | Dot(side) => side | _ => 0 end;",
                 Err(("undefined constructor: Dot".to_string(), None)),
             ),
             ("import Geo;\ntype Wrap = | Geo(Int);", clash("Geo")),
@@ -1937,7 +1999,7 @@ mod tests {
         .expect("parse failed");
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
         let module = ivy_parse::parse(
-            "module Options;\npub fn orZero(option: Option<Int>): Int => match option with | None -> 0 | Some(number) -> number end;",
+            "module Options;\npub fn orZero(option: Option<Int>): Int => match option with | None => 0 | Some(number) => number end;",
         )
         .expect("parse failed");
         assert!(crate::type_check_module(&module, &mut checker, &mut loader, "Options").is_ok());
@@ -1972,7 +2034,7 @@ mod tests {
             ),
             ("let some: Option = Some(1);", Ok(())),
             (
-                "let point = Point { x: 1 };",
+                "let point = Point { x = 1 };",
                 Err(("undefined type: Point".to_string(), None)),
             ),
             (
@@ -1993,7 +2055,7 @@ mod tests {
         let inputs = [
             ("type Light = | Red | Green;", true),
             ("type Light = { level: Int };", true),
-            ("let level = match Red with | Red -> 1 end;", false),
+            ("let level = match Red with | Red => 1 end;", false),
         ];
         for (code, checks) in inputs {
             let program = ivy_parse::parse(code).expect("parse failed");

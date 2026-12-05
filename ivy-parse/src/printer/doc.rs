@@ -13,8 +13,8 @@ pub(super) enum Doc {
     /// Like `Line` but nothing when flat
     SoftLine,
     HardLine,
-    /// A line break the author wrote and the printer keeps; when measured, its group doesn't fit flat, the same as
-    /// when the group breaks for width, so both lay out alike
+    /// A line break the author wrote and the printer keeps; when measured, its group doesn't fit flat, as when the
+    /// group breaks for width, and both lay out alike
     KeptLine,
     /// A line break that leaves one empty line; the others never do
     BlankLine,

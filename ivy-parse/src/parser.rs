@@ -75,6 +75,12 @@ fn lex_error(error: &LexError) -> ParseError {
     }
 }
 
+/// What a record field's name is followed by, in literals, updates and patterns
+const FIELD_VALUE: &str = "'=' after a field name";
+
+/// What may follow `..` in a list pattern
+const LIST_REST: &str = "a name or ']' after '..'";
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -142,7 +148,18 @@ impl<'a> Parser<'a> {
         let doubled = next.is_some_and(|next| next.kind == current.kind && next.span.start == current.span.end);
         match current.kind {
             TokenKind::Pipe if doubled => Some(hints::OR_OPERATOR.to_string()),
+            TokenKind::Arrow if expected.starts_with("'=>'") => Some(hints::VALUE_ARROW.to_string()),
+            TokenKind::Question if previous.is_some_and(|token| token.span.end == current.span.start) => {
+                Some(hints::QUESTION_IN_NAME.to_string())
+            }
+            _ if expected == LIST_REST => Some(hints::LIST_REST.to_string()),
+            TokenKind::Colon if expected == FIELD_VALUE => Some(hints::FIELD_VALUE.to_string()),
+            TokenKind::Bang if expected == "expression" => Some(hints::NOT.to_string()),
+            TokenKind::TypeIdent if expected == "constructor name" => Some(hints::BOOL_CONSTRUCTORS.to_string()),
+            TokenKind::Pipe if expected == "']'" => Some(hints::LIST_HEADS.to_string()),
+            TokenKind::Pipe if expected.ends_with("'if'") => Some(hints::GUARD.to_string()),
             TokenKind::StringStart if expected == "pattern" => Some(hints::INTERPOLATED_PATTERN.to_string()),
+            TokenKind::Not if expected == "expression" => Some(hints::NOT_PRECEDENCE.to_string()),
             kind if kind.is_keyword() && matches!(expected, "identifier" | "pattern" | "expression") => {
                 Some(hints::keyword_as_name(&current.lexeme))
             }
@@ -151,6 +168,13 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         }
+    }
+
+    fn expect_field_value(&mut self) -> ParseResult<()> {
+        if self.match_token(TokenKind::Eq).is_none() {
+            return Err(self.unexpected(FIELD_VALUE));
+        }
+        Ok(())
     }
 
     fn match_token(&mut self, kind: TokenKind) -> Option<&Token> {
@@ -200,6 +224,12 @@ impl<'a> Parser<'a> {
             TokenKind::Trait => self.parse_trait_decl(is_pub)?,
             TokenKind::Impl => self.parse_impl_decl()?,
             TokenKind::Fn => self.parse_fn_decl(is_pub)?,
+            TokenKind::Measure => {
+                self.advance();
+                let name = self.parse_ident()?;
+                self.expect(TokenKind::Semi)?;
+                Decl::Measure { is_pub, name }
+            }
             TokenKind::Let => self.parse_let_decl(is_pub)?,
             _ if is_pub => {
                 return Err(self.unexpected("declaration after 'pub'"));
@@ -302,8 +332,9 @@ impl<'a> Parser<'a> {
 
         self.expect(TokenKind::Eq)?;
 
-        let body = if self.check(TokenKind::Pipe) {
-            // Sum type
+        let constructor = self.check(TokenKind::TypeIdent)
+            && (self.check_ahead(1, TokenKind::LParen) || self.check_ahead(1, TokenKind::Pipe));
+        let body = if self.check(TokenKind::Pipe) || constructor {
             self.parse_sum_type()?
         } else if self.check(TokenKind::LBrace) {
             // Record type
@@ -331,7 +362,7 @@ impl<'a> Parser<'a> {
     fn parse_newtype_decl(&mut self, is_pub: bool) -> ParseResult<Decl> {
         let start = self.current().span.start;
         self.expect(TokenKind::Newtype)?;
-        let name = self.parse_type_ident()?;
+        let name = self.parse_constructor_name()?;
 
         let params = if self.match_token(TokenKind::Lt).is_some() {
             let mut params = vec![self.parse_ident_any()?];
@@ -362,9 +393,10 @@ impl<'a> Parser<'a> {
     fn parse_sum_type(&mut self) -> ParseResult<TypeBody> {
         let mut variants = Vec::new();
 
-        while self.match_token(TokenKind::Pipe).is_some() {
+        self.match_token(TokenKind::Pipe);
+        loop {
             let start = self.current().span.start;
-            let name = self.parse_type_ident()?;
+            let name = self.parse_constructor_name()?;
 
             let fields = if self.match_token(TokenKind::LParen).is_some() {
                 let mut fields = vec![self.parse_type_expr()?];
@@ -379,6 +411,9 @@ impl<'a> Parser<'a> {
 
             let span = self.span_from(start);
             variants.push(Variant::new(name, fields, span));
+            if self.match_token(TokenKind::Pipe).is_none() {
+                break;
+            }
         }
 
         Ok(TypeBody::Sum(variants))
@@ -495,17 +530,12 @@ impl<'a> Parser<'a> {
                     FnBody::Expr(body_expr),
                     span,
                 )))
-            } else if self.check(TokenKind::Pipe) {
-                // Guarded default implementation
-                let mut guards = Vec::new();
-                while self.match_token(TokenKind::Pipe).is_some() {
-                    let guard_start = self.current().span.start;
-                    let guard = self.parse_expr()?;
-                    self.expect(TokenKind::FatArrow)?;
-                    let body = self.parse_expr()?;
-                    let guard_span = self.span_from(guard_start);
-                    guards.push(GuardedExpr::new(guard, body, guard_span));
-                }
+            } else if self.match_token(TokenKind::If).is_some() {
+                let guard_start = self.current().span.start;
+                let guard = self.parse_expr()?;
+                self.expect(TokenKind::FatArrow)?;
+                let body = self.parse_expr()?;
+                let guard = GuardedExpr::new(guard, body, self.span_from(guard_start));
                 self.expect(TokenKind::Semi)?;
                 let span = self.span_from(start);
                 Ok(TraitItem::DefaultImpl(FnDecl::new(
@@ -513,11 +543,11 @@ impl<'a> Parser<'a> {
                     name,
                     params,
                     return_ty,
-                    FnBody::Guards(guards),
+                    FnBody::Guarded(guard),
                     span,
                 )))
             } else {
-                Err(self.unexpected("';' or '=>'"))
+                Err(self.unexpected("';', '=>' or 'if'"))
             }
         } else if self.match_token(TokenKind::Colon).is_some() {
             // fn name: Type; (type signature without params)
@@ -674,19 +704,15 @@ impl<'a> Parser<'a> {
         let body = if self.match_token(TokenKind::FatArrow).is_some() {
             let expr = self.parse_expr()?;
             FnBody::Expr(expr)
-        } else if self.check(TokenKind::Pipe) {
-            let mut guards = Vec::new();
-            while self.match_token(TokenKind::Pipe).is_some() {
-                let start = self.current().span.start;
-                let guard = self.parse_expr()?;
-                self.expect(TokenKind::FatArrow)?;
-                let body = self.parse_expr()?;
-                let span = self.span_from(start);
-                guards.push(GuardedExpr::new(guard, body, span));
-            }
-            FnBody::Guards(guards)
+        } else if self.match_token(TokenKind::If).is_some() {
+            let start = self.current().span.start;
+            let guard = self.parse_expr()?;
+            self.expect(TokenKind::FatArrow)?;
+            let body = self.parse_expr()?;
+            let span = self.span_from(start);
+            FnBody::Guarded(GuardedExpr::new(guard, body, span))
         } else {
-            return Err(self.unexpected("'=>' or '|'"));
+            return Err(self.unexpected("'=>' or 'if'"));
         };
 
         Ok((params, return_ty, body))
@@ -933,7 +959,7 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Parse match expression: match e with | p1 -> e1 | p2 -> e2 end
+    /// Parse match expression: match e with | p1 => e1 | p2 if guard => e2 end
     fn parse_match_expr(&mut self) -> ParseResult<Spanned<Expr>> {
         let start = self.current().span.start;
         self.expect(TokenKind::Match)?;
@@ -944,10 +970,15 @@ impl<'a> Parser<'a> {
         while self.match_token(TokenKind::Pipe).is_some() {
             let arm_start = self.current().span.start;
             let pattern = self.parse_pattern()?;
-            self.expect(TokenKind::Arrow)?;
+            let guard = if self.match_token(TokenKind::If).is_some() {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::FatArrow)?;
             let body = self.parse_expr()?;
             let arm_span = self.span_from(arm_start);
-            arms.push(MatchArm::new(pattern, body, arm_span));
+            arms.push(MatchArm::new(pattern, guard, body, arm_span));
         }
 
         self.expect(TokenKind::End)?;
@@ -1086,11 +1117,11 @@ impl<'a> Parser<'a> {
     /// Parse and expression: a and b
     fn parse_and_expr(&mut self) -> ParseResult<Spanned<Expr>> {
         let start = self.current().span.start;
-        let mut left = self.parse_eq_expr()?;
+        let mut left = self.parse_not_expr()?;
 
         while self.match_token(TokenKind::And).is_some() {
             let op_span = self.tokens[self.pos - 1].span;
-            let right = self.parse_eq_expr()?;
+            let right = self.parse_not_expr()?;
             let span = self.span_from(start);
             left = Spanned::new(
                 Expr::Binary {
@@ -1103,6 +1134,24 @@ impl<'a> Parser<'a> {
         }
 
         Ok(left)
+    }
+
+    /// Parse `not a`, which binds looser than `==`: `not a == b` is `not (a == b)`
+    fn parse_not_expr(&mut self) -> ParseResult<Spanned<Expr>> {
+        let start = self.current().span.start;
+        if self.match_token(TokenKind::Not).is_some() {
+            let op_span = self.tokens[self.pos - 1].span;
+            let operand = self.parse_not_expr()?;
+            let span = self.span_from(start);
+            return Ok(Spanned::new(
+                Expr::Unary {
+                    op: Spanned::new(UnaryOp::Not, op_span),
+                    operand: Box::new(operand),
+                },
+                span,
+            ));
+        }
+        self.parse_eq_expr()
     }
 
     /// Parse equality expression: a == b, a != b
@@ -1262,7 +1311,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse unary expression: -x, !x
+    /// Parse unary expression: -count
     fn parse_unary_expr(&mut self) -> ParseResult<Spanned<Expr>> {
         let start = self.current().span.start;
 
@@ -1273,19 +1322,6 @@ impl<'a> Parser<'a> {
             return Ok(Spanned::new(
                 Expr::Unary {
                     op: Spanned::new(UnaryOp::Neg, op_span),
-                    operand: Box::new(operand),
-                },
-                span,
-            ));
-        }
-
-        if self.match_token(TokenKind::Bang).is_some() {
-            let op_span = self.tokens[self.pos - 1].span;
-            let operand = self.parse_unary_expr()?;
-            let span = self.span_from(start);
-            return Ok(Spanned::new(
-                Expr::Unary {
-                    op: Spanned::new(UnaryOp::Not, op_span),
                     operand: Box::new(operand),
                 },
                 span,
@@ -1330,6 +1366,9 @@ impl<'a> Parser<'a> {
                     },
                     span,
                 );
+            } else if self.match_token(TokenKind::Question).is_some() {
+                let span = self.span_from(start);
+                expr = Spanned::new(Expr::Try { inner: Box::new(expr) }, span);
             } else if self.match_token(TokenKind::LBracket).is_some() {
                 let index = self.parse_expr()?;
                 self.expect(TokenKind::RBracket)?;
@@ -1378,20 +1417,15 @@ impl<'a> Parser<'a> {
                 let span = token.span;
                 Ok(Spanned::new(Expr::Lit(Literal::Char(ch)), span))
             }
-            TokenKind::True => {
-                let token = self.advance();
-                let span = token.span;
-                Ok(Spanned::new(Expr::Lit(Literal::Bool(true)), span))
-            }
-            TokenKind::False => {
-                let token = self.advance();
-                let span = token.span;
-                Ok(Spanned::new(Expr::Lit(Literal::Bool(false)), span))
-            }
             TokenKind::Ident => {
                 let name = self.parse_ident()?;
                 let span = name.span;
                 Ok(Spanned::new(Expr::Var(name), span))
+            }
+            TokenKind::TypeIdent if matches!(self.current().lexeme.as_str(), "True" | "False") => {
+                let token = self.advance();
+                let value = token.lexeme == "True";
+                Ok(Spanned::new(Expr::Lit(Literal::Bool(value)), token.span))
             }
             TokenKind::TypeIdent => {
                 let name = self.parse_qualified_name()?;
@@ -1403,7 +1437,7 @@ impl<'a> Parser<'a> {
                         loop {
                             let field_start = self.current().span.start;
                             let field_name = self.parse_ident()?;
-                            self.expect(TokenKind::Colon)?;
+                            self.expect_field_value()?;
                             let value = self.parse_expr()?;
                             let field_span = self.span_from(field_start);
                             fields.push(FieldInit::new(field_name, value, field_span));
@@ -1465,28 +1499,31 @@ impl<'a> Parser<'a> {
                     return Ok(Spanned::new(Expr::List { elements: vec![] }, span));
                 }
                 let first = self.parse_expr()?;
-                if self.match_token(TokenKind::Pipe).is_some() {
-                    let tail = self.parse_expr()?;
-                    self.expect(TokenKind::RBracket)?;
-                    let span = self.span_from(start);
-                    return Ok(Spanned::new(
-                        Expr::Binary {
-                            left: Box::new(first),
-                            op: Spanned::new(BinOp::Cons, span),
-                            right: Box::new(tail),
-                        },
-                        span,
-                    ));
-                }
 
                 let mut elements = vec![first];
+                let mut tail = None;
                 while self.match_token(TokenKind::Comma).is_some() {
+                    if self.match_token(TokenKind::DotDot).is_some() {
+                        tail = Some(self.parse_expr()?);
+                        break;
+                    }
                     elements.push(self.parse_expr()?);
                 }
 
                 self.expect(TokenKind::RBracket)?;
                 let span = self.span_from(start);
-                Ok(Spanned::new(Expr::List { elements }, span))
+                let Some(tail) = tail else {
+                    return Ok(Spanned::new(Expr::List { elements }, span));
+                };
+                let cons = elements.into_iter().rev().fold(tail, |tail, head| {
+                    let node = Expr::Binary {
+                        left: Box::new(head),
+                        op: Spanned::new(BinOp::Cons, span),
+                        right: Box::new(tail),
+                    };
+                    Spanned::new(node, span)
+                });
+                Ok(cons)
             }
             TokenKind::LBrace => {
                 self.advance();
@@ -1497,7 +1534,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let field_start = self.current().span.start;
                     let name = self.parse_ident()?;
-                    self.expect(TokenKind::Colon)?;
+                    self.expect_field_value()?;
                     let value = self.parse_expr()?;
                     let field_span = self.span_from(field_start);
                     updates.push(FieldInit::new(name, value, field_span));
@@ -1628,20 +1665,15 @@ impl<'a> Parser<'a> {
                 let span = token.span;
                 Ok(Spanned::new(Pattern::Lit(Literal::Char(ch)), span))
             }
-            TokenKind::True => {
-                self.advance();
-                let span = self.span_from(start);
-                Ok(Spanned::new(Pattern::Lit(Literal::Bool(true)), span))
-            }
-            TokenKind::False => {
-                self.advance();
-                let span = self.span_from(start);
-                Ok(Spanned::new(Pattern::Lit(Literal::Bool(false)), span))
-            }
             TokenKind::Ident => {
                 let name = self.parse_ident()?;
                 let span = name.span;
                 Ok(Spanned::new(Pattern::Var(name), span))
+            }
+            TokenKind::TypeIdent if matches!(self.current().lexeme.as_str(), "True" | "False") => {
+                let token = self.advance();
+                let value = token.lexeme == "True";
+                Ok(Spanned::new(Pattern::Lit(Literal::Bool(value)), token.span))
             }
             TokenKind::TypeIdent => {
                 let name = self.parse_qualified_name()?;
@@ -1670,8 +1702,10 @@ impl<'a> Parser<'a> {
                             let field_start = self.current().span.start;
                             let field_name = self.parse_ident()?;
 
-                            let pattern = if self.match_token(TokenKind::Colon).is_some() {
+                            let pattern = if self.match_token(TokenKind::Eq).is_some() {
                                 Some(self.parse_pattern()?)
+                            } else if self.check(TokenKind::Colon) {
+                                return Err(self.unexpected(FIELD_VALUE));
                             } else {
                                 None
                             };
@@ -1729,31 +1763,35 @@ impl<'a> Parser<'a> {
                 }
 
                 let first = self.parse_pattern_primary()?;
-                if self.match_token(TokenKind::Pipe).is_some() {
-                    let tail = self.parse_pattern()?;
-                    self.expect(TokenKind::RBracket)?;
-                    let span = self.span_from(start);
-                    return Ok(Spanned::new(
-                        Pattern::Cons {
-                            head: Box::new(first),
-                            tail: Box::new(tail),
-                        },
-                        span,
-                    ));
-                }
                 let mut elements = vec![first];
+                let mut tail = None;
                 while self.match_token(TokenKind::Comma).is_some() {
+                    if self.match_token(TokenKind::DotDot).is_some() {
+                        tail = Some(if self.check(TokenKind::RBracket) {
+                            Spanned::new(Pattern::Wildcard, self.tokens[self.pos - 1].span)
+                        } else if self.check(TokenKind::Ident) {
+                            let rest = self.parse_ident()?;
+                            let span = rest.span;
+                            Spanned::new(Pattern::Var(rest), span)
+                        } else {
+                            return Err(self.unexpected(LIST_REST));
+                        });
+                        break;
+                    }
                     elements.push(self.parse_pattern_primary()?);
                 }
-                if self.check(TokenKind::Pipe) {
-                    return Err(ParseError::UnexpectedToken {
-                        expected: "']'".to_string(),
-                        found: TokenKind::Pipe,
-                        span: self.current().span,
-                        help: Some(hints::LIST_HEADS.to_string()),
+                if let Some(tail) = tail {
+                    self.expect(TokenKind::RBracket)?;
+                    let span = self.span_from(start);
+                    let cons = elements.into_iter().rev().fold(tail, |tail, head| {
+                        let node = Pattern::Cons {
+                            head: Box::new(head),
+                            tail: Box::new(tail),
+                        };
+                        Spanned::new(node, span)
                     });
+                    return Ok(cons);
                 }
-
                 self.expect(TokenKind::RBracket)?;
                 let span = self.span_from(start);
                 Ok(Spanned::new(Pattern::List { elements }, span))
@@ -1797,6 +1835,17 @@ impl<'a> Parser<'a> {
             module: None,
             name: first,
         })
+    }
+
+    /// A type name that also names a constructor, which can't be `True` or `False`
+    // TODO(gtr): `True` and `False` parse as literals while `Bool` is built in. A module can't declare its own `True` or
+    // `False` constructor, and the prelude can't define `type Bool = | False | True;`, until `Bool` becomes an
+    // ordinary prelude type
+    fn parse_constructor_name(&mut self) -> ParseResult<Ident> {
+        if matches!(self.current().lexeme.as_str(), "True" | "False") {
+            return Err(self.unexpected("constructor name"));
+        }
+        self.parse_type_ident()
     }
 
     /// Parse any identifier.

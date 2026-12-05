@@ -79,14 +79,14 @@ pub enum TokenKind {
     As,
     Module,
     Pub,
-    True,
-    False,
     Where,
     Do,
     For,
     In,
     And,
     Or,
+    Not,
+    Measure,
 
     // Operators
     /// +
@@ -129,6 +129,10 @@ pub enum TokenKind {
     Colon,
     /// .
     Dot,
+    /// ..
+    DotDot,
+    /// ?
+    Question,
     /// |
     Pipe,
     /// |>
@@ -181,14 +185,14 @@ impl TokenKind {
                 | TokenKind::As
                 | TokenKind::Module
                 | TokenKind::Pub
-                | TokenKind::True
-                | TokenKind::False
                 | TokenKind::Where
                 | TokenKind::Do
                 | TokenKind::For
                 | TokenKind::In
                 | TokenKind::And
                 | TokenKind::Or
+                | TokenKind::Not
+                | TokenKind::Measure
         )
     }
 
@@ -212,14 +216,14 @@ impl TokenKind {
             "as" => Some(TokenKind::As),
             "module" => Some(TokenKind::Module),
             "pub" => Some(TokenKind::Pub),
-            "true" => Some(TokenKind::True),
-            "false" => Some(TokenKind::False),
             "where" => Some(TokenKind::Where),
             "do" => Some(TokenKind::Do),
             "for" => Some(TokenKind::For),
             "in" => Some(TokenKind::In),
             "and" => Some(TokenKind::And),
             "or" => Some(TokenKind::Or),
+            "not" => Some(TokenKind::Not),
+            "measure" => Some(TokenKind::Measure),
             _ => None,
         }
     }
@@ -254,14 +258,14 @@ impl fmt::Display for TokenKind {
             TokenKind::As => "'as'",
             TokenKind::Module => "'module'",
             TokenKind::Pub => "'pub'",
-            TokenKind::True => "'true'",
-            TokenKind::False => "'false'",
             TokenKind::Where => "'where'",
             TokenKind::Do => "'do'",
             TokenKind::For => "'for'",
             TokenKind::In => "'in'",
             TokenKind::And => "'and'",
             TokenKind::Or => "'or'",
+            TokenKind::Not => "'not'",
+            TokenKind::Measure => "'measure'",
             TokenKind::Plus => "'+'",
             TokenKind::Minus => "'-'",
             TokenKind::Star => "'*'",
@@ -281,6 +285,8 @@ impl fmt::Display for TokenKind {
             TokenKind::FatArrow => "'=>'",
             TokenKind::Colon => "':'",
             TokenKind::Dot => "'.'",
+            TokenKind::DotDot => "'..'",
+            TokenKind::Question => "'?'",
             TokenKind::Pipe => "'|'",
             TokenKind::PipeGt => "'|>'",
             TokenKind::LParen => "'('",

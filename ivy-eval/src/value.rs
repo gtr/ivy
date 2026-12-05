@@ -14,7 +14,7 @@ pub enum Value {
     /// Unit value: ()
     Unit,
 
-    /// Boolean: true, false
+    /// Boolean: True, False
     Bool(bool),
 
     /// Integer: 42, -17
@@ -35,7 +35,7 @@ pub enum Value {
     /// List: [1, 2, 3]
     List(Rc<ListValue>),
 
-    /// Record instance: Person { name: "Alice", age: 30 }
+    /// Record instance: Person { name = "Alice", age = 30 }
     Record {
         type_name: String,
         fields: HashMap<String, Value>,
@@ -196,7 +196,8 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Unit => write!(f, "()"),
-            Value::Bool(b) => write!(f, "{}", b),
+            Value::Bool(true) => write!(f, "True"),
+            Value::Bool(false) => write!(f, "False"),
             Value::Int(n) => write!(f, "{}", n),
             Value::Float(n) => write!(f, "{}", n),
             Value::String(s) => write!(f, "{}", s),

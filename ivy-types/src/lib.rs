@@ -595,19 +595,9 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
     let body_env = env.extend(bindings);
     let body_ty = match &fn_decl.body {
         FnBody::Expr(expr) => checker.infer(expr, &body_env)?,
-        FnBody::Guards(guards) => {
-            let mut result_ty = None;
-            for guard in guards {
-                checker.check_condition(&guard.guard, &body_env)?;
-                let g_body_ty = checker.infer(&guard.body, &body_env)?;
-                match &result_ty {
-                    Some(t) => {
-                        unify::unify_with_subst(t, &g_body_ty, &mut checker.subst, guard.span)?;
-                    }
-                    None => result_ty = Some(g_body_ty),
-                }
-            }
-            result_ty.unwrap_or(Type::Unit)
+        FnBody::Guarded(guarded) => {
+            checker.check_condition(&guarded.guard, &body_env)?;
+            checker.infer(&guarded.body, &body_env)?
         }
     };
 
@@ -935,22 +925,9 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     // Infer body type
     let body_ty = match &fn_decl.body {
         FnBody::Expr(expr) => checker.infer(expr, &body_env)?,
-        FnBody::Guards(guards) => {
-            let mut result_ty = None;
-            for guard in guards {
-                checker.check_condition(&guard.guard, &body_env)?;
-
-                let body_ty = checker.infer(&guard.body, &body_env)?;
-                match &result_ty {
-                    Some(ty) => {
-                        unify::unify_with_subst(ty, &body_ty, &mut checker.subst, guard.span)?;
-                    }
-                    None => {
-                        result_ty = Some(body_ty);
-                    }
-                }
-            }
-            result_ty.unwrap_or(Type::Unit)
+        FnBody::Guarded(guarded) => {
+            checker.check_condition(&guarded.guard, &body_env)?;
+            checker.infer(&guarded.body, &body_env)?
         }
     };
 
@@ -960,7 +937,7 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
         let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
         let body_span = match &fn_decl.body {
             FnBody::Expr(expr) => expr.span,
-            FnBody::Guards(guards) => guards.first().map(|g| g.body.span).unwrap_or(fn_decl.span),
+            FnBody::Guarded(guarded) => guarded.body.span,
         };
         // unify(expected, found): annotation is expected, body type is found.
         unify::unify_with_subst(&ann_ty, &body_ty, &mut checker.subst, body_span)

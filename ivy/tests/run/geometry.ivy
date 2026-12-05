@@ -1,6 +1,6 @@
 module Geometry;
 
-pub type Shape = | Circle(Float) | Square(Float);
+pub type Shape = Circle(Float) | Square(Float);
 
 pub type Size = { width: Float, height: Float };
 

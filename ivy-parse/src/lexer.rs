@@ -206,6 +206,10 @@ impl<'a> Lexer<'a> {
             self.advance_by(2);
             return Ok(self.make_token(TokenKind::FatArrow, start));
         }
+        if self.starts_with("..") {
+            self.advance_by(2);
+            return Ok(self.make_token(TokenKind::DotDot, start));
+        }
         if self.starts_with("|>") {
             self.advance_by(2);
             return Ok(self.make_token(TokenKind::PipeGt, start));
@@ -244,6 +248,10 @@ impl<'a> Lexer<'a> {
             '!' => {
                 self.advance();
                 TokenKind::Bang
+            }
+            '?' => {
+                self.advance();
+                TokenKind::Question
             }
             '=' => {
                 self.advance();
@@ -471,11 +479,15 @@ impl<'a> Lexer<'a> {
         self.advance();
 
         while let Some(ch) = self.peek() {
-            if ch.is_alphanumeric() || ch == '_' || ch == '?' {
+            if ch.is_alphanumeric() || ch == '_' {
                 self.advance();
             } else {
                 break;
             }
+        }
+        // `count!=0` compares: a `!` followed by `=` stays the operator
+        if !first_char.is_uppercase() && self.starts_with("!") && !self.starts_with("!=") {
+            self.advance();
         }
 
         let lexeme = &self.input[start..self.offset];
@@ -590,11 +602,24 @@ mod tests {
     }
 
     #[test]
-    fn test_predicate_identifier() {
-        let tokens = lex("empty? valid?").unwrap();
-        assert_eq!(tokens[0].kind, TokenKind::Ident);
-        assert_eq!(tokens[0].lexeme, "empty?");
-        assert_eq!(tokens[1].kind, TokenKind::Ident);
-        assert_eq!(tokens[1].lexeme, "valid?");
+    fn test_effectful_identifier() {
+        let tokens = lex("readFile!(path) Shape! count!=0 isEmpty?").unwrap();
+        let lexemes: Vec<_> = tokens.iter().map(|token| (token.kind, token.lexeme.as_str())).collect();
+        assert_eq!(
+            &lexemes[..11],
+            [
+                (TokenKind::Ident, "readFile!"),
+                (TokenKind::LParen, "("),
+                (TokenKind::Ident, "path"),
+                (TokenKind::RParen, ")"),
+                (TokenKind::TypeIdent, "Shape"),
+                (TokenKind::Bang, "!"),
+                (TokenKind::Ident, "count"),
+                (TokenKind::BangEq, "!="),
+                (TokenKind::Int, "0"),
+                (TokenKind::Ident, "isEmpty"),
+                (TokenKind::Question, "?"),
+            ]
+        );
     }
 }

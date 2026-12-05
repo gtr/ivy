@@ -5,11 +5,11 @@ let shape: Geometry.Shape = Geometry.Circle(2.0);
 println(Geometry.area(shape));
 println(Geo.area(Geo.Square(3.0)));
 
-let size = Geometry.Size { width: 2.0, height: 5.0 };
+let size = Geometry.Size { width = 2.0, height = 5.0 };
 println(Geo.describe(size));
 
 let name = match shape with
-| Geometry.Circle(_) -> "circle"
-| Geo.Square(_) -> "square"
+    | Geometry.Circle(_) => "circle"
+    | Geo.Square(_) => "square"
 end;
 println(name);

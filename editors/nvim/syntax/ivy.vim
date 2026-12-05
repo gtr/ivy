@@ -5,17 +5,17 @@ if exists("b:current_syntax")
 endif
 
 " Keywords
-syn keyword ivyKeyword     let mut type newtype trait impl module import pub where do in from as for
+syn keyword ivyKeyword     let mut type newtype trait impl module import pub where do in from as for measure
 syn keyword ivyConditional if then else match with end
-syn keyword ivyBoolean     true false
-syn keyword ivyOperatorKw  and or
+syn keyword ivyBoolean     True False
+syn keyword ivyOperatorKw  and or not
 syn keyword ivyFn          fn nextgroup=ivyFunction skipwhite
 
 " Identifiers
 " capitalized names are types / constructors
 syn match ivyType     "\<[A-Z][A-Za-z0-9_]*\>"
 " name immediately after `fn` (see nextgroup above)
-syn match ivyFunction "[a-z_][A-Za-z0-9_]*[?!]\?" contained
+syn match ivyFunction "[a-z_][A-Za-z0-9_]*!\?" contained
 " `__`-prefixed names are low-level intrinsics
 syn match ivyBuiltin  "\<__[A-Za-z0-9_]\+\>"
 
@@ -27,7 +27,7 @@ syn region ivyString start=+"+ skip=+\\"+ end=+"+ contains=ivyStringEscape
 syn match  ivyStringEscape "\\." contained
 
 " Operators
-syn match ivyOperator "|>\|::\|++\|->\|=>\|==\|!=\|<=\|>=\|[-+*/%<>=!]"
+syn match ivyOperator "|>\|::\|++\|->\|=>\|==\|!=\|<=\|>=\|\.\.\|?\|[-+*/%<>=]"
 
 " Comments
 " line comments `--` and nested block comments `{- ... -}`

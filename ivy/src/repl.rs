@@ -603,7 +603,7 @@ impl IvyHelper {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '?' || c == '.'
+    c.is_alphanumeric() || c == '_' || c == '!' || c == '.'
 }
 
 impl Completer for IvyHelper {

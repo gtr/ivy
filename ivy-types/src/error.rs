@@ -202,6 +202,15 @@ pub enum TypeError {
         span: Span,
     },
 
+    #[error("`?` (Result chaining) is not supported yet")]
+    #[diagnostic(code(ivy::types::result_chaining_unsupported))]
+    ResultChainingUnsupported {
+        #[label("`?` here")]
+        span: Span,
+        #[help]
+        help: Option<String>,
+    },
+
     #[error("type {ty} cannot be indexed")]
     #[diagnostic(code(ivy::types::not_indexable))]
     NotIndexable {
@@ -232,10 +241,12 @@ pub enum TypeError {
     #[error("non-exhaustive patterns, missing: {}", missing.join(", "))]
     #[diagnostic(
         code(ivy::types::non_exhaustive),
-        help("add arms for: {}, or use `_` to catch all", missing.join(", "))
+        help("add arms for: {}, or use `_` to catch all{guarded}", missing.join(", "))
     )]
     NonExhaustive {
         missing: Vec<String>,
+        /// Empty, or a note that arms with guards don't count
+        guarded: &'static str,
         #[label("this value can be {}", missing.join(", "))]
         span: Span,
     },
@@ -444,6 +455,7 @@ impl TypeError {
             | TypeError::UndefinedField { span, .. }
             | TypeError::AmbiguousField { span, .. }
             | TypeError::AssignInCondition { span }
+            | TypeError::ResultChainingUnsupported { span, .. }
             | TypeError::UndefinedModule { span, .. }
             | TypeError::ConstructorModuleClash { span, .. }
             | TypeError::UndefinedModuleMember { span, .. }
