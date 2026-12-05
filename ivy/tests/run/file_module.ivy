@@ -1,0 +1,5 @@
+import File;
+
+let path = "ivy/tests/run/data/greeting.txt";
+println(File.exists(path));
+println(File.readLines(path));

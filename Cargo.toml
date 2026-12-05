@@ -46,3 +46,4 @@ miette = { version = "7", features = ["fancy"] }
 colored = "2"
 rustyline = "14"
 rand = "0.8"
+similar-asserts = "1"

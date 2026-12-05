@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Literal values in Ivy.
+/// Literal values in Ivy
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
     /// Integer literal: 42, -17

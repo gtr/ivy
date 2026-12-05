@@ -1,0 +1,32 @@
+type Color = | Red | Green;
+
+impl Show for Color {
+  fn show(Red) => "red";
+  fn show(Green) => "green";
+}
+
+impl Eq for Color {
+  fn eq(Red, Red) => true;
+  fn eq(Green, Green) => true;
+  fn eq(_, _) => false;
+}
+
+type Point = { x: Int, y: Int };
+
+impl Show for Point {
+  fn show(point: Point) => "<" ++ show(point.x) ++ ", " ++ show(point.y) ++ ">";
+}
+
+impl Eq for Point {
+  fn eq(first: Point, second: Point) => first.x == second.x and first.y == second.y;
+}
+
+let origin = Point { x: 0, y: 0 };
+println(show(Red));
+println("{Green} and {origin}");
+println(eq(Red, Green));
+println(neq(Red, Green));
+println(eq(origin, Point { x: 0, y: 0 }));
+println(show((Red, origin)));
+println(eq((1, "one"), (1, "one")));
+println(show([Red, Green]));

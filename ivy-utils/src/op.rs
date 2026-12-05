@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Binary operators.
+/// Binary operators
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     // Arithmetic
@@ -67,7 +67,7 @@ impl fmt::Display for BinOp {
     }
 }
 
-/// Unary operators.
+/// Unary operators
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     /// Negation: -

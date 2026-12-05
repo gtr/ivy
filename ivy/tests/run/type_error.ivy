@@ -1,0 +1,4 @@
+fn greet(name: String): String => "hello " ++ name;
+
+println(greet("ivy"));
+println(greet(42));

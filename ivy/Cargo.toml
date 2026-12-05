@@ -21,3 +21,6 @@ ivy-types.workspace = true
 ivy-eval.workspace = true
 rustyline.workspace = true
 miette.workspace = true
+
+[dev-dependencies]
+similar-asserts.workspace = true

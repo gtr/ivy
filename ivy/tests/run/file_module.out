@@ -1,0 +1,5 @@
+--- stdout
+true
+[hello from a fixture, second line, ]
+--- stderr
+--- exit 0

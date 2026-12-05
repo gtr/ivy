@@ -3,12 +3,11 @@ use std::collections::HashSet;
 use crate::ast::Ident;
 use crate::expr::{Expr, Param};
 use crate::pattern::{collect_pattern_idents, Pattern};
-use crate::span::{Span, Spanned};
 use crate::types::TypeExpr;
+use ivy_utils::{Span, Spanned};
+pub use ivy_utils::{SHOW_ALIAS, SHOW_METHOD};
 
 pub const SHOW_TRAIT: &str = "Show";
-pub const SHOW_METHOD: &str = "show";
-pub const SHOW_ALIAS: &str = "__show";
 pub const EQ_TRAIT: &str = "Eq";
 pub const EQ_METHOD: &str = "eq";
 pub const ORD_TRAIT: &str = "Ord";

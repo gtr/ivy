@@ -4,12 +4,12 @@ use crate::token::{Token, TokenKind};
 use ivy_syntax::ast::{Ident, Program, QualifiedName};
 use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, GuardedExpr, RecordField, TraitItem, TypeBody, Variant};
 use ivy_syntax::expr::{Expr, FieldInit, MatchArm, Param};
-use ivy_syntax::lit::Literal;
-use ivy_syntax::op::{BinOp, UnaryOp};
 use ivy_syntax::pattern::{FieldPattern, Pattern};
-use ivy_syntax::span::{Span, Spanned};
 use ivy_syntax::types::TypeExpr;
+use ivy_syntax::Literal;
 use ivy_syntax::{hints, SHOW_ALIAS};
+use ivy_syntax::{BinOp, UnaryOp};
+use ivy_syntax::{Span, Spanned};
 
 pub fn parse(source: &str) -> ParseResult<Program> {
     let tokens = lex(source)?;

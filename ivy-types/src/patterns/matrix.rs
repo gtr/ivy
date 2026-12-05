@@ -4,8 +4,8 @@
 //! http://moscova.inria.fr/~maranget/papers/warn/warn.pdf
 
 use ivy_syntax::ast::{Ident, QualifiedName};
-use ivy_syntax::lit::Literal;
 use ivy_syntax::pattern::Pattern;
+use ivy_syntax::Literal;
 use ivy_syntax::{Span, Spanned};
 
 use crate::env::TypeEnv;

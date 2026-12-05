@@ -1,0 +1,14 @@
+--- stdout
+5
+--- stderr
+ivy::eval::division_by_zero
+
+  × Division by zero
+   ╭─[ivy/tests/run/runtime_error.ivy:1:29]
+ 1 │ fn average(total, count) => total / count;
+   ·                             ──────┬──────
+   ·                                   ╰── division by zero
+ 2 │ 
+   ╰────
+
+--- exit 1

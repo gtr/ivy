@@ -1,9 +1,9 @@
 use crate::ast::{Ident, QualifiedName};
-use crate::lit::Literal;
-use crate::op::{BinOp, UnaryOp};
 use crate::pattern::Pattern;
-use crate::span::{Span, Spanned};
 use crate::types::TypeExpr;
+use ivy_utils::Literal;
+use ivy_utils::{BinOp, UnaryOp};
+use ivy_utils::{Span, Spanned};
 
 /// Expression variants
 #[derive(Debug, Clone)]

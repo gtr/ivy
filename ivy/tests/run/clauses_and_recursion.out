@@ -1,0 +1,9 @@
+--- stdout
+3628800
+[1, 2, 3, 4, 5]
+[negative, zero, positive]
+false
+15
+100000
+--- stderr
+--- exit 0

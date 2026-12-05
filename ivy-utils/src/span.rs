@@ -10,7 +10,7 @@ impl From<Span> for miette::SourceSpan {
     }
 }
 
-/// Represents a contiguous region in source code.
+/// Represents a contiguous region in source code
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: ByteOffset,
@@ -45,7 +45,7 @@ impl Span {
     }
 }
 
-/// A node wrapper that attaches a Span to any AST type.
+/// A node wrapper that attaches a Span to any AST type
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spanned<T> {
     pub node: T,

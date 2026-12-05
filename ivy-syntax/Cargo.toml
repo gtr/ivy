@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "AST types and spans for the Ivy programming language"
+description = "AST types for the Ivy programming language"
 
 [lints]
 workspace = true
 
 [dependencies]
-miette = "7"  # For SourceSpan conversion
+ivy-utils.workspace = true

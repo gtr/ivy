@@ -1,0 +1,6 @@
+fn factorial(0) => 1;
+fn factorial(number) => number * factorial(number - 1);
+let five = factorial(5);
+five + 1;
+"text";
+:t factorial

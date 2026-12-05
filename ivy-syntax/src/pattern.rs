@@ -1,6 +1,6 @@
 use crate::ast::{Ident, QualifiedName};
-use crate::lit::Literal;
-use crate::span::{Span, Spanned};
+use ivy_utils::Literal;
+use ivy_utils::{Span, Spanned};
 
 /// Pattern variants for matching.
 #[derive(Debug, Clone)]

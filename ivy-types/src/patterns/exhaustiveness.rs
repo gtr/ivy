@@ -1,5 +1,5 @@
-use ivy_syntax::lit::Literal;
 use ivy_syntax::pattern::Pattern;
+use ivy_syntax::Literal;
 use ivy_syntax::{Span, Spanned};
 
 use super::matrix::{missing_patterns, row_count, rows, ConstructorScope, MAX_ROWS};

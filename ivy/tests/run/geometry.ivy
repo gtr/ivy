@@ -1,0 +1,10 @@
+module Geometry;
+
+pub type Shape = | Circle(Float) | Square(Float);
+
+pub type Size = { width: Float, height: Float };
+
+pub fn area(Circle(radius)) => 3.0 * radius * radius;
+pub fn area(Square(side)) => side * side;
+
+pub fn describe(size: Size): String => show(size.width) ++ " by " ++ show(size.height);

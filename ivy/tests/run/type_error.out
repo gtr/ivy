@@ -1,0 +1,14 @@
+--- stdout
+--- stderr
+ivy::types::mismatch
+
+  × type mismatch: expected String, found Int
+   ╭─[ivy/tests/run/type_error.ivy:4:15]
+ 3 │ println(greet("ivy"));
+ 4 │ println(greet(42));
+   ·         ──┬── ─┬
+   ·           │    ╰── this has type Int
+   ·           ╰── expected String because of this
+   ╰────
+
+--- exit 1

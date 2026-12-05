@@ -1,0 +1,9 @@
+--- stdout
+14
+Some(5)
+Some(4)
+[(3, three), (1, one), (4, four)]
+[0, 1, 2, 3, 4, 5]
+[3, 1]
+--- stderr
+--- exit 0

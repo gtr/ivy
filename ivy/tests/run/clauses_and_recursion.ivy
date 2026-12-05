@@ -1,0 +1,24 @@
+fn factorial(0) => 1;
+fn factorial(number) => number * factorial(number - 1);
+
+fn countdown(0, accumulated) => accumulated;
+fn countdown(number, accumulated) => countdown(number - 1, [number | accumulated]);
+
+fn classify(number)
+  | number < 0 => "negative"
+  | number == 0 => "zero"
+  | true => "positive";
+
+fn isEven(0) => true;
+fn isEven(number) => isOdd(number - 1);
+fn isOdd(0) => false;
+fn isOdd(number) => isEven(number - 1);
+
+let addTen = fn (first, second) => first + second;
+
+println(factorial(10));
+println(countdown(5, []));
+println(map(classify, [-2, 0, 7]));
+println(isEven(10001));
+println(addTen(10)(5));
+println(countdown(100000, []) |> length);

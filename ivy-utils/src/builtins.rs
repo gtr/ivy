@@ -1,4 +1,5 @@
-use crate::decl::{SHOW_ALIAS, SHOW_METHOD};
+pub const SHOW_METHOD: &str = "show";
+pub const SHOW_ALIAS: &str = "__show";
 
 macro_rules! builtins {
     ($($variant:ident [$($name:expr),+] arity $arity:literal: $signature:literal;)*) => {

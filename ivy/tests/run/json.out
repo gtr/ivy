@@ -1,0 +1,7 @@
+--- stdout
+null
+[1,2,3]
+{"name":"ivy","nums":[10,-5],"ok":true}
+[[1],[2,3],[]]
+--- stderr
+--- exit 0

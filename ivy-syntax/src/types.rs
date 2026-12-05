@@ -1,5 +1,5 @@
 use crate::ast::{Ident, QualifiedName};
-use crate::span::Spanned;
+use ivy_utils::Spanned;
 
 /// Type expression variants.
 #[derive(Debug, Clone)]

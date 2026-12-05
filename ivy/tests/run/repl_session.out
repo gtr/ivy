@@ -1,0 +1,17 @@
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+120
+121
+"text"
+factorial :: Int -> Int
+--- stderr
+--- exit 0

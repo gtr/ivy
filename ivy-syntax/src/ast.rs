@@ -1,5 +1,5 @@
 use crate::decl::Decl;
-use crate::span::{Span, Spanned};
+use ivy_utils::{Span, Spanned};
 use std::fmt;
 
 /// A complete Ivy program.

@@ -1,0 +1,5 @@
+fn average(total, count) => total / count;
+
+println(average(10, 2));
+println(average(10, 0));
+println("not reached");

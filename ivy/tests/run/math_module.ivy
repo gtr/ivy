@@ -1,0 +1,7 @@
+import Math;
+
+println(Math.gcd(12, 18));
+println(Math.factorial(10));
+println(Math.clamp(15, 0, 10));
+println(Math.sqrt(16.0));
+println(Math.prime?(97));

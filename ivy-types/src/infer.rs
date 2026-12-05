@@ -16,11 +16,9 @@ use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
 use ivy_syntax::{
     expr::{Expr, MatchArm, Param},
-    lit::Literal,
-    op::{BinOp, UnaryOp},
     pattern::Pattern,
     types::TypeExpr,
-    Ident, QualifiedName, Span, Spanned,
+    BinOp, Ident, Literal, QualifiedName, Span, Spanned, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
 use std::mem;
