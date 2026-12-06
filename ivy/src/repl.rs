@@ -308,7 +308,7 @@ fn print_env(interp: &Interpreter, type_env: &ivy_types::TypeEnv) {
         for export in exports {
             let ty = type_env
                 .get_module_export(&module, &export)
-                .map_or_else(|| "?".to_string(), scheme_string);
+                .map_or_else(|| "?".to_string(), |binding| scheme_string(&binding.scheme));
             rows.push((format!("{}.{}", module, export), ty));
         }
     }

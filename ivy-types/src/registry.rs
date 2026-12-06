@@ -15,6 +15,19 @@ pub struct TypeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CtorId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TraitId(pub u32);
+
+/// A top-level value definition: every clause of a function, or a `let`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DefId(pub u32);
+
+#[derive(Debug, Clone)]
+pub struct DefInfo {
+    pub name: Arc<str>,
+    pub module: ModuleId,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeDef {
     pub name: Arc<str>,
@@ -79,7 +92,7 @@ pub struct TraitInfo {
 /// Information about a single impl
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
-    pub trait_name: String,
+    pub trait_id: TraitId,
     /// Canonicalized impl head
     pub head: crate::Type,
     /// Free vars introduced by this impl (the `a` in `impl Show for Option<a>`)
@@ -96,12 +109,13 @@ pub struct TypeRegistry {
     modules: Vec<Option<Arc<str>>>,
     types: Vec<TypeDef>,
     ctors: Vec<CtorDef>,
-
-    /// Maps trait name -> trait info
-    traits: HashMap<String, TraitInfo>,
-
-    /// Maps trait name -> list of impls (multiple impls per trait, one per type)
-    impls: HashMap<String, Vec<ImplInfo>>,
+    defs: Vec<DefInfo>,
+    traits: Vec<TraitInfo>,
+    // TODO(gtr): a trait is found by its name alone. If two modules declare `Show`, the second replaces the first.
+    // This can't be keyed by module until the evaluator stops looking impls up by trait name too. Oops.
+    trait_ids: HashMap<String, TraitId>,
+    /// Indexed by `TraitId`, in the order they were registered
+    impls: Vec<Vec<ImplInfo>>,
 }
 
 impl TypeRegistry {
@@ -134,8 +148,12 @@ impl TypeRegistry {
         TypeRef {
             id,
             name: def.name.clone(),
-            module: self.modules[def.module.0 as usize].clone(),
+            module: self.module_name(def.module).cloned(),
         }
+    }
+
+    pub fn module_name(&self, id: ModuleId) -> Option<&Arc<str>> {
+        self.modules[id.0 as usize].as_ref()
     }
 
     pub fn redeclare_type(&mut self, id: TypeId, params: usize) {
@@ -191,33 +209,45 @@ impl TypeRegistry {
         }
     }
 
-    pub fn register_trait(&mut self, info: TraitInfo) {
-        self.traits.insert(info.name.clone(), info);
+    pub fn define_value(&mut self, name: &str, module: ModuleId) -> DefId {
+        self.defs.push(DefInfo {
+            name: name.into(),
+            module,
+        });
+        DefId(self.defs.len() as u32 - 1)
     }
 
-    pub fn get_trait(&self, name: &str) -> Option<&TraitInfo> {
-        self.traits.get(name)
+    pub fn def(&self, id: DefId) -> &DefInfo {
+        &self.defs[id.0 as usize]
     }
 
-    pub fn is_trait(&self, name: &str) -> bool {
-        self.traits.contains_key(name)
+    /// Re-declaring a trait (in the REPL) replaces it and keeps its ID and impls
+    pub fn register_trait(&mut self, info: TraitInfo) -> TraitId {
+        if let Some(&id) = self.trait_ids.get(&info.name) {
+            self.traits[id.0 as usize] = info;
+            return id;
+        }
+        let id = TraitId(self.traits.len() as u32);
+        self.trait_ids.insert(info.name.clone(), id);
+        self.traits.push(info);
+        self.impls.push(Vec::new());
+        id
+    }
+
+    pub fn trait_id(&self, name: &str) -> Option<TraitId> {
+        self.trait_ids.get(name).copied()
+    }
+
+    pub fn trait_info(&self, id: TraitId) -> &TraitInfo {
+        &self.traits[id.0 as usize]
     }
 
     pub fn register_impl(&mut self, info: ImplInfo) {
-        self.impls.entry(info.trait_name.clone()).or_default().push(info);
+        self.impls[info.trait_id.0 as usize].push(info);
     }
 
-    pub fn get_impls(&self, trait_name: &str) -> &[ImplInfo] {
-        match self.impls.get(trait_name) {
-            Some(v) => v.as_slice(),
-            None => &[],
-        }
-    }
-
-    pub fn all_impls(&self) -> impl Iterator<Item = (&str, &ImplInfo)> {
-        self.impls
-            .iter()
-            .flat_map(|(name, impls)| impls.iter().map(move |i| (name.as_str(), i)))
+    pub fn impls_of(&self, id: TraitId) -> &[ImplInfo] {
+        &self.impls[id.0 as usize]
     }
 }
 

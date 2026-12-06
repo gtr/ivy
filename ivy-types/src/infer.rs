@@ -6,10 +6,10 @@
 //! 3. Apply the resulting substitution to get final types
 //!
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
-use crate::env::{ModuleExports, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
+use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
 use crate::error::{Provider, TypeError, TypeResult, TypeWarning};
 use crate::patterns::{exhaustiveness, ConstructorScope};
-use crate::registry::{ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
+use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
 use crate::subst::Subst;
 use crate::suggest::did_you_mean;
 use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
@@ -26,7 +26,7 @@ use std::mem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Definition {
-    Value,
+    Value(DefId),
     Type,
     Constructor(String),
 }
@@ -107,6 +107,7 @@ pub struct TypeChecker {
     pub(crate) names: ModuleNames,
     pub(crate) type_names: ModuleNames,
     pub warnings: Vec<TypeWarning>,
+    next_local: u32,
 }
 
 impl TypeChecker {
@@ -129,6 +130,7 @@ impl TypeChecker {
             names: ModuleNames::default(),
             type_names: ModuleNames::default(),
             warnings: Vec::new(),
+            next_local: 0,
         };
         checker.register_builtin_traits();
         checker
@@ -145,7 +147,7 @@ impl TypeChecker {
     /// `++` emits a `Concat` constraint instead of defaulting an unresolved type to a list
     fn register_builtin_traits(&mut self) {
         let num_param = TypeVar(BUILTIN_VAR_OFFSET);
-        self.registry.register_trait(TraitInfo {
+        let num = self.registry.register_trait(TraitInfo {
             name: "Num".to_string(),
             param: num_param,
             methods: HashMap::new(),
@@ -154,7 +156,7 @@ impl TypeChecker {
         });
         for ty in [Type::Int, Type::Float] {
             self.registry.register_impl(ImplInfo {
-                trait_name: "Num".to_string(),
+                trait_id: num,
                 head: ty,
                 head_vars: vec![],
                 where_constraints: vec![],
@@ -162,7 +164,7 @@ impl TypeChecker {
             });
         }
 
-        self.registry.register_trait(TraitInfo {
+        let concat = self.registry.register_trait(TraitInfo {
             name: "Concat".to_string(),
             param: TypeVar(BUILTIN_VAR_OFFSET + 1),
             methods: HashMap::new(),
@@ -170,7 +172,7 @@ impl TypeChecker {
             span: Span::default(),
         });
         self.registry.register_impl(ImplInfo {
-            trait_name: "Concat".to_string(),
+            trait_id: concat,
             head: Type::String,
             head_vars: vec![],
             where_constraints: vec![],
@@ -178,12 +180,38 @@ impl TypeChecker {
         });
         let elem = TypeVar(BUILTIN_VAR_OFFSET + 2);
         self.registry.register_impl(ImplInfo {
-            trait_name: "Concat".to_string(),
+            trait_id: concat,
             head: Type::list(Type::Var(elem)),
             head_vars: vec![elem],
             where_constraints: vec![],
             span: Span::default(),
         });
+    }
+
+    /// A name redefined in the REPL keeps its ID; callers see the new definition
+    pub(crate) fn define_value(&mut self, ident: &Ident) -> DefId {
+        let id = match self.names.defined.get(&ident.name) {
+            Some(&Definition::Value(id)) => id,
+            _ => self.registry.define_value(&ident.name, self.module),
+        };
+        self.warnings.extend(self.names.define(ident, Definition::Value(id)));
+        id
+    }
+
+    pub(crate) fn value_def(&self, name: &str) -> DefId {
+        match self.names.defined.get(name) {
+            Some(&Definition::Value(id)) => id,
+            other => unreachable!("`{name}` was checked without being defined first: {other:?}"),
+        }
+    }
+
+    pub(crate) fn local(&mut self, scheme: Scheme) -> Binding {
+        let id = LocalId(self.next_local);
+        self.next_local += 1;
+        Binding {
+            target: Target::Local(id),
+            scheme,
+        }
     }
 
     pub(crate) fn check_condition(&mut self, condition: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<()> {
@@ -543,7 +571,7 @@ impl TypeChecker {
             };
 
             if let Pattern::Var(ident) = &param.pattern.node {
-                bindings.push((ident.name.clone(), Scheme::mono(ty.clone())));
+                bindings.push((ident.name.clone(), self.local(Scheme::mono(ty.clone()))));
             }
 
             param_types.push(ty);
@@ -613,8 +641,8 @@ impl TypeChecker {
     fn infer_field(&mut self, object: &Spanned<Expr>, field: &str, env: &TypeEnv, span: Span) -> TypeResult<Type> {
         if let Expr::Var(ident) = &object.node {
             let module_name = &ident.name;
-            if let Some(scheme) = env.get_module_export(module_name, field) {
-                let scheme = scheme.clone();
+            if let Some(binding) = env.get_module_export(module_name, field) {
+                let scheme = binding.scheme.clone();
                 return Ok(self.instantiate(&scheme, span));
             }
             if env.is_module(module_name) {
@@ -744,8 +772,8 @@ impl TypeChecker {
                     }
 
                     let bindings = self.infer_pattern(pattern, &value_ty, &current_env)?;
-                    for (name, scheme) in bindings {
-                        current_env.insert(name, scheme);
+                    for (name, Binding { target, scheme }) in bindings {
+                        current_env.insert(name, target, scheme);
                     }
                     last_ty = Type::Unit;
                 }
@@ -791,7 +819,7 @@ impl TypeChecker {
         pattern: &Spanned<Pattern>,
         expected: &Type,
         env: &TypeEnv,
-    ) -> TypeResult<Vec<(String, Scheme)>> {
+    ) -> TypeResult<Vec<(String, Binding)>> {
         let mut bindings = Vec::new();
         self.collect_pattern_bindings(pattern, expected, &mut bindings, env)?;
         Ok(bindings)
@@ -801,7 +829,7 @@ impl TypeChecker {
         &mut self,
         pattern: &Spanned<Pattern>,
         expected: &Type,
-        bindings: &mut Vec<(String, Scheme)>,
+        bindings: &mut Vec<(String, Binding)>,
         env: &TypeEnv,
     ) -> TypeResult<()> {
         let span = pattern.span;
@@ -811,7 +839,7 @@ impl TypeChecker {
             Pattern::Wildcard => Ok(()),
 
             Pattern::Var(ident) => {
-                bindings.push((ident.name.clone(), Scheme::mono(expected)));
+                bindings.push((ident.name.clone(), self.local(Scheme::mono(expected))));
                 Ok(())
             }
 
@@ -877,7 +905,7 @@ impl TypeChecker {
                     Some(module) => {
                         let exports = Self::module_exports(module, env)?;
                         let member = &name.name;
-                        let Some(scheme) = exports.values.get(&member.name) else {
+                        let Some(Binding { scheme, .. }) = exports.values.get(&member.name) else {
                             let suggestion =
                                 did_you_mean(&member.name, exports.constructors.keys().map(String::as_str));
                             return Err(TypeError::undefined_module_member(
@@ -954,7 +982,7 @@ impl TypeChecker {
                     if let Some(pat) = &field.pattern {
                         self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
                     } else {
-                        bindings.push((field.name.name.clone(), Scheme::mono(field_ty)));
+                        bindings.push((field.name.name.clone(), self.local(Scheme::mono(field_ty))));
                     }
                 }
                 Ok(())
@@ -973,12 +1001,12 @@ impl TypeChecker {
                     return Err(TypeError::OrPatternBindingMismatch { span });
                 }
 
-                for (lname, lscheme) in &left_bindings {
-                    let (_, rscheme) = right_bindings
+                for (lname, left) in &left_bindings {
+                    let (_, right) = right_bindings
                         .iter()
                         .find(|(rname, _)| rname == lname)
                         .expect("name-set equality just verified");
-                    unify_with_subst(&lscheme.ty, &rscheme.ty, &mut self.subst, span)?;
+                    unify_with_subst(&left.scheme.ty, &right.scheme.ty, &mut self.subst, span)?;
                 }
                 bindings.extend(left_bindings);
                 Ok(())
@@ -1265,7 +1293,8 @@ mod tests {
                 // Bind the pattern variable to the type
                 if let Pattern::Var(ident) = &pattern.node {
                     let scheme = env.generalize(&checker.finalize(&value_ty));
-                    env.insert(ident.name.clone(), scheme);
+                    let id = checker.define_value(ident);
+                    env.insert(ident.name.clone(), Target::Def(id), scheme);
                 }
                 Ok(value_ty)
             }
@@ -1827,6 +1856,48 @@ mod tests {
     }
 
     #[test]
+    fn names_resolve_to_definitions() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let mut twice = Vec::new();
+        let inputs = [
+            "from List import last;\nfn twice :: Int -> Int;\nfn twice(x) => x * 2;",
+            "fn twice(x) => x + x;",
+        ];
+        for code in inputs {
+            let program = ivy_parse::parse(code).expect("parse failed");
+            crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
+            twice.push(env.binding("twice").unwrap().target.clone());
+        }
+        assert_eq!(twice[0], twice[1], "a redefinition keeps its ID");
+
+        let registry = &checker.registry;
+        let describe = |name: &str| match &env.binding(name).unwrap().target {
+            Target::Def(id) => {
+                let def = registry.def(*id);
+                match registry.module_name(def.module) {
+                    Some(module) => format!("{module}.{}", def.name),
+                    None => def.name.to_string(),
+                }
+            }
+            Target::Local(_) => "local".to_string(),
+            Target::Ctor(id) => format!("constructor {}", registry.constructor(*id).name),
+            Target::Method(id, method) => format!("method {}.{method}", registry.trait_info(*id).name),
+            Target::Builtin(builtin) => format!("builtin {}", builtin.name()),
+        };
+        let names = ["twice", "map", "last", "show", "__show", "Some", "print"];
+        let expected = [
+            "twice",
+            "Prelude.map",
+            "List.last",
+            "method Show.show",
+            "method Show.show",
+            "constructor Some",
+            "builtin print",
+        ];
+        assert_eq!(names.map(describe), expected);
+    }
+
+    #[test]
     fn test_modules_see_prelude() {
         assert!(check_with_prelude("import String;\nimport List;\nlet last: Option<Int> = List.last([1, 2]);").is_ok());
         let module =
@@ -1856,6 +1927,8 @@ mod tests {
             let exports = crate::type_check_module(&program, &mut checker, &mut loader, name).unwrap();
             checker.checked_modules.insert(name.to_string(), exports);
         }
+        let size = |module: &str| checker.checked_modules[module].values["size"].target.clone();
+        assert_ne!(size("A"), size("B"));
         let inputs = [
             ("import A;\nlet column: Int = A.horizontal(A.origin());", Ok(())),
             (

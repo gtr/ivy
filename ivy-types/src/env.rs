@@ -1,21 +1,42 @@
-use crate::registry::{CtorId, TypeId, TypeRegistry};
+use crate::registry::{CtorId, DefId, TraitId, TypeId, TypeRegistry};
 use crate::subst::Subst;
 use crate::types::{Scheme, Type, TypeRef, TypeVar};
 use ivy_syntax::{Builtin, QualifiedName, Spanned, TypeExpr};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const BUILTIN_VAR_OFFSET: u32 = 1_000_000;
 
+/// A name bound inside a definition: a parameter, a pattern variable or a local `let`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalId(pub u32);
+
+/// The definition a name in scope stands for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Def(DefId),
+    Local(LocalId),
+    Ctor(CtorId),
+    Method(TraitId, Arc<str>),
+    Builtin(Builtin),
+}
+
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub target: Target,
+    pub scheme: Scheme,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModuleExports {
-    pub values: HashMap<String, Scheme>,
+    pub values: HashMap<String, Binding>,
     pub types: HashMap<String, TypeId>,
     pub constructors: HashMap<String, CtorId>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TypeEnv {
-    bindings: HashMap<String, Scheme>,
+    bindings: HashMap<String, Binding>,
     pub(crate) types: HashMap<String, TypeId>,
     pub(crate) constructors: HashMap<String, CtorId>,
     pub(crate) modules: HashMap<String, ModuleExports>,
@@ -43,12 +64,16 @@ impl TypeEnv {
             .collect();
         for (builtin, scheme) in schemes {
             for name in builtin.names() {
-                self.insert(name.to_string(), scheme.clone());
+                self.insert(name.to_string(), Target::Builtin(builtin), scheme.clone());
             }
         }
     }
 
     pub fn get(&self, name: &str) -> Option<&Scheme> {
+        self.bindings.get(name).map(|binding| &binding.scheme)
+    }
+
+    pub fn binding(&self, name: &str) -> Option<&Binding> {
         self.bindings.get(name)
     }
 
@@ -56,8 +81,8 @@ impl TypeEnv {
         self.bindings.keys().map(String::as_str)
     }
 
-    pub fn insert(&mut self, name: String, scheme: Scheme) {
-        self.bindings.insert(name, scheme);
+    pub fn insert(&mut self, name: String, target: Target, scheme: Scheme) {
+        self.bindings.insert(name, Binding { target, scheme });
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -72,8 +97,8 @@ impl TypeEnv {
         self.modules.get(name)
     }
 
-    pub fn get_module_export(&self, module: &str, name: &str) -> Option<&Scheme> {
-        self.modules.get(module).and_then(|exports| exports.values.get(name))
+    pub fn get_module_export(&self, module: &str, name: &str) -> Option<&Binding> {
+        self.modules.get(module)?.values.get(name)
     }
 
     pub fn module_export_names(&self, module: &str) -> impl Iterator<Item = &str> {
@@ -87,11 +112,9 @@ impl TypeEnv {
         self.modules.contains_key(name)
     }
 
-    pub fn extend(&self, bindings: Vec<(String, Scheme)>) -> TypeEnv {
+    pub fn extend(&self, bindings: Vec<(String, Binding)>) -> TypeEnv {
         let mut new_env = self.clone();
-        for (name, scheme) in bindings {
-            new_env.insert(name, scheme);
-        }
+        new_env.bindings.extend(bindings);
         new_env
     }
 
@@ -100,7 +123,11 @@ impl TypeEnv {
             bindings: self
                 .bindings
                 .iter()
-                .map(|(name, scheme)| (name.clone(), subst.apply_scheme(scheme)))
+                .map(|(name, binding)| {
+                    let scheme = subst.apply_scheme(&binding.scheme);
+                    let target = binding.target.clone();
+                    (name.clone(), Binding { target, scheme })
+                })
                 .collect(),
             types: self.types.clone(),
             constructors: self.constructors.clone(),
@@ -111,7 +138,7 @@ impl TypeEnv {
     pub fn free_vars(&self) -> HashSet<TypeVar> {
         self.bindings
             .values()
-            .flat_map(super::types::Scheme::free_vars)
+            .flat_map(|binding| binding.scheme.free_vars())
             .collect()
     }
 
@@ -217,7 +244,7 @@ mod tests {
     #[test]
     fn test_env_lookup() {
         let mut env = TypeEnv::new();
-        env.insert("x".to_string(), Scheme::mono(Type::Int));
+        env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Int));
 
         assert!(env.get("x").is_some());
         assert!(env.get("y").is_none());
@@ -226,9 +253,15 @@ mod tests {
     #[test]
     fn test_env_extend() {
         let mut env = TypeEnv::new();
-        env.insert("x".to_string(), Scheme::mono(Type::Int));
+        env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Int));
 
-        let env2 = env.extend(vec![("y".to_string(), Scheme::mono(Type::Bool))]);
+        let env2 = env.extend(vec![(
+            "y".to_string(),
+            Binding {
+                target: Target::Local(LocalId(1)),
+                scheme: Scheme::mono(Type::Bool),
+            },
+        )]);
 
         assert!(env.get("y").is_none());
         assert!(env2.get("x").is_some());
@@ -253,7 +286,7 @@ mod tests {
         let b = TypeVar(1);
 
         let mut env = TypeEnv::new();
-        env.insert("x".to_string(), Scheme::mono(Type::Var(a)));
+        env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Var(a)));
 
         let ty = Type::fun(Type::Var(a), Type::Var(b));
         let scheme = env.generalize(&ty);
