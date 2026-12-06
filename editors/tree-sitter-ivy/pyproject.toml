@@ -1,0 +1,30 @@
+[build-system]
+build-backend = "setuptools.build_meta"
+requires = [ "setuptools>=62.4.0", "wheel" ]
+
+[project]
+authors = [ { email = "PARSER_AUTHOR_EMAIL", name = "Dibri Nsofor" } ]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Text Processing :: Linguistic",
+  "Typing :: Typed",
+]
+description = "a statically typed functional programming language with hindley-milner type inference"
+keywords = [ "incremental", "parsing", "tree-sitter", "ivy" ]
+license.text = "BSD 3-Clause"
+name = "tree-sitter-ivy"
+readme = "README.md"
+requires-python = ">=3.10"
+version = "0.0.1"
+
+[project.urls]
+Funding = ""
+Homepage = "https://github.com/gtr/ivy"
+
+[project.optional-dependencies]
+core = [ "tree-sitter~=0.24" ]
+
+[tool.cibuildwheel]
+build = "cp310-*"
+build-frontend = "build"
