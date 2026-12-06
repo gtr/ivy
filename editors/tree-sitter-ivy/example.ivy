@@ -1,0 +1,2 @@
+-- A minimal Ivy program
+println("Hello, world!");
