@@ -1,0 +1,57 @@
+{
+  "name": "tree-sitter-ivy",
+  "version": "0.0.1",
+  "description": "a statically typed functional programming language with hindley-milner type inference",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gtr/ivy.git"
+  },
+  "funding": "",
+  "license": "BSD 3-Clause",
+  "author": {
+    "name": "Dibri Nsofor",
+    "url": "https://dibrinsofor.github.io/"
+  },
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "ivy"
+  ],
+  "files": [
+    "grammar.js",
+    "tree-sitter.json",
+    "binding.gyp",
+    "prebuilds/**",
+    "bindings/node/*",
+    "queries/*",
+    "src/**",
+    "*.wasm"
+  ],
+  "dependencies": {
+    "node-addon-api": "^8.5.0",
+    "node-gyp-build": "^4.8.4"
+  },
+  "devDependencies": {
+    "prebuildify": "^6.0.1",
+    "tree-sitter": "^0.25.0",
+    "tree-sitter-cli": "^0.27.2"
+  },
+  "peerDependencies": {
+    "tree-sitter": "^0.25.0"
+  },
+  "peerDependenciesMeta": {
+    "tree-sitter": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "install": "node-gyp-build",
+    "prestart": "tree-sitter build --wasm",
+    "start": "tree-sitter playground",
+    "test": "node --test bindings/node/*_test.js"
+  }
+}

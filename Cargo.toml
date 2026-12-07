@@ -8,6 +8,7 @@ members = [
   "ivy-eval",
   "ivy",
 ]
+exclude = ["editors/tree-sitter-ivy"]
 
 [workspace.package]
 version = "0.2.0"

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "ivy",
+      "camelcase": "ivy",
+      "title": "ivy",
+      "scope": "source.ivy",
+      "file-types": [
+        "ivy"
+      ],
+      "injection-regex": "^ivy$",
+      "class-name": "TreeSitterIvy"
+    }
+  ],
+  "metadata": {
+    "version": "0.0.1",
+    "license": "BSD 3-Clause",
+    "description": "a statically typed functional programming language with hindley-milner type inference",
+    "authors": [
+      {
+        "name": "Dibri Nsofor",
+        "url": "https://dibrinsofor.github.io/"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/gtr/ivy",
+      "funding": ""
+    }
+  },
+  "bindings": {
+    "c": true,
+    "go": true,
+    "java": false,
+    "node": true,
+    "python": true,
+    "rust": true,
+    "swift": true,
+    "zig": false
+  }
+}
