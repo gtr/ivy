@@ -260,7 +260,13 @@ impl Type {
         self.normalize_with_mapping(&mut mapping, &mut next_id)
     }
 
-    fn normalize_with_mapping(&self, mapping: &mut HashMap<TypeVar, TypeVar>, next_id: &mut u32) -> Type {
+    pub(crate) fn normalize_together<const N: usize>(types: [Type; N]) -> [Type; N] {
+        let mut mapping = HashMap::new();
+        let mut next_id = 0;
+        types.map(|ty| ty.normalize_with_mapping(&mut mapping, &mut next_id))
+    }
+
+    pub(crate) fn normalize_with_mapping(&self, mapping: &mut HashMap<TypeVar, TypeVar>, next_id: &mut u32) -> Type {
         match self {
             Type::Int => Type::Int,
             Type::Float => Type::Float,

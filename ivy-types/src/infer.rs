@@ -8,6 +8,7 @@
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
 use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
 use crate::error::{Provider, TypeError, TypeResult, TypeWarning};
+use crate::ir;
 use crate::patterns::{exhaustiveness, ConstructorScope};
 use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
 use crate::subst::Subst;
@@ -205,12 +206,18 @@ impl TypeChecker {
         }
     }
 
-    pub(crate) fn local(&mut self, scheme: Scheme) -> Binding {
-        let id = LocalId(self.next_local);
+    /// Give `name` a new local of type `ty`
+    fn bind(&mut self, name: &str, ty: &Type, bindings: &mut Vec<(String, Binding)>) -> ir::PatternKind {
+        let local = LocalId(self.next_local);
         self.next_local += 1;
-        Binding {
-            target: Target::Local(id),
-            scheme,
+        let binding = Binding {
+            target: Target::Local(local),
+            scheme: Scheme::mono(ty.clone()),
+        };
+        bindings.push((name.to_string(), binding));
+        ir::PatternKind::Bind {
+            local,
+            name: name.into(),
         }
     }
 
@@ -361,9 +368,9 @@ impl TypeChecker {
                             }
                             Ok(Type::Named(name, args))
                         }
-                        None => Err(TypeError::not_a_record(Type::Named(name, args), base.span)),
+                        None => Err(TypeError::not_a_record(&Type::Named(name, args), base.span)),
                     },
-                    ty => Err(TypeError::not_a_record(ty, base.span)),
+                    ty => Err(TypeError::not_a_record(&ty, base.span)),
                 }
             }
 
@@ -462,7 +469,7 @@ impl TypeChecker {
             Pattern::Var(_) => Ok(Type::Unit), // Let returns ()
             Pattern::Wildcard => Ok(Type::Unit),
             _ => {
-                self.check_pattern(pattern, &value_ty, env)?;
+                self.infer_pattern(pattern, &value_ty, env)?;
                 Ok(Type::Unit)
             }
         }
@@ -510,7 +517,7 @@ impl TypeChecker {
         let mut result_ty: Option<Type> = None;
 
         for arm in arms {
-            let bindings = self.infer_pattern(&arm.pattern, &scrutinee_ty, env)?;
+            let (_, bindings) = self.infer_pattern(&arm.pattern, &scrutinee_ty, env)?;
             let arm_env = env.extend(bindings);
             if let Some(guard) = &arm.guard {
                 self.check_condition(guard, &arm_env)?;
@@ -570,9 +577,8 @@ impl TypeChecker {
                 self.gen.fresh_type()
             };
 
-            if let Pattern::Var(ident) = &param.pattern.node {
-                bindings.push((ident.name.clone(), self.local(Scheme::mono(ty.clone()))));
-            }
+            let (_, pattern_bindings) = self.infer_pattern(&param.pattern, &ty, env)?;
+            bindings.extend(pattern_bindings);
 
             param_types.push(ty);
         }
@@ -703,9 +709,9 @@ impl TypeChecker {
                         None => Err(TypeError::undefined_field(&name.name, field, span)),
                     }
                 }
-                None => Err(TypeError::not_a_record(Type::Named(name, args), span)),
+                None => Err(TypeError::not_a_record(&Type::Named(name, args), span)),
             },
-            ty => Err(TypeError::not_a_record(ty, span)),
+            ty => Err(TypeError::not_a_record(&ty, span)),
         }
     }
 
@@ -747,7 +753,7 @@ impl TypeChecker {
                 }
             }
             Type::String => Ok(Type::Char),
-            ty => Err(TypeError::not_indexable(ty, span)),
+            ty => Err(TypeError::not_indexable(&ty, span)),
         }
     }
 
@@ -771,7 +777,7 @@ impl TypeChecker {
                             .map_err(|e| crate::add_expected_span(e, ann.span))?;
                     }
 
-                    let bindings = self.infer_pattern(pattern, &value_ty, &current_env)?;
+                    let (_, bindings) = self.infer_pattern(pattern, &value_ty, &current_env)?;
                     for (name, Binding { target, scheme }) in bindings {
                         current_env.insert(name, target, scheme);
                     }
@@ -813,16 +819,16 @@ impl TypeChecker {
         Ok(Type::list(first_ty))
     }
 
-    /// Infer pattern bindings and check it matches the expected type.
+    /// Check a pattern against the expected type; returns its IR and the names it binds
     pub fn infer_pattern(
         &mut self,
         pattern: &Spanned<Pattern>,
         expected: &Type,
         env: &TypeEnv,
-    ) -> TypeResult<Vec<(String, Binding)>> {
+    ) -> TypeResult<(ir::Pattern, Vec<(String, Binding)>)> {
         let mut bindings = Vec::new();
-        self.collect_pattern_bindings(pattern, expected, &mut bindings, env)?;
-        Ok(bindings)
+        let pattern = self.collect_pattern_bindings(pattern, expected, &mut bindings, env)?;
+        Ok((pattern, bindings))
     }
 
     fn collect_pattern_bindings(
@@ -831,81 +837,76 @@ impl TypeChecker {
         expected: &Type,
         bindings: &mut Vec<(String, Binding)>,
         env: &TypeEnv,
-    ) -> TypeResult<()> {
+    ) -> TypeResult<ir::Pattern> {
         let span = pattern.span;
         let expected = self.subst.apply(expected);
+        // The pattern's own shape is what's wrong, not a type the user wrote
+        let doesnt_match = |error| match error {
+            TypeError::Mismatch { .. } => TypeError::pattern_mismatch(&expected, span),
+            other => other,
+        };
 
-        match &pattern.node {
-            Pattern::Wildcard => Ok(()),
+        let kind = match &pattern.node {
+            Pattern::Wildcard => ir::PatternKind::Wildcard,
 
-            Pattern::Var(ident) => {
-                bindings.push((ident.name.clone(), self.local(Scheme::mono(expected))));
-                Ok(())
-            }
+            Pattern::Var(ident) => self.bind(&ident.name, &expected, bindings),
 
             Pattern::Lit(lit) => {
                 let lit_ty = self.infer_lit(lit);
-                unify_with_subst(&expected, &lit_ty, &mut self.subst, span)?;
-                Ok(())
+                unify_with_subst(&expected, &lit_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                ir::PatternKind::Lit(lit.clone())
             }
 
-            Pattern::Tuple { elements } => match expected {
-                Type::Tuple(tys) if tys.len() == elements.len() => {
-                    for (pat, ty) in elements.iter().zip(tys.iter()) {
-                        self.collect_pattern_bindings(pat, ty, bindings, env)?;
-                    }
-                    Ok(())
+            Pattern::Tuple { elements } => {
+                let tys: Vec<Type> = elements.iter().map(|_| self.gen.fresh_type()).collect();
+                unify_with_subst(&Type::Tuple(tys.clone()), &expected, &mut self.subst, span).map_err(doesnt_match)?;
+                let mut patterns = Vec::with_capacity(elements.len());
+                for (pat, ty) in elements.iter().zip(tys.iter()) {
+                    patterns.push(self.collect_pattern_bindings(pat, ty, bindings, env)?);
                 }
-                Type::Var(_) => {
-                    let tys: Vec<Type> = elements.iter().map(|_| self.gen.fresh_type()).collect();
-                    unify_with_subst(&expected, &Type::Tuple(tys.clone()), &mut self.subst, span)?;
-                    for (pat, ty) in elements.iter().zip(tys.iter()) {
-                        self.collect_pattern_bindings(pat, ty, bindings, env)?;
-                    }
-                    Ok(())
-                }
-                _ => Err(TypeError::mismatch(Type::Tuple(vec![]), expected.clone(), span)),
-            },
+                ir::PatternKind::Tuple(patterns)
+            }
 
             Pattern::List { elements } => {
-                // Special case: [head :: tail] is parsed as List containing Cons,
-                // but _semantically_ it's just a cons pattern
-                if elements.len() == 1 {
-                    if let Pattern::Cons { head, tail } = &elements[0].node {
-                        let elem_ty = self.gen.fresh_type();
-                        let list_ty = Type::list(elem_ty.clone());
-
-                        unify_with_subst(&expected, &list_ty, &mut self.subst, span)?;
-                        self.collect_pattern_bindings(head, &elem_ty, bindings, env)?;
-                        self.collect_pattern_bindings(tail, &list_ty, bindings, env)?;
-                        return Ok(());
-                    }
+                // TODO: this is left over from the old `[head :: tail]` syntax. It makes `[[first, ..rest]]` match `[1, 2]`
+                // instead of `[[1, 2]]`, and the evaluator does the same. Remove it here and there at the same time
+                if let [cons @ Spanned {
+                    node: Pattern::Cons { .. },
+                    ..
+                }] = elements.as_slice()
+                {
+                    return self.collect_pattern_bindings(cons, &expected, bindings, env);
                 }
 
                 let elem_ty = self.gen.fresh_type();
-                unify_with_subst(&expected, &Type::list(elem_ty.clone()), &mut self.subst, span)?;
+                unify_with_subst(&expected, &Type::list(elem_ty.clone()), &mut self.subst, span)
+                    .map_err(doesnt_match)?;
+                let mut patterns = Vec::with_capacity(elements.len());
                 for pat in elements {
-                    self.collect_pattern_bindings(pat, &elem_ty, bindings, env)?;
+                    patterns.push(self.collect_pattern_bindings(pat, &elem_ty, bindings, env)?);
                 }
-                Ok(())
+                ir::PatternKind::List(patterns)
             }
 
             Pattern::Cons { head, tail } => {
                 let elem_ty = self.gen.fresh_type();
                 let list_ty = Type::list(elem_ty.clone());
-                unify_with_subst(&expected, &list_ty, &mut self.subst, span)?;
-                self.collect_pattern_bindings(head, &elem_ty, bindings, env)?;
-                self.collect_pattern_bindings(tail, &list_ty, bindings, env)?;
-                Ok(())
+                unify_with_subst(&expected, &list_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                let head = self.collect_pattern_bindings(head, &elem_ty, bindings, env)?;
+                let tail = self.collect_pattern_bindings(tail, &list_ty, bindings, env)?;
+                ir::PatternKind::Cons {
+                    head: Box::new(head),
+                    tail: Box::new(tail),
+                }
             }
 
             Pattern::Constructor { name, args } => {
-                let scheme = match &name.module {
-                    None => env.get(&name.name.name).cloned(),
+                let binding = match &name.module {
+                    None => env.binding(&name.name.name),
                     Some(module) => {
                         let exports = Self::module_exports(module, env)?;
                         let member = &name.name;
-                        let Some(Binding { scheme, .. }) = exports.values.get(&member.name) else {
+                        let Some(binding) = exports.values.get(&member.name) else {
                             let suggestion =
                                 did_you_mean(&member.name, exports.constructors.keys().map(String::as_str));
                             return Err(TypeError::undefined_module_member(
@@ -915,51 +916,55 @@ impl TypeChecker {
                                 suggestion.as_deref(),
                             ));
                         };
-                        Some(scheme.clone())
+                        Some(binding)
                     }
                 };
-                if let Some(scheme) = scheme {
-                    let ctor_ty = self.instantiate(&scheme, span);
-
-                    // The constructor should be a function type (for constructors with args)
-                    // or a plain type (for nullary constructors like None)
-                    if args.is_empty() {
-                        unify_with_subst(&expected, &ctor_ty, &mut self.subst, span)?;
-                    } else {
-                        let mut current_ty = ctor_ty;
-                        let mut arg_types = Vec::new();
-
-                        for _ in 0..args.len() {
-                            match current_ty {
-                                Type::Fun(arg_ty, ret_ty) => {
-                                    arg_types.push(self.subst.apply(&arg_ty));
-                                    current_ty = self.subst.apply(&ret_ty);
-                                }
-                                _ => {
-                                    return Err(TypeError::arity_mismatch(
-                                        &name.to_string(),
-                                        arg_types.len(),
-                                        args.len(),
-                                        span,
-                                    ));
-                                }
-                            }
-                        }
-
-                        unify_with_subst(&expected, &current_ty, &mut self.subst, span)?;
-                        for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
-                            self.collect_pattern_bindings(arg, arg_ty, bindings, env)?;
-                        }
-                    }
-                } else {
+                let Some(Binding {
+                    target: Target::Ctor(ctor),
+                    scheme,
+                }) = binding.cloned()
+                else {
                     let suggestion = did_you_mean(&name.name.name, env.constructors.keys().map(String::as_str));
                     return Err(TypeError::undefined_constructor(
                         &name.name.name,
                         name.name.span,
                         suggestion,
                     ));
+                };
+                let ctor_ty = self.instantiate(&scheme, span);
+
+                // The constructor should be a function type (for constructors with args)
+                // or a plain type (for nullary constructors like None)
+                let mut patterns = Vec::with_capacity(args.len());
+                if args.is_empty() {
+                    unify_with_subst(&expected, &ctor_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                } else {
+                    let mut current_ty = ctor_ty;
+                    let mut arg_types = Vec::new();
+
+                    for _ in 0..args.len() {
+                        match current_ty {
+                            Type::Fun(arg_ty, ret_ty) => {
+                                arg_types.push(self.subst.apply(&arg_ty));
+                                current_ty = self.subst.apply(&ret_ty);
+                            }
+                            _ => {
+                                return Err(TypeError::arity_mismatch(
+                                    &name.to_string(),
+                                    arg_types.len(),
+                                    args.len(),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+
+                    unify_with_subst(&expected, &current_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                    for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
+                        patterns.push(self.collect_pattern_bindings(arg, arg_ty, bindings, env)?);
+                    }
                 }
-                Ok(())
+                ir::PatternKind::Ctor { ctor, args: patterns }
             }
 
             Pattern::Record { name, fields } => {
@@ -971,29 +976,37 @@ impl TypeChecker {
                 }
 
                 let head_ty = Type::Named(self.registry.type_ref(id), fresh_params);
-                unify_with_subst(&head_ty, &expected, &mut self.subst, span)?;
+                unify_with_subst(&head_ty, &expected, &mut self.subst, span).map_err(doesnt_match)?;
 
+                let mut patterns = Vec::with_capacity(fields.len());
                 for field in fields {
                     let declared =
                         info.fields.iter().find(|f| f.name == field.name.name).ok_or_else(|| {
                             TypeError::undefined_field(&name.to_string(), &field.name.name, field.span)
                         })?;
                     let field_ty = substitute_type(&declared.ty, &param_subst);
-                    if let Some(pat) = &field.pattern {
-                        self.collect_pattern_bindings(pat, &field_ty, bindings, env)?;
-                    } else {
-                        bindings.push((field.name.name.clone(), self.local(Scheme::mono(field_ty))));
-                    }
+                    let pattern = match &field.pattern {
+                        Some(pat) => self.collect_pattern_bindings(pat, &field_ty, bindings, env)?,
+                        None => ir::Pattern {
+                            kind: self.bind(&field.name.name, &field_ty, bindings),
+                            ty: field_ty,
+                            span: field.span,
+                        },
+                    };
+                    patterns.push((field.name.name.as_str().into(), pattern));
                 }
-                Ok(())
+                ir::PatternKind::Record {
+                    type_id: id,
+                    fields: patterns,
+                }
             }
 
             Pattern::Or { left, right } => {
                 // Both sides must bind the same names with unifiable types
                 let mut left_bindings = Vec::new();
                 let mut right_bindings = Vec::new();
-                self.collect_pattern_bindings(left, &expected, &mut left_bindings, env)?;
-                self.collect_pattern_bindings(right, &expected, &mut right_bindings, env)?;
+                let left_pattern = self.collect_pattern_bindings(left, &expected, &mut left_bindings, env)?;
+                let mut right_pattern = self.collect_pattern_bindings(right, &expected, &mut right_bindings, env)?;
 
                 let left_names: HashSet<&str> = left_bindings.iter().map(|(n, _)| n.as_str()).collect();
                 let right_names: HashSet<&str> = right_bindings.iter().map(|(n, _)| n.as_str()).collect();
@@ -1008,16 +1021,28 @@ impl TypeChecker {
                         .expect("name-set equality just verified");
                     unify_with_subst(&left.scheme.ty, &right.scheme.ty, &mut self.subst, span)?;
                 }
+                // A name must be the same local on both sides: the body sees only the left side's bindings
+                let left_locals: HashMap<&str, LocalId> = left_bindings
+                    .iter()
+                    .map(|(name, binding)| match binding.target {
+                        Target::Local(local) => (name.as_str(), local),
+                        _ => unreachable!("a pattern binds `{name}` to a local"),
+                    })
+                    .collect();
+                right_pattern.visit_mut(&mut |pattern| {
+                    if let ir::PatternKind::Bind { local, name } = &mut pattern.kind {
+                        *local = left_locals[&**name];
+                    }
+                });
                 bindings.extend(left_bindings);
-                Ok(())
+                ir::PatternKind::Or(Box::new(left_pattern), Box::new(right_pattern))
             }
-        }
-    }
-
-    /// Check a pattern against an expected type (without collecting bindings).
-    fn check_pattern(&mut self, pattern: &Spanned<Pattern>, expected: &Type, env: &TypeEnv) -> TypeResult<()> {
-        let mut bindings = Vec::new();
-        self.collect_pattern_bindings(pattern, expected, &mut bindings, env)
+        };
+        Ok(ir::Pattern {
+            kind,
+            ty: expected,
+            span,
+        })
     }
 
     /// Emit a `Num` constraint on `ty` so that `fn double(x) => x + x` generalizes
@@ -1101,7 +1126,7 @@ impl TypeChecker {
         match self.registry.get_record(id) {
             Some(info) => Ok((id, info.clone())),
             None => Err(TypeError::not_a_record(
-                Type::Named(self.registry.type_ref(id), vec![]),
+                &Type::Named(self.registry.type_ref(id), vec![]),
                 name.name.span,
             )),
         }
@@ -1469,6 +1494,25 @@ mod tests {
     #[test]
     fn test_true_and_false_are_ordinary_names() {
         assert!(check_program("fn check(false) => false;\nlet one: Int = check(1);").is_ok());
+    }
+
+    #[test]
+    fn test_lambda_parameters_are_patterns() {
+        let pair = "let addPair = fn ((left, right)) => left + right;\nlet total: Int = addPair((1, 2));";
+        assert!(check_program(pair).is_ok());
+        let wrapped =
+            "type Box = Full(Int) | Empty;\nlet open = fn (Full(content)) => content;\nlet count: Int = open(Full(1));";
+        assert!(check_program(wrapped).is_ok());
+        let not_a_pair = "let addPair = fn ((left, right)) => left + right;\nlet total = addPair(5);";
+        let error = check_program(not_a_pair).expect_err("5 is not a pair");
+        assert!(matches!(error, TypeError::Mismatch { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn test_top_level_destructuring_let_checks_its_pattern() {
+        assert!(check_program("let (first, second) = (1, 2);").is_ok());
+        let error = check_program("let (first, second) = 5;").expect_err("5 is not a pair");
+        assert!(matches!(error, TypeError::PatternMismatch { .. }), "{error:?}");
     }
 
     // or-pattern bindings must unify across sides

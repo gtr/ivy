@@ -4,6 +4,7 @@ pub mod bindgroups;
 pub mod env;
 pub mod error;
 pub mod infer;
+pub mod ir;
 mod patterns;
 pub mod registry;
 pub mod subst;
@@ -311,6 +312,11 @@ fn check_decl(
                 let existing_ty = checker.instantiate(&existing, decl.span);
                 unify::unify_with_subst(&value_ty, &existing_ty, &mut checker.subst, decl.span)?;
             }
+            if !matches!(pattern.node, Pattern::Var(_)) {
+                // TODO(gtr): we check the pattern but never bind its names. using one is an undefined variable, or
+                // worse, silently picks up an older definition with the same name
+                checker.infer_pattern(pattern, &value_ty, env)?;
+            }
 
             checker.resolve_field_obligations()?;
 
@@ -587,7 +593,7 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
             Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?,
             None => checker.fresh_type(),
         };
-        let pattern_bindings = checker.infer_pattern(&param.pattern, &ty, env)?;
+        let (_, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
         bindings.extend(pattern_bindings);
         param_types.push(ty);
     }
@@ -912,7 +918,7 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
             checker.fresh_type()
         };
 
-        let pattern_bindings = checker.infer_pattern(&param.pattern, &ty, env)?;
+        let (_, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
         bindings.extend(pattern_bindings);
         param_types.push(ty);
     }

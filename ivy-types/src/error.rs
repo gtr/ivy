@@ -219,12 +219,11 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("pattern {pattern} does not match type {ty}")]
+    #[error("pattern doesn't match type {ty}")]
     #[diagnostic(code(ivy::types::pattern_mismatch))]
     PatternMismatch {
-        pattern: String,
         ty: Type,
-        #[label("pattern doesn't match {ty}")]
+        #[label("can't match {ty}")]
         span: Span,
     },
 
@@ -564,6 +563,7 @@ impl TypeError {
 
     pub fn mismatch(expected: Type, found: Type, span: Span) -> TypeError {
         let (expected, found) = Type::qualify_clashes(expected, found);
+        let [expected, found] = Type::normalize_together([expected, found]);
         TypeError::Mismatch {
             expected,
             found,
@@ -574,6 +574,7 @@ impl TypeError {
 
     pub fn mismatch_at(expected: Type, found: Type, span: Span, expected_span: Span) -> TypeError {
         let (expected, found) = Type::qualify_clashes(expected, found);
+        let [expected, found] = Type::normalize_together([expected, found]);
         TypeError::Mismatch {
             expected,
             found,
@@ -583,6 +584,9 @@ impl TypeError {
     }
 
     pub fn infinite_type(var: TypeVar, ty: Type, span: Span) -> TypeError {
+        let [Type::Var(var), ty] = Type::normalize_together([Type::Var(var), ty]) else {
+            unreachable!("a variable stays a variable when renamed")
+        };
         TypeError::InfiniteType { var, ty, span }
     }
 
@@ -633,12 +637,18 @@ impl TypeError {
         }
     }
 
-    pub fn not_callable(ty: Type, span: Span) -> TypeError {
-        TypeError::NotCallable { ty, span }
+    pub fn not_callable(ty: &Type, span: Span) -> TypeError {
+        TypeError::NotCallable {
+            ty: ty.normalize(),
+            span,
+        }
     }
 
-    pub fn not_a_record(ty: Type, span: Span) -> TypeError {
-        TypeError::NotARecord { ty, span }
+    pub fn not_a_record(ty: &Type, span: Span) -> TypeError {
+        TypeError::NotARecord {
+            ty: ty.normalize(),
+            span,
+        }
     }
 
     pub fn ambiguous_field(field: &str, span: Span) -> TypeError {
@@ -656,11 +666,22 @@ impl TypeError {
         }
     }
 
-    pub fn not_indexable(ty: Type, span: Span) -> TypeError {
-        TypeError::NotIndexable { ty, span }
+    pub fn pattern_mismatch(ty: &Type, span: Span) -> TypeError {
+        TypeError::PatternMismatch {
+            ty: ty.normalize(),
+            span,
+        }
+    }
+
+    pub fn not_indexable(ty: &Type, span: Span) -> TypeError {
+        TypeError::NotIndexable {
+            ty: ty.normalize(),
+            span,
+        }
     }
 
     pub fn annotation_mismatch(annotated: Type, inferred: Type, span: Span) -> TypeError {
+        let [annotated, inferred] = Type::normalize_together([annotated, inferred]);
         TypeError::AnnotationMismatch {
             annotated,
             inferred,
