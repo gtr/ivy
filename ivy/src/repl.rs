@@ -201,7 +201,7 @@ impl ReplState {
 
     fn typecheck_and_evaluate(&mut self, program: &Program, source: &str, name: &str) -> bool {
         match ivy_types::check_program_with_env(program, &mut self.type_checker, &mut self.type_env, &mut self.loader) {
-            Ok(()) => {
+            Ok(_) => {
                 print_warnings(program, &self.type_checker, &self.type_env, source, name);
                 match self.interp.eval_program_with_loader(program, &mut self.loader) {
                     Ok(value) => {
@@ -460,8 +460,8 @@ pub(crate) fn repl(no_prelude: bool) {
                                             let raw: Vec<ivy_types::TraitConstraint> =
                                                 state.type_checker.constraints.drain(base..).map(|(c, _)| c).collect();
                                             match result {
-                                                Ok(ty) => {
-                                                    let final_ty = state.type_checker.finalize(&ty);
+                                                Ok(expr) => {
+                                                    let final_ty = state.type_checker.finalize(&expr.ty);
                                                     let constraints = raw
                                                         .iter()
                                                         .map(|c| ivy_types::TraitConstraint {

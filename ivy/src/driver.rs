@@ -69,7 +69,7 @@ fn check_file(path: &str, source: &str, no_prelude: bool) {
             }
 
             match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
-                Ok(()) => {
+                Ok(_) => {
                     print_warnings(&program, &type_checker, &type_env, source, path);
                     println!("{}OK{}: {} type checks successfully", GREEN, RESET, path);
                 }
@@ -115,7 +115,7 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
                 }
 
                 match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
-                    Ok(()) => {
+                    Ok(_) => {
                         print_warnings(&program, &type_checker, &type_env, &source, path);
                         match interp.eval_program_with_loader(&program, &mut loader) {
                             Ok(_) => {}

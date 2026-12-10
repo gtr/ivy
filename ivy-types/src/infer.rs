@@ -221,77 +221,89 @@ impl TypeChecker {
         }
     }
 
-    pub(crate) fn check_condition(&mut self, condition: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<()> {
+    pub(crate) fn check_condition(&mut self, condition: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<ir::Expr> {
         if let Expr::Assign { .. } = condition.node {
             return Err(TypeError::AssignInCondition { span: condition.span });
         }
-        let cond_ty = self.infer(condition, env)?;
-        unify_with_subst(&Type::Bool, &cond_ty, &mut self.subst, condition.span)
+        let condition_ir = self.infer(condition, env)?;
+        unify_with_subst(&Type::Bool, &condition_ir.ty, &mut self.subst, condition.span)?;
+        Ok(condition_ir)
     }
 
     /// Infer the type of an expression.
-    pub fn infer(&mut self, expr: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<Type> {
+    pub fn infer(&mut self, expr: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<ir::Expr> {
         let span = expr.span;
-        match &expr.node {
-            Expr::Lit(lit) => Ok(self.infer_lit(lit)),
+        let (kind, ty) = match &expr.node {
+            Expr::Lit(lit) => (ir::ExprKind::Lit(lit.clone()), self.infer_lit(lit)),
 
             Expr::Var(ident) => {
                 let name = &ident.name;
-                match env.get(name) {
-                    Some(scheme) => {
+                match env.binding(name) {
+                    Some(Binding { target, scheme }) => {
+                        let target = target.clone();
                         let scheme = scheme.clone();
-                        Ok(self.instantiate(&scheme, span))
+                        let ty = self.instantiate(&scheme, span);
+                        let name = name.as_str().into();
+                        (ir::ExprKind::Var { target, name }, ty)
                     }
                     None => {
                         let suggestion = did_you_mean(name, env.binding_names().filter(|n| !n.starts_with("__")));
-                        Err(TypeError::undefined_variable(name, span, suggestion))
+                        return Err(TypeError::undefined_variable(name, span, suggestion));
                     }
                 }
             }
 
-            Expr::Binary { left, op, right } => self.infer_binary(left, op.node, right, env, span),
+            Expr::Binary { left, op, right } => self.infer_binary(left, op.node, right, env, span)?,
 
-            Expr::Unary { op, operand } => self.infer_unary(op.node, operand, env, span),
+            Expr::Unary { op, operand } => self.infer_unary(op.node, operand, env, span)?,
 
-            Expr::Let { pattern, ty, value, .. } => self.infer_let(pattern, ty.as_deref(), value, env),
+            Expr::Let {
+                is_mut,
+                pattern,
+                ty,
+                value,
+            } => {
+                let (stmt, _) = self.infer_let(*is_mut, pattern, ty.as_deref(), value, env)?;
+                (ir::ExprKind::Do(vec![stmt]), Type::Unit)
+            }
 
-            Expr::Assign { target, value } => self.infer_assign(target, value, env, span),
+            Expr::Assign { target, value } => self.infer_assign(target, value, env, span)?,
 
             Expr::If {
                 condition,
                 then_branch,
                 else_branch,
-            } => self.infer_if(condition, then_branch, else_branch, env, span),
+            } => self.infer_if(condition, then_branch, else_branch, env)?,
 
-            Expr::Match { scrutinee, arms } => self.infer_match(scrutinee, arms, env),
+            Expr::Match { scrutinee, arms } => self.infer_match(scrutinee, arms, env)?,
 
-            Expr::Try { .. } => Err(TypeError::ResultChainingUnsupported { span, help: None }),
+            Expr::Try { .. } => return Err(TypeError::ResultChainingUnsupported { span, help: None }),
 
             Expr::Lambda {
                 params,
                 return_ty,
                 body,
-            } => self.infer_lambda(params, return_ty.as_deref(), body, env),
+            } => self.infer_lambda(params, return_ty.as_deref(), body, env)?,
 
             // A `?` right before a call's arguments is an old predicate name, such as `isEmpty?(list)`
             Expr::Call { callee, .. } if matches!(&callee.node, Expr::Try { inner } if matches!(inner.node, Expr::Var(_) | Expr::Field { .. })) => {
-                Err(TypeError::ResultChainingUnsupported {
+                return Err(TypeError::ResultChainingUnsupported {
                     span: callee.span,
                     help: Some(hints::QUESTION_IN_NAME.to_string()),
                 })
             }
 
-            Expr::Call { callee, args } => self.infer_call(callee, args, env, span),
+            Expr::Call { callee, args } => self.infer_call(callee, args, env, span)?,
 
-            Expr::Field { object, field } => self.infer_field(object, &field.name, env, span),
+            Expr::Field { object, field } => self.infer_field(object, &field.name, env, span)?,
 
-            Expr::Index { object, index } => self.infer_index(object, index, env, span),
+            Expr::Index { object, index } => self.infer_index(object, index, env, span)?,
 
-            Expr::Do { body } => self.infer_do(body, env),
+            Expr::Do { body } => self.infer_do(body, env)?,
 
-            Expr::Tuple { elements } => self.infer_tuple(elements, env),
+            Expr::Tuple { elements } => self.infer_tuple(elements, env)?,
 
-            Expr::List { elements } => self.infer_list(elements, env, span),
+            Expr::List { elements } => self.infer_list(elements, env)?,
 
             Expr::Record { name, fields } => {
                 let (id, info) = self.record_named(name, env)?;
@@ -308,14 +320,15 @@ impl TypeChecker {
                 for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
                     param_subst.insert(*p, fresh.clone());
                 }
+                let mut field_irs = Vec::with_capacity(fields.len());
                 for field in fields {
-                    let field_ty = self.infer(&field.value, env)?;
+                    let field_ir = self.infer(&field.value, env)?;
 
                     // Find the expected type for this field
                     if let Some(expected) = info.fields.iter().find(|f| f.name == field.name.name) {
                         let expected_ty = substitute_type(&expected.ty, &param_subst);
                         // unify with expected type (expected first for correct error messages)
-                        unify_with_subst(&expected_ty, &field_ty, &mut self.subst, field.span)?;
+                        unify_with_subst(&expected_ty, &field_ir.ty, &mut self.subst, field.span)?;
                     } else {
                         return Err(TypeError::undefined_field(
                             &name.to_string(),
@@ -323,6 +336,7 @@ impl TypeChecker {
                             field.span,
                         ));
                     }
+                    field_irs.push((field.name.name.as_str().into(), field_ir));
                 }
                 for expected in &info.fields {
                     if !fields.iter().any(|f| f.name.name == expected.name) {
@@ -330,14 +344,18 @@ impl TypeChecker {
                     }
                 }
 
-                Ok(Type::Named(self.registry.type_ref(id), fresh_params))
+                let kind = ir::ExprKind::Record {
+                    type_id: id,
+                    fields: field_irs,
+                };
+                (kind, Type::Named(self.registry.type_ref(id), fresh_params))
             }
 
             Expr::RecordUpdate { base, updates } => {
-                let base_ty = self.infer(base, env)?;
+                let base_ir = self.infer(base, env)?;
 
                 // Base must be a record type
-                match self.subst.apply(&base_ty) {
+                match self.subst.apply(&base_ir.ty) {
                     Type::Named(name, args) => match self.registry.get_record(name.id).cloned() {
                         Some(info) => {
                             let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
@@ -350,12 +368,13 @@ impl TypeChecker {
                                     param_subst.insert(*p, self.gen.fresh_type());
                                 }
                             }
+                            let mut update_irs = Vec::with_capacity(updates.len());
                             for update in updates {
-                                let update_ty = self.infer(&update.value, env)?;
+                                let update_ir = self.infer(&update.value, env)?;
                                 match info.fields.iter().find(|f| f.name == update.name.name) {
                                     Some(f) => {
                                         let field_ty = substitute_type(&f.ty, &param_subst);
-                                        unify_with_subst(&field_ty, &update_ty, &mut self.subst, update.span)?;
+                                        unify_with_subst(&field_ty, &update_ir.ty, &mut self.subst, update.span)?;
                                     }
                                     None => {
                                         return Err(TypeError::undefined_field(
@@ -365,17 +384,26 @@ impl TypeChecker {
                                         ))
                                     }
                                 }
+                                update_irs.push((update.name.name.as_str().into(), update_ir));
                             }
-                            Ok(Type::Named(name, args))
+                            let kind = ir::ExprKind::RecordUpdate {
+                                base: Box::new(base_ir),
+                                fields: update_irs,
+                            };
+                            (kind, Type::Named(name, args))
                         }
-                        None => Err(TypeError::not_a_record(&Type::Named(name, args), base.span)),
+                        None => return Err(TypeError::not_a_record(&Type::Named(name, args), base.span)),
                     },
-                    ty => Err(TypeError::not_a_record(&ty, base.span)),
+                    ty => return Err(TypeError::not_a_record(&ty, base.span)),
                 }
             }
 
-            Expr::Paren { inner } => self.infer(inner, env),
-        }
+            Expr::Paren { inner } => {
+                let inner_ir = self.infer(inner, env)?;
+                (inner_ir.kind, inner_ir.ty)
+            }
+        };
+        Ok(ir::Expr { kind, ty, span })
     }
 
     /// Infer the type of a literal.
@@ -398,81 +426,99 @@ impl TypeChecker {
         right: &Spanned<Expr>,
         env: &TypeEnv,
         span: Span,
-    ) -> TypeResult<Type> {
-        let left_ty = self.infer(left, env)?;
-        let right_ty = self.infer(right, env)?;
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let left_ir = self.infer(left, env)?;
+        let right_ir = self.infer(right, env)?;
+        let (left_ty, right_ty) = (&left_ir.ty, &right_ir.ty);
 
-        match op {
+        let ty = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                unify_with_subst(&left_ty, &right_ty, &mut self.subst, span)?;
-                self.infer_numeric_op(&left_ty, span)
+                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
+                self.infer_numeric_op(left_ty, span)?
             }
 
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                unify_with_subst(&left_ty, &right_ty, &mut self.subst, span)?;
-                Ok(Type::Bool)
+                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
+                Type::Bool
             }
 
             BinOp::And | BinOp::Or => {
-                unify_with_subst(&left_ty, &Type::Bool, &mut self.subst, left.span)?;
-                unify_with_subst(&right_ty, &Type::Bool, &mut self.subst, right.span)?;
-                Ok(Type::Bool)
+                unify_with_subst(left_ty, &Type::Bool, &mut self.subst, left.span)?;
+                unify_with_subst(right_ty, &Type::Bool, &mut self.subst, right.span)?;
+                Type::Bool
             }
 
             BinOp::Cons => {
-                let elem_ty = left_ty;
-                let list_ty = Type::list(elem_ty.clone());
-                unify_with_subst(&right_ty, &list_ty, &mut self.subst, right.span)?;
-                Ok(list_ty)
+                let list_ty = Type::list(left_ty.clone());
+                unify_with_subst(right_ty, &list_ty, &mut self.subst, right.span)?;
+                list_ty
             }
 
             BinOp::Concat => {
-                unify_with_subst(&left_ty, &right_ty, &mut self.subst, span)?;
-                let resolved = self.subst.apply(&left_ty);
-                self.infer_concat_op(&resolved, span)
+                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
+                let resolved = self.subst.apply(left_ty);
+                self.infer_concat_op(&resolved, span)?
             }
-        }
+        };
+        let kind = ir::ExprKind::Binary {
+            op,
+            left: Box::new(left_ir),
+            right: Box::new(right_ir),
+        };
+        Ok((kind, ty))
     }
 
     /// Infer the type of a unary expression.
-    fn infer_unary(&mut self, op: UnaryOp, operand: &Spanned<Expr>, env: &TypeEnv, span: Span) -> TypeResult<Type> {
-        let operand_ty = self.infer(operand, env)?;
+    fn infer_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: &Spanned<Expr>,
+        env: &TypeEnv,
+        span: Span,
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let operand_ir = self.infer(operand, env)?;
 
-        match op {
+        let ty = match op {
             // Negation: Int -> Int or Float -> Float
-            UnaryOp::Neg => self.infer_numeric_op(&operand_ty, span),
+            UnaryOp::Neg => self.infer_numeric_op(&operand_ir.ty, span)?,
             // Not: Bool -> Bool
             UnaryOp::Not => {
-                unify_with_subst(&operand_ty, &Type::Bool, &mut self.subst, operand.span)?;
-                Ok(Type::Bool)
+                unify_with_subst(&operand_ir.ty, &Type::Bool, &mut self.subst, operand.span)?;
+                Type::Bool
             }
-        }
+        };
+        let kind = ir::ExprKind::Unary {
+            op,
+            operand: Box::new(operand_ir),
+        };
+        Ok((kind, ty))
     }
 
+    /// A `let` binds its names only as a statement of a `do` block; the caller decides where they reach
     fn infer_let(
         &mut self,
+        is_mut: bool,
         pattern: &Spanned<Pattern>,
         ty_ann: Option<&Spanned<TypeExpr>>,
         value: &Spanned<Expr>,
         env: &TypeEnv,
-    ) -> TypeResult<Type> {
-        let value_ty = self.infer(value, env)?;
+    ) -> TypeResult<(ir::Stmt, Vec<(String, Binding)>)> {
+        let value_ir = self.infer(value, env)?;
 
         if let Some(ann) = ty_ann {
             let mut scope = HashMap::new();
             let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?;
-            unify_with_subst(&ann_ty, &value_ty, &mut self.subst, value.span)
+            unify_with_subst(&ann_ty, &value_ir.ty, &mut self.subst, value.span)
                 .map_err(|e| crate::add_expected_span(e, ann.span))?;
         }
 
-        match &pattern.node {
-            Pattern::Var(_) => Ok(Type::Unit), // Let returns ()
-            Pattern::Wildcard => Ok(Type::Unit),
-            _ => {
-                self.infer_pattern(pattern, &value_ty, env)?;
-                Ok(Type::Unit)
-            }
-        }
+        let (pattern_ir, bindings) = self.infer_pattern(pattern, &value_ir.ty, env)?;
+        let stmt = ir::Stmt::Let {
+            pattern: pattern_ir,
+            is_mut,
+            value: value_ir,
+        };
+        Ok((stmt, bindings))
     }
 
     fn infer_assign(
@@ -481,11 +527,15 @@ impl TypeChecker {
         value: &Spanned<Expr>,
         env: &TypeEnv,
         span: Span,
-    ) -> TypeResult<Type> {
-        let target_ty = self.infer(target, env)?;
-        let value_ty = self.infer(value, env)?;
-        unify_with_subst(&target_ty, &value_ty, &mut self.subst, span)?;
-        Ok(Type::Unit)
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let target_ir = self.infer(target, env)?;
+        let value_ir = self.infer(value, env)?;
+        unify_with_subst(&target_ir.ty, &value_ir.ty, &mut self.subst, span)?;
+        let kind = ir::ExprKind::Assign {
+            target: Box::new(target_ir),
+            value: Box::new(value_ir),
+        };
+        Ok((kind, Type::Unit))
     }
 
     fn infer_if(
@@ -494,44 +544,61 @@ impl TypeChecker {
         then_branch: &Spanned<Expr>,
         else_branch: &Spanned<Expr>,
         env: &TypeEnv,
-        _span: Span,
-    ) -> TypeResult<Type> {
-        self.check_condition(condition, env)?;
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let condition_ir = self.check_condition(condition, env)?;
 
-        let then_ty = self.infer(then_branch, env)?;
-        let else_ty = self.infer(else_branch, env)?;
+        let then_ir = self.infer(then_branch, env)?;
+        let else_ir = self.infer(else_branch, env)?;
         // expected = then-branch type (the "first one wins"), found = else-branch type.
-        unify_with_subst(&then_ty, &else_ty, &mut self.subst, else_branch.span)
+        unify_with_subst(&then_ir.ty, &else_ir.ty, &mut self.subst, else_branch.span)
             .map_err(|e| crate::add_expected_span(e, then_branch.span))?;
 
-        Ok(then_ty)
+        let ty = then_ir.ty.clone();
+        let kind = ir::ExprKind::If {
+            condition: Box::new(condition_ir),
+            then_branch: Box::new(then_ir),
+            else_branch: Box::new(else_ir),
+        };
+        Ok((kind, ty))
     }
 
-    fn infer_match(&mut self, scrutinee: &Spanned<Expr>, arms: &[MatchArm], env: &TypeEnv) -> TypeResult<Type> {
-        let scrutinee_ty = self.infer(scrutinee, env)?;
-
-        if arms.is_empty() {
-            return Ok(self.gen.fresh_type());
-        }
+    fn infer_match(
+        &mut self,
+        scrutinee: &Spanned<Expr>,
+        arms: &[MatchArm],
+        env: &TypeEnv,
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let scrutinee_ir = self.infer(scrutinee, env)?;
+        let scrutinee_ty = scrutinee_ir.ty.clone();
 
         let mut result_ty: Option<Type> = None;
+        let mut arm_irs = Vec::with_capacity(arms.len());
 
         for arm in arms {
-            let (_, bindings) = self.infer_pattern(&arm.pattern, &scrutinee_ty, env)?;
+            let (pattern, bindings) = self.infer_pattern(&arm.pattern, &scrutinee_ty, env)?;
             let arm_env = env.extend(bindings);
-            if let Some(guard) = &arm.guard {
-                self.check_condition(guard, &arm_env)?;
-            }
-            let body_ty = self.infer(&arm.body, &arm_env)?;
+            let guard = match &arm.guard {
+                Some(guard) => Some(self.check_condition(guard, &arm_env)?),
+                None => None,
+            };
+            let body = self.infer(&arm.body, &arm_env)?;
 
             match &result_ty {
                 Some(ty) => {
-                    unify_with_subst(ty, &body_ty, &mut self.subst, arm.span)?;
+                    unify_with_subst(ty, &body.ty, &mut self.subst, arm.span)?;
                 }
                 None => {
-                    result_ty = Some(body_ty);
+                    result_ty = Some(body.ty.clone());
                 }
             }
+            arm_irs.push(ir::Arm { pattern, guard, body });
+        }
+        if arms.is_empty() {
+            let kind = ir::ExprKind::Match {
+                scrutinee: Box::new(scrutinee_ir),
+                arms: arm_irs,
+            };
+            return Ok((kind, self.gen.fresh_type()));
         }
         let patterns: Vec<&Pattern> = arms
             .iter()
@@ -556,7 +623,12 @@ impl TypeChecker {
             }
         })?;
 
-        Ok(result_ty.unwrap_or_else(|| self.gen.fresh_type()))
+        let ty = result_ty.unwrap_or_else(|| self.gen.fresh_type());
+        let kind = ir::ExprKind::Match {
+            scrutinee: Box::new(scrutinee_ir),
+            arms: arm_irs,
+        };
+        Ok((kind, ty))
     }
 
     fn infer_lambda(
@@ -565,8 +637,9 @@ impl TypeChecker {
         return_ty: Option<&Spanned<TypeExpr>>,
         body: &Spanned<Expr>,
         env: &TypeEnv,
-    ) -> TypeResult<Type> {
+    ) -> TypeResult<(ir::ExprKind, Type)> {
         let mut param_types = Vec::new();
+        let mut param_irs = Vec::new();
         let mut bindings = Vec::new();
         let mut type_var_scope: HashMap<String, Type> = HashMap::new();
 
@@ -577,27 +650,32 @@ impl TypeChecker {
                 self.gen.fresh_type()
             };
 
-            let (_, pattern_bindings) = self.infer_pattern(&param.pattern, &ty, env)?;
+            let (param_ir, pattern_bindings) = self.infer_pattern(&param.pattern, &ty, env)?;
             bindings.extend(pattern_bindings);
+            param_irs.push(param_ir);
 
             param_types.push(ty);
         }
 
         let body_env = env.extend(bindings);
-        let body_ty = self.infer(body, &body_env)?;
+        let body_ir = self.infer(body, &body_env)?;
 
         if let Some(ann) = return_ty {
             let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
-            unify_with_subst(&ann_ty, &body_ty, &mut self.subst, body.span)
+            unify_with_subst(&ann_ty, &body_ir.ty, &mut self.subst, body.span)
                 .map_err(|e| crate::add_expected_span(e, ann.span))?;
         }
 
-        let mut result = body_ty;
+        let mut result = body_ir.ty.clone();
         for param_ty in param_types.into_iter().rev() {
             result = Type::fun(param_ty, result);
         }
 
-        Ok(result)
+        let kind = ir::ExprKind::Lambda {
+            params: param_irs,
+            body: Box::new(body_ir),
+        };
+        Ok((kind, result))
     }
 
     fn infer_call(
@@ -606,9 +684,9 @@ impl TypeChecker {
         args: &[Spanned<Expr>],
         env: &TypeEnv,
         span: Span,
-    ) -> TypeResult<Type> {
-        let callee_ty = self.infer(callee, env)?;
-        let resolved_callee = self.subst.apply(&callee_ty);
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let callee_ir = self.infer(callee, env)?;
+        let resolved_callee = self.subst.apply(&callee_ir.ty);
 
         // Compute the callee's arity if it's a fully-known function chain
         // Returns None if the type is a type variable (unknown arity) or non-function.
@@ -617,12 +695,13 @@ impl TypeChecker {
         // Walk param-by-param: each arg unifies against the matching param type
         // The arg's own span becomes the primary error location.
         let mut current = resolved_callee;
+        let mut arg_irs = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            let arg_ty = self.infer(arg, env)?;
+            let arg_ir = self.infer(arg, env)?;
             let resolved = self.subst.apply(&current);
             match resolved {
                 Type::Fun(param, result) => {
-                    unify_with_subst(&param, &arg_ty, &mut self.subst, arg.span)
+                    unify_with_subst(&param, &arg_ir.ty, &mut self.subst, arg.span)
                         .map_err(|e| crate::add_expected_span(e, callee.span))?;
                     current = *result;
                 }
@@ -634,22 +713,36 @@ impl TypeChecker {
                         return Err(TypeError::arity_mismatch(&name, arity, args.len(), span));
                     }
                     let result_ty = self.gen.fresh_type();
-                    let expected = Type::fun(arg_ty, result_ty.clone());
+                    let expected = Type::fun(arg_ir.ty.clone(), result_ty.clone());
                     unify_with_subst(&resolved, &expected, &mut self.subst, args[i].span)?;
                     current = result_ty;
                 }
             }
+            arg_irs.push(arg_ir);
         }
 
-        Ok(current)
+        let kind = ir::ExprKind::Call {
+            callee: Box::new(callee_ir),
+            args: arg_irs,
+        };
+        Ok((kind, current))
     }
 
-    fn infer_field(&mut self, object: &Spanned<Expr>, field: &str, env: &TypeEnv, span: Span) -> TypeResult<Type> {
+    fn infer_field(
+        &mut self,
+        object: &Spanned<Expr>,
+        field: &str,
+        env: &TypeEnv,
+        span: Span,
+    ) -> TypeResult<(ir::ExprKind, Type)> {
         if let Expr::Var(ident) = &object.node {
             let module_name = &ident.name;
-            if let Some(binding) = env.get_module_export(module_name, field) {
-                let scheme = binding.scheme.clone();
-                return Ok(self.instantiate(&scheme, span));
+            if let Some(Binding { target, scheme }) = env.get_module_export(module_name, field) {
+                let target = target.clone();
+                let scheme = scheme.clone();
+                let ty = self.instantiate(&scheme, span);
+                let name = format!("{module_name}.{field}").into();
+                return Ok((ir::ExprKind::Var { target, name }, ty));
             }
             if env.is_module(module_name) {
                 let suggestion = did_you_mean(field, env.module_export_names(module_name));
@@ -665,10 +758,10 @@ impl TypeChecker {
             }
         }
 
-        let obj_ty = self.infer(object, env)?;
-        let resolved = self.subst.apply(&obj_ty);
+        let object_ir = self.infer(object, env)?;
+        let resolved = self.subst.apply(&object_ir.ty);
 
-        if let Type::Var(_) = resolved {
+        let ty = if let Type::Var(_) = resolved {
             let result = self.gen.fresh_type();
             self.field_obligations.push(FieldObligation {
                 obj: resolved,
@@ -676,10 +769,15 @@ impl TypeChecker {
                 result: result.clone(),
                 span,
             });
-            return Ok(result);
-        }
-
-        self.lookup_field(resolved, field, span)
+            result
+        } else {
+            self.lookup_field(resolved, field, span)?
+        };
+        let kind = ir::ExprKind::Field {
+            object: Box::new(object_ir),
+            field: field.into(),
+        };
+        Ok((kind, ty))
     }
 
     fn lookup_field(&mut self, resolved: Type, field: &str, span: Span) -> TypeResult<Type> {
@@ -733,90 +831,93 @@ impl TypeChecker {
         index: &Spanned<Expr>,
         env: &TypeEnv,
         span: Span,
-    ) -> TypeResult<Type> {
-        let obj_ty = self.infer(object, env)?;
-        let idx_ty = self.infer(index, env)?;
+    ) -> TypeResult<(ir::ExprKind, Type)> {
+        let object_ir = self.infer(object, env)?;
+        let index_ir = self.infer(index, env)?;
 
-        unify_with_subst(&idx_ty, &Type::Int, &mut self.subst, index.span)?;
+        unify_with_subst(&index_ir.ty, &Type::Int, &mut self.subst, index.span)?;
 
-        let resolved = self.subst.apply(&obj_ty);
-        match resolved {
-            Type::List(elem) => Ok(*elem),
+        let resolved = self.subst.apply(&object_ir.ty);
+        let ty = match resolved {
+            Type::List(elem) => *elem,
             Type::Tuple(elems) => {
                 // TODO(gtr): For tuples, index is known at compile time
                 // for now, return a fresh type (runtime check)
                 if elems.is_empty() {
-                    Ok(self.gen.fresh_type())
+                    self.gen.fresh_type()
                 } else {
                     // TODO(gtr): We can't know which element, so return fresh
-                    Ok(self.gen.fresh_type())
+                    self.gen.fresh_type()
                 }
             }
-            Type::String => Ok(Type::Char),
-            ty => Err(TypeError::not_indexable(&ty, span)),
-        }
+            Type::String => Type::Char,
+            ty => return Err(TypeError::not_indexable(&ty, span)),
+        };
+        let kind = ir::ExprKind::Index {
+            object: Box::new(object_ir),
+            index: Box::new(index_ir),
+        };
+        Ok((kind, ty))
     }
 
     /// Infer the type of a do block.
-    fn infer_do(&mut self, body: &[Spanned<Expr>], env: &TypeEnv) -> TypeResult<Type> {
-        if body.is_empty() {
-            return Ok(Type::Unit);
-        }
-
+    fn infer_do(&mut self, body: &[Spanned<Expr>], env: &TypeEnv) -> TypeResult<(ir::ExprKind, Type)> {
         let mut current_env = env.clone();
         let mut last_ty = Type::Unit;
+        let mut stmts = Vec::with_capacity(body.len());
 
         for expr in body {
             match &expr.node {
-                Expr::Let { pattern, value, ty, .. } => {
-                    let value_ty = self.infer(value, &current_env)?;
-                    if let Some(ann) = ty {
-                        let mut scope = HashMap::new();
-                        let ann_ty = self.type_expr_to_type_scoped(&ann.node, &current_env, Some(&mut scope))?;
-                        unify_with_subst(&ann_ty, &value_ty, &mut self.subst, value.span)
-                            .map_err(|e| crate::add_expected_span(e, ann.span))?;
-                    }
-
-                    let (_, bindings) = self.infer_pattern(pattern, &value_ty, &current_env)?;
+                Expr::Let {
+                    is_mut,
+                    pattern,
+                    value,
+                    ty,
+                } => {
+                    let (stmt, bindings) = self.infer_let(*is_mut, pattern, ty.as_deref(), value, &current_env)?;
                     for (name, Binding { target, scheme }) in bindings {
                         current_env.insert(name, target, scheme);
                     }
+                    stmts.push(stmt);
                     last_ty = Type::Unit;
                 }
                 _ => {
-                    last_ty = self.infer(expr, &current_env)?;
+                    let expr_ir = self.infer(expr, &current_env)?;
+                    last_ty = expr_ir.ty.clone();
+                    stmts.push(ir::Stmt::Expr(expr_ir));
                 }
             }
         }
 
-        Ok(last_ty)
+        Ok((ir::ExprKind::Do(stmts), last_ty))
     }
 
     /// Infer the type of a tuple.
-    fn infer_tuple(&mut self, elements: &[Spanned<Expr>], env: &TypeEnv) -> TypeResult<Type> {
-        let mut elem_types = Vec::new();
+    fn infer_tuple(&mut self, elements: &[Spanned<Expr>], env: &TypeEnv) -> TypeResult<(ir::ExprKind, Type)> {
+        let mut element_irs = Vec::with_capacity(elements.len());
         for elem in elements {
-            elem_types.push(self.infer(elem, env)?);
+            element_irs.push(self.infer(elem, env)?);
         }
-        Ok(Type::Tuple(elem_types))
+        let ty = Type::Tuple(element_irs.iter().map(|element| element.ty.clone()).collect());
+        Ok((ir::ExprKind::Tuple(element_irs), ty))
     }
 
     /// Infer the type of a list.
-    fn infer_list(&mut self, elements: &[Spanned<Expr>], env: &TypeEnv, _span: Span) -> TypeResult<Type> {
-        if elements.is_empty() {
-            return Ok(Type::list(self.gen.fresh_type()));
+    fn infer_list(&mut self, elements: &[Spanned<Expr>], env: &TypeEnv) -> TypeResult<(ir::ExprKind, Type)> {
+        let mut element_irs: Vec<ir::Expr> = Vec::with_capacity(elements.len());
+        for elem in elements {
+            let element_ir = self.infer(elem, env)?;
+            if let Some(first) = element_irs.first() {
+                unify_with_subst(&first.ty, &element_ir.ty, &mut self.subst, elem.span)
+                    .map_err(|e| crate::add_expected_span(e, first.span))?;
+            }
+            element_irs.push(element_ir);
         }
-
-        let first_ty = self.infer(&elements[0], env)?;
-        let first_span = elements[0].span;
-
-        for elem in &elements[1..] {
-            let elem_ty = self.infer(elem, env)?;
-            unify_with_subst(&first_ty, &elem_ty, &mut self.subst, elem.span)
-                .map_err(|e| crate::add_expected_span(e, first_span))?;
-        }
-
-        Ok(Type::list(first_ty))
+        let element_ty = match element_irs.first() {
+            Some(first) => first.ty.clone(),
+            None => self.gen.fresh_type(),
+        };
+        Ok((ir::ExprKind::List(element_irs), Type::list(element_ty)))
     }
 
     /// Check a pattern against the expected type; returns its IR and the names it binds
@@ -1314,7 +1415,7 @@ mod tests {
     fn infer_decl(checker: &mut TypeChecker, decl: &Spanned<Decl>, env: &mut TypeEnv) -> TypeResult<Type> {
         match &decl.node {
             Decl::Let { pattern, value, .. } => {
-                let value_ty = checker.infer(value, env)?;
+                let value_ty = checker.infer(value, env)?.ty;
                 // Bind the pattern variable to the type
                 if let Pattern::Var(ident) = &pattern.node {
                     let scheme = env.generalize(&checker.finalize(&value_ty));
@@ -1380,7 +1481,7 @@ mod tests {
         let mut env = TypeEnv::with_builtins();
         let mut checker = TypeChecker::new();
         let mut loader = ivy_parse::ModuleLoader::new(vec![]);
-        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
     }
 
     fn check_module(code: &str) -> TypeResult<()> {
@@ -1494,6 +1595,17 @@ mod tests {
     #[test]
     fn test_true_and_false_are_ordinary_names() {
         assert!(check_program("fn check(false) => false;\nlet one: Int = check(1);").is_ok());
+    }
+
+    #[test]
+    fn test_parentheses_keep_their_span() {
+        let code = "let numbers = [(  1  ), \"apple\"];";
+        let error = check_program(code).expect_err("a list mixes Int and String");
+        let parenthesized = Span::new(code.find('(').unwrap(), code.find(')').unwrap() + 1);
+        assert!(
+            matches!(error, TypeError::Mismatch { expected_span: Some(span), .. } if span == parenthesized),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1778,7 +1890,7 @@ mod tests {
     fn check_with_prelude(code: &str) -> TypeResult<()> {
         let (mut checker, mut env, mut loader) = with_prelude();
         let program = ivy_parse::parse(code).expect("parse failed");
-        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+        crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
     }
 
     #[test]
@@ -1860,7 +1972,7 @@ mod tests {
         for (code, warnings) in inputs {
             let program = ivy_parse::parse(code).expect("parse failed");
             let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
-            assert_eq!(result.map(|()| checker.warnings.len()).ok(), warnings, "{code}");
+            assert_eq!(result.map(|_| checker.warnings.len()).ok(), warnings, "{code}");
         }
     }
 
@@ -1894,7 +2006,10 @@ mod tests {
         crate::type_check_module(&helpers, &mut checker, &mut loader, "Helpers").unwrap();
         let suit = ivy_parse::parse("type Suit = | Red | Black;").expect("parse failed");
         let across_inputs = crate::check_program_with_env(&suit, &mut checker, &mut env, &mut loader);
-        assert_eq!(duplicate(across_inputs), Some(("Red".into(), "Light".into(), None)));
+        assert_eq!(
+            duplicate(across_inputs.map(drop)),
+            Some(("Red".into(), "Light".into(), None))
+        );
         let renamed = ivy_parse::parse("type Light = | Red | Amber | Green;").expect("parse failed");
         crate::check_program_with_env(&renamed, &mut checker, &mut env, &mut loader).unwrap();
     }
@@ -1987,7 +2102,7 @@ mod tests {
         for (code, expected) in inputs {
             let program = ivy_parse::parse(code).expect("parse failed");
             let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
-            assert_eq!(result.map_err(|error| error.to_string()), expected, "{code}");
+            assert_eq!(result.map(drop).map_err(|error| error.to_string()), expected, "{code}");
         }
         let shadowed: Vec<(&str, String)> = checker
             .warnings
@@ -2102,6 +2217,7 @@ mod tests {
             checker.checked_modules.insert("Geo".to_string(), exports);
             let program = ivy_parse::parse(code).expect("parse failed");
             let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
+                .map(drop)
                 .map_err(|error| (error.to_string(), error.help().map(|help| help.to_string())));
             assert_eq!(result, expected, "{code}");
         }

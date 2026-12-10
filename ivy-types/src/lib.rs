@@ -33,7 +33,7 @@ pub use types::{Scheme, TraitConstraint, Type, TypeRef, TypeVar};
 pub use unify::unify;
 
 /// Type check an entire program (without import support, use check_program_with_env for imports).
-pub fn check_program(program: &Program) -> TypeResult<()> {
+pub fn check_program(program: &Program) -> TypeResult<ir::Module> {
     let mut env = TypeEnv::with_builtins();
     let mut checker = TypeChecker::new();
     let mut loader = ModuleLoader::new(vec![]);
@@ -46,7 +46,7 @@ fn check_declarations(
     decls: &[Spanned<Decl>],
     env: &mut TypeEnv,
     loader: &mut ModuleLoader,
-) -> TypeResult<()> {
+) -> TypeResult<ir::Module> {
     let is_value = |d: &Decl| matches!(d, Decl::Fn(_) | Decl::Let { .. } | Decl::Impl { .. });
 
     // Imports come first so that this module's own types, declared next, shadow imported ones
@@ -109,6 +109,7 @@ fn check_declarations(
             _ => None,
         })
         .collect();
+    let mut items: Vec<Option<ir::Item>> = vec![None; decls.len()];
     for group in bindgroups::order_value_bindings(decls, &value_idx) {
         for &i in &group {
             if let Decl::Fn(fn_decl) = &decls[i].node {
@@ -127,10 +128,14 @@ fn check_declarations(
                     }
                 }
             }
-            check_decl(checker, &decls[i], env, loader)?;
+            items[i] = check_decl(checker, &decls[i], env, loader)?;
         }
     }
-    Ok(())
+    let mut module = ir::Module {
+        items: items.into_iter().flatten().collect(),
+    };
+    module.zonk(&checker.subst);
+    Ok(module)
 }
 
 /// Give each type this module declares an ID before any body is checked, so bodies can refer to types declared after
@@ -222,7 +227,9 @@ pub fn check_prelude(
     let prelude = checker.registry.add_module(Some("Prelude".into()));
     checker.prelude_module = Some(prelude);
     let user_module = mem::replace(&mut checker.module, prelude);
-    let checked = check_program_with_env(program, checker, env, loader);
+    // TODO(gtr): the prelude's IR is dropped here. nothing runs from IR yet, but the evaluator can't switch to it until
+    // the whole program's IR is kept
+    let checked = check_program_with_env(program, checker, env, loader).map(drop);
     checker.module = user_module;
     // The prelude's definitions were recorded as defined while it was checked; from here on the prelude provides them
     checker.names = ModuleNames::provided_by_prelude(env.binding_names());
@@ -237,7 +244,7 @@ pub fn check_program_with_env(
     checker: &mut TypeChecker,
     env: &mut TypeEnv,
     loader: &mut ModuleLoader,
-) -> TypeResult<()> {
+) -> TypeResult<ir::Module> {
     checker.warnings.clear();
     // A rejected input leaves the session's names as they were
     let names = (checker.names.clone(), checker.type_names.clone());
@@ -278,7 +285,7 @@ fn check_decl(
     decl: &Spanned<Decl>,
     env: &mut TypeEnv,
     loader: &mut ModuleLoader,
-) -> TypeResult<()> {
+) -> TypeResult<Option<ir::Item>> {
     match &decl.node {
         Decl::TypeSig { name, ty, .. } => {
             let mut scope = HashMap::new();
@@ -289,16 +296,23 @@ fn check_decl(
             *env = env.apply(&checker.subst);
             let scheme = env.generalize(&final_ty);
             env.insert(name.name.clone(), Target::Def(checker.value_def(&name.name)), scheme);
-            Ok(())
+            Ok(None)
         }
-        Decl::Let { pattern, value, ty, .. } => {
+        Decl::Let {
+            is_mut,
+            pattern,
+            value,
+            ty,
+            ..
+        } => {
             let existing_scheme = if let Pattern::Var(ident) = &pattern.node {
                 env.get(&ident.name).cloned()
             } else {
                 None
             };
 
-            let value_ty = checker.infer(value, env)?;
+            let value_ir = checker.infer(value, env)?;
+            let value_ty = value_ir.ty.clone();
             if let Some(ann) = ty {
                 let mut scope = HashMap::new();
                 let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?;
@@ -312,15 +326,11 @@ fn check_decl(
                 let existing_ty = checker.instantiate(&existing, decl.span);
                 unify::unify_with_subst(&value_ty, &existing_ty, &mut checker.subst, decl.span)?;
             }
-            if !matches!(pattern.node, Pattern::Var(_)) {
-                // TODO(gtr): we check the pattern but never bind its names. using one is an undefined variable, or
-                // worse, silently picks up an older definition with the same name
-                checker.infer_pattern(pattern, &value_ty, env)?;
-            }
+            let (pattern_ir, _) = checker.infer_pattern(pattern, &value_ty, env)?;
 
             checker.resolve_field_obligations()?;
 
-            if let Pattern::Var(ident) = &pattern.node {
+            let binder = if let Pattern::Var(ident) = &pattern.node {
                 let final_ty = checker.finalize(&value_ty);
                 *env = env.apply(&checker.subst);
                 let env_vars = env.free_vars();
@@ -332,7 +342,9 @@ fn check_decl(
                 } else {
                     Scheme::poly_with_constraints(ty_vars, attached, final_ty)
                 };
-                env.insert(ident.name.clone(), Target::Def(checker.value_def(&ident.name)), scheme);
+                let id = checker.value_def(&ident.name);
+                env.insert(ident.name.clone(), Target::Def(id), scheme.clone());
+                ir::LetBinder::Def(id, scheme)
             } else {
                 let env_vars = env.free_vars();
                 let (attached, deferred) = discharge_at_boundary(checker, &[], &env_vars)?;
@@ -340,27 +352,36 @@ fn check_decl(
                     return Err(TypeError::ambiguous_constraint(attached[0].clone(), decl.span));
                 }
                 checker.constraints = deferred;
-            }
-            Ok(())
+                // TODO(gtr): we check the pattern but never bind its names. using one is an undefined variable, or
+                // worse, silently picks up an older definition with the same name
+                ir::LetBinder::Pattern(pattern_ir)
+            };
+            Ok(Some(ir::Item::Let(ir::LetDef {
+                binder,
+                is_mut: *is_mut,
+                value: value_ir,
+                span: decl.span,
+            })))
         }
-        Decl::Fn(fn_decl) => check_fn_decl(checker, fn_decl, env),
-        Decl::Import { path, kind } => check_import(checker, env, loader, path, kind),
+        Decl::Fn(fn_decl) => check_fn_decl(checker, fn_decl, env).map(|clause| Some(ir::Item::Fn(clause))),
+        Decl::Import { path, kind } => check_import(checker, env, loader, path, kind).map(|()| None),
         Decl::Trait {
             name,
             params,
             items,
             span,
             ..
-        } => check_trait_decl(checker, env, name, params, items, *span),
+        } => check_trait_decl(checker, env, name, params, items, *span).map(|()| None),
         Decl::Impl {
             trait_name,
             for_type,
             where_clause,
             methods,
             span,
-        } => check_impl_decl(checker, env, trait_name, for_type, where_clause, methods, *span),
+        } => check_impl_decl(checker, env, trait_name, for_type, where_clause, methods, *span)
+            .map(|impl_def| Some(ir::Item::Impl(impl_def))),
         // TODO(gtr): modules...
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -396,6 +417,8 @@ fn check_trait_decl(
                 let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
                 method_schemes.insert(m_name.name.clone(), scheme);
             }
+            // TODO(gtr): a default method's body is never checked and gets no IR. the evaluator can't switch to IR
+            // until it does
             TraitItem::DefaultImpl(fn_decl) => {
                 let mut scope: HashMap<String, Type> = HashMap::new();
                 scope.insert(param_name.clone(), param_ty.clone());
@@ -443,7 +466,7 @@ fn check_impl_decl(
     where_clause: &[Constraint],
     methods: &[Spanned<FnDecl>],
     span: Span,
-) -> TypeResult<()> {
+) -> TypeResult<ir::ImplDef> {
     let Some(trait_id) = checker.registry.trait_id(&trait_name.name) else {
         return Err(TypeError::unknown_trait(&trait_name.name, trait_name.span));
     };
@@ -487,6 +510,7 @@ fn check_impl_decl(
     }
 
     let mut provided: HashSet<String> = HashSet::new();
+    let mut method_irs = Vec::with_capacity(methods.len());
     for method in methods {
         let m_name = &method.node.name.name;
         let trait_method_scheme = trait_info
@@ -524,7 +548,7 @@ fn check_impl_decl(
         specialize.insert(trait_info.param, method_head.clone());
         let expected_ty = substitute_type_in(&trait_method_scheme.ty, &specialize);
 
-        let actual_ty = check_impl_method(checker, env, &method.node)?;
+        let (mut clause, actual_ty) = check_impl_method(checker, env, &method.node)?;
         unify::unify_with_subst(&expected_ty, &actual_ty, &mut checker.subst, method.node.name.span).map_err(|_| {
             TypeError::method_signature_mismatch(
                 &trait_name.name,
@@ -544,6 +568,24 @@ fn check_impl_decl(
             try_discharge(checker, &resolved, c_span)?;
         }
 
+        clause.zonk(&checker.subst);
+        // The method was checked against fresh copies of the head's variables; name them as the head does
+        let head_vars = Subst::from_mappings(
+            rename
+                .iter()
+                .filter_map(|(head_var, fresh)| match checker.subst.apply(fresh) {
+                    Type::Var(solved) => Some((solved, Type::Var(*head_var))),
+                    _ => None,
+                })
+                .collect(),
+        );
+        clause.zonk(&head_vars);
+        method_irs.push(ir::Method {
+            name: m_name.as_str().into(),
+            ty: head_vars.apply(&checker.finalize(&actual_ty)),
+            clause,
+            span: method.span,
+        });
         checker.subst = prev_subst;
         checker.constraints = prev_constraints;
         checker.assumed_constraints.truncate(prior_assumed_len);
@@ -565,13 +607,18 @@ fn check_impl_decl(
     let head_vars = method_head_vars(&head);
     let impl_info = ImplInfo {
         trait_id,
-        head,
+        head: head.clone(),
         head_vars,
         where_constraints,
         span,
     };
     checker.registry.register_impl(impl_info);
-    Ok(())
+    Ok(ir::ImplDef {
+        trait_id,
+        head,
+        methods: method_irs,
+        span,
+    })
 }
 
 fn method_head_vars(head: &Type) -> Vec<TypeVar> {
@@ -582,9 +629,10 @@ fn method_head_vars(head: &Type) -> Vec<TypeVar> {
 
 /// Type-check a single impl method body
 ///
-/// Returns its inferred function type
-fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl) -> TypeResult<Type> {
+/// Returns the method's clause and its inferred function type
+fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl) -> TypeResult<(ir::Clause, Type)> {
     let mut param_types = Vec::new();
+    let mut params = Vec::new();
     let mut bindings = Vec::new();
     let mut type_var_scope: HashMap<String, Type> = HashMap::new();
 
@@ -593,19 +641,21 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
             Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?,
             None => checker.fresh_type(),
         };
-        let (_, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
+        let (param_ir, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
         bindings.extend(pattern_bindings);
+        params.push(param_ir);
         param_types.push(ty);
     }
 
     let body_env = env.extend(bindings);
-    let body_ty = match &fn_decl.body {
-        FnBody::Expr(expr) => checker.infer(expr, &body_env)?,
-        FnBody::Guarded(guarded) => {
-            checker.check_condition(&guarded.guard, &body_env)?;
-            checker.infer(&guarded.body, &body_env)?
-        }
+    let (guard, body) = match &fn_decl.body {
+        FnBody::Expr(expr) => (None, checker.infer(expr, &body_env)?),
+        FnBody::Guarded(guarded) => (
+            Some(checker.check_condition(&guarded.guard, &body_env)?),
+            checker.infer(&guarded.body, &body_env)?,
+        ),
     };
+    let body_ty = body.ty.clone();
 
     if let Some(ann) = &fn_decl.return_ty {
         let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
@@ -616,7 +666,7 @@ fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl)
     for p in param_types.into_iter().rev() {
         fn_ty = Type::fun(p, fn_ty);
     }
-    Ok(fn_ty)
+    Ok((ir::Clause { params, guard, body }, fn_ty))
 }
 
 // TODO(gtr): a `seen: HashSet<(String, Type)>` cycle detector would catch circular impls more precisely
@@ -902,12 +952,13 @@ fn handle_import_kind(
 }
 
 /// Type check a function declaration.
-fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv) -> TypeResult<()> {
+fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv) -> TypeResult<ir::FnClause> {
     let fn_name = &fn_decl.name.name;
     let id = checker.value_def(fn_name);
 
     let existing_scheme = env.get(fn_name).cloned();
     let mut param_types = Vec::new();
+    let mut params = Vec::new();
     let mut bindings = Vec::new();
     let mut type_var_scope = HashMap::new();
 
@@ -918,8 +969,9 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
             checker.fresh_type()
         };
 
-        let (_, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
+        let (param_ir, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
         bindings.extend(pattern_bindings);
+        params.push(param_ir);
         param_types.push(ty);
     }
 
@@ -938,14 +990,14 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     ));
     let body_env = env.extend(bindings);
 
-    // Infer body type
-    let body_ty = match &fn_decl.body {
-        FnBody::Expr(expr) => checker.infer(expr, &body_env)?,
-        FnBody::Guarded(guarded) => {
-            checker.check_condition(&guarded.guard, &body_env)?;
-            checker.infer(&guarded.body, &body_env)?
-        }
+    let (guard, body) = match &fn_decl.body {
+        FnBody::Expr(expr) => (None, checker.infer(expr, &body_env)?),
+        FnBody::Guarded(guarded) => (
+            Some(checker.check_condition(&guarded.guard, &body_env)?),
+            checker.infer(&guarded.body, &body_env)?,
+        ),
     };
+    let body_ty = body.ty.clone();
 
     unify::unify_with_subst(&return_ty_placeholder, &body_ty, &mut checker.subst, fn_decl.name.span)?;
 
@@ -987,7 +1039,13 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     };
     env.insert(fn_name.clone(), Target::Def(id), scheme);
 
-    Ok(())
+    // TODO(gtr): each clause is generalised on its own. an earlier clause's types can be more general than the
+    // function ends up, until a function's clauses are checked as one group
+    Ok(ir::FnClause {
+        def: id,
+        clause: ir::Clause { params, guard, body },
+        span: fn_decl.span,
+    })
 }
 
 pub fn type_check_module(
@@ -1005,7 +1063,9 @@ pub fn type_check_module(
         &mut checker.module,
         checker.registry.add_module(Some(module_name.into())),
     );
-    let checked = check_declarations(checker, &program.declarations, &mut module_env, loader);
+    // TODO(gtr): an imported module's IR is dropped here. nothing runs from IR yet, but the evaluator can't switch to
+    // it until the whole program's IR is kept
+    let checked = check_declarations(checker, &program.declarations, &mut module_env, loader).map(drop);
     (checker.names, checker.type_names) = importer_names;
     checker.warnings = importer_warnings;
     checker.module = importer_module;
