@@ -15,7 +15,7 @@ use bindgroups::TypeDecl;
 pub use env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen};
 pub use error::{Provider, TypeError, TypeErrorKind, TypeResult, TypeWarning};
 pub use infer::TypeChecker;
-use infer::{Definition, ModuleNames};
+use infer::{Definition, Expected, ModuleNames};
 use ivy_parse::ModuleLoader;
 use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, ImportKind, TraitItem, TypeBody, Variant};
 use ivy_syntax::hints;
@@ -311,16 +311,8 @@ fn check_decl(
                 None
             };
 
-            let value_ir = checker.infer(value, env)?;
+            let value_ir = checker.check_annotated(value, ty.as_ref(), env)?;
             let value_ty = value_ir.ty.clone();
-            if let Some(ann) = ty {
-                let mut scope = HashMap::new();
-                let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?;
-                // unify(expected, found): annotation is the expected type; value is what we got.
-                // Span points at the value (the wrong thing); enrich with the annotation span.
-                unify::unify_with_subst(&ann_ty, &value_ty, &mut checker.subst, value.span)
-                    .map_err(|e| add_expected_span(e, ann.span))?;
-            }
 
             if let Some(existing) = existing_scheme {
                 let existing_ty = checker.instantiate(&existing, decl.span);
@@ -548,7 +540,11 @@ fn check_impl_decl(
         specialize.insert(trait_info.param, method_head.clone());
         let expected_ty = substitute_type_in(&trait_method_scheme.ty, &specialize);
 
-        let (mut clause, actual_ty) = check_impl_method(checker, env, &method.node)?;
+        let expected = Expected {
+            ty: &expected_ty,
+            because: Some(for_type.span),
+        };
+        let (mut clause, actual_ty) = check_clause(checker, &method.node, Some(expected), None, env)?;
         unify::unify_with_subst(&expected_ty, &actual_ty, &mut checker.subst, method.node.name.span).map_err(|_| {
             TypeError::method_signature_mismatch(
                 &trait_name.name,
@@ -558,6 +554,7 @@ fn check_impl_decl(
                 method.node.name.span,
             )
         })?;
+        checker.resolve_field_obligations()?;
 
         let collected = mem::take(&mut checker.constraints);
         for (c, c_span) in collected {
@@ -627,46 +624,60 @@ fn method_head_vars(head: &Type) -> Vec<TypeVar> {
     vars
 }
 
-/// Type-check a single impl method body
+/// Check one clause against the function type its context knows, if any; `own` names the function itself in its
+/// body
 ///
-/// Returns the method's clause and its inferred function type
-fn check_impl_method(checker: &mut TypeChecker, env: &TypeEnv, fn_decl: &FnDecl) -> TypeResult<(ir::Clause, Type)> {
-    let mut param_types = Vec::new();
-    let mut params = Vec::new();
-    let mut bindings = Vec::new();
-    let mut type_var_scope: HashMap<String, Type> = HashMap::new();
-
-    for param in &fn_decl.params {
-        let ty = match &param.ty {
-            Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?,
-            None => checker.fresh_type(),
-        };
-        let (param_ir, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
-        bindings.extend(pattern_bindings);
-        params.push(param_ir);
-        param_types.push(ty);
+/// Returns the clause and its function type
+fn check_clause(
+    checker: &mut TypeChecker,
+    fn_decl: &FnDecl,
+    expected: Option<Expected>,
+    own: Option<(&str, DefId)>,
+    env: &TypeEnv,
+) -> TypeResult<(ir::Clause, Type)> {
+    let mut scope = HashMap::new();
+    let because = expected.and_then(|expected| expected.because);
+    let expected = expected.map(|expected| expected.ty.clone());
+    let params = checker.check_params(&fn_decl.params, expected, because, &mut scope, env)?;
+    let (return_ty, because) = match &fn_decl.return_ty {
+        Some(ann) => (
+            checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?,
+            Some(ann.span),
+        ),
+        // The context's reason explains the parameters; the result type comes from elsewhere, such as a trait signature
+        None => (params.rest.clone().unwrap_or_else(|| checker.fresh_type()), None),
+    };
+    let mut fn_ty = return_ty.clone();
+    for param_ty in params.types.into_iter().rev() {
+        fn_ty = Type::fun(param_ty, fn_ty);
     }
 
+    let mut bindings = params.bindings;
+    if let Some((name, id)) = own {
+        let binding = Binding {
+            target: Target::Def(id),
+            scheme: Scheme::mono(fn_ty.clone()),
+        };
+        bindings.push((name.to_string(), binding));
+    }
     let body_env = env.extend(bindings);
+    let expected = Expected {
+        ty: &return_ty,
+        because,
+    };
     let (guard, body) = match &fn_decl.body {
-        FnBody::Expr(expr) => (None, checker.infer(expr, &body_env)?),
+        FnBody::Expr(expr) => (None, checker.check(expr, expected, &body_env)?),
         FnBody::Guarded(guarded) => (
             Some(checker.check_condition(&guarded.guard, &body_env)?),
-            checker.infer(&guarded.body, &body_env)?,
+            checker.check(&guarded.body, expected, &body_env)?,
         ),
     };
-    let body_ty = body.ty.clone();
-
-    if let Some(ann) = &fn_decl.return_ty {
-        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
-        unify::unify_with_subst(&ann_ty, &body_ty, &mut checker.subst, fn_decl.span)?;
-    }
-
-    let mut fn_ty = body_ty;
-    for p in param_types.into_iter().rev() {
-        fn_ty = Type::fun(p, fn_ty);
-    }
-    Ok((ir::Clause { params, guard, body }, fn_ty))
+    let clause = ir::Clause {
+        params: params.patterns,
+        guard,
+        body,
+    };
+    Ok((clause, fn_ty))
 }
 
 // TODO(gtr): a `seen: HashSet<(String, Type)>` cycle detector would catch circular impls more precisely
@@ -956,68 +967,13 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     let fn_name = &fn_decl.name.name;
     let id = checker.value_def(fn_name);
 
-    let existing_scheme = env.get(fn_name).cloned();
-    let mut param_types = Vec::new();
-    let mut params = Vec::new();
-    let mut bindings = Vec::new();
-    let mut type_var_scope = HashMap::new();
-
-    for param in &fn_decl.params {
-        let ty = if let Some(ann) = &param.ty {
-            checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?
-        } else {
-            checker.fresh_type()
-        };
-
-        let (param_ir, pattern_bindings) = checker.infer_pattern(&param.pattern, &ty, env)?;
-        bindings.extend(pattern_bindings);
-        params.push(param_ir);
-        param_types.push(ty);
-    }
-
-    let return_ty_placeholder = checker.fresh_type();
-    let mut preliminary_fn_ty = return_ty_placeholder.clone();
-    for param_ty in param_types.iter().rev() {
-        preliminary_fn_ty = Type::fun(param_ty.clone(), preliminary_fn_ty);
-    }
-
-    bindings.push((
-        fn_name.clone(),
-        Binding {
-            target: Target::Def(id),
-            scheme: Scheme::mono(preliminary_fn_ty.clone()),
-        },
-    ));
-    let body_env = env.extend(bindings);
-
-    let (guard, body) = match &fn_decl.body {
-        FnBody::Expr(expr) => (None, checker.infer(expr, &body_env)?),
-        FnBody::Guarded(guarded) => (
-            Some(checker.check_condition(&guarded.guard, &body_env)?),
-            checker.infer(&guarded.body, &body_env)?,
-        ),
-    };
-    let body_ty = body.ty.clone();
-
-    unify::unify_with_subst(&return_ty_placeholder, &body_ty, &mut checker.subst, fn_decl.name.span)?;
-
-    if let Some(ann) = &fn_decl.return_ty {
-        let ann_ty = checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut type_var_scope))?;
-        let body_span = match &fn_decl.body {
-            FnBody::Expr(expr) => expr.span,
-            FnBody::Guarded(guarded) => guarded.body.span,
-        };
-        // unify(expected, found): annotation is expected, body type is found.
-        unify::unify_with_subst(&ann_ty, &body_ty, &mut checker.subst, body_span)
-            .map_err(|e| add_expected_span(e, ann.span))?;
-    }
-
-    let mut fn_ty = body_ty;
-    for param_ty in param_types.into_iter().rev() {
-        fn_ty = Type::fun(param_ty, fn_ty);
-    }
-    if let Some(existing) = existing_scheme {
-        let existing_ty = checker.instantiate(&existing, fn_decl.name.span);
+    let existing_ty = env
+        .get(fn_name)
+        .cloned()
+        .map(|existing| checker.instantiate(&existing, fn_decl.name.span));
+    let expected = existing_ty.as_ref().map(Expected::of);
+    let (clause, fn_ty) = check_clause(checker, fn_decl, expected, Some((fn_name, id)), env)?;
+    if let Some(existing_ty) = existing_ty {
         unify::unify_with_subst(&fn_ty, &existing_ty, &mut checker.subst, fn_decl.name.span)?;
     }
 
@@ -1043,7 +999,7 @@ fn check_fn_decl(checker: &mut TypeChecker, fn_decl: &FnDecl, env: &mut TypeEnv)
     // function ends up, until a function's clauses are checked as one group
     Ok(ir::FnClause {
         def: id,
-        clause: ir::Clause { params, guard, body },
+        clause,
         span: fn_decl.span,
     })
 }

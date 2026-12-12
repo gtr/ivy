@@ -219,6 +219,22 @@ pub enum TypeError {
         span: Span,
     },
 
+    #[error("tuple {ty} has no element {index}")]
+    #[diagnostic(code(ivy::types::tuple_index_out_of_range))]
+    TupleIndexOutOfRange {
+        ty: Type,
+        index: i64,
+        #[label("out of range")]
+        span: Span,
+    },
+
+    #[error("a tuple index must be a number written out, such as `pair[0]`")]
+    #[diagnostic(code(ivy::types::tuple_index_not_literal))]
+    TupleIndexNotLiteral {
+        #[label("not a number literal")]
+        span: Span,
+    },
+
     #[error("pattern doesn't match type {ty}")]
     #[diagnostic(code(ivy::types::pattern_mismatch))]
     PatternMismatch {
@@ -459,6 +475,8 @@ impl TypeError {
             | TypeError::ConstructorModuleClash { span, .. }
             | TypeError::UndefinedModuleMember { span, .. }
             | TypeError::NotIndexable { span, .. }
+            | TypeError::TupleIndexOutOfRange { span, .. }
+            | TypeError::TupleIndexNotLiteral { span }
             | TypeError::PatternMismatch { span, .. }
             | TypeError::OrPatternBindingMismatch { span, .. }
             | TypeError::NonExhaustive { span, .. }
@@ -676,6 +694,14 @@ impl TypeError {
     pub fn not_indexable(ty: &Type, span: Span) -> TypeError {
         TypeError::NotIndexable {
             ty: ty.normalize(),
+            span,
+        }
+    }
+
+    pub fn tuple_index_out_of_range(ty: &Type, index: i64, span: Span) -> TypeError {
+        TypeError::TupleIndexOutOfRange {
+            ty: ty.normalize(),
+            index,
             span,
         }
     }

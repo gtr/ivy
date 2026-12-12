@@ -1057,6 +1057,23 @@ mod tests {
     }
 
     #[test]
+    fn impl_method_parameters_take_the_head_type() {
+        let source = "type Point = { x: Int, y: Int };\n\
+                      trait Area<a> { fn area(shape: a): Int; }\n\
+                      impl Area for Point { fn area(point) => point.x * point.y; }\n\
+                      let size = area(Point { x = 2, y = 3 });";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "impl Area for Point",
+                "  fn area: Point -> Int",
+                "    (point#0: Point) => point#0.x * point#0.y",
+                "let size: Int = Area.area(Point { x = 2, y = 3 })",
+            ]
+        );
+    }
+
+    #[test]
     fn top_level_lets_and_lambda_patterns() {
         let source = "let (first, second) = (1, \"one\");\n\
                       let mut total = 0;\n\
