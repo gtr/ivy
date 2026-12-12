@@ -215,8 +215,8 @@ impl Type {
         }
     }
 
-    fn qualify(&self, clashing: &HashSet<&str>) -> Type {
-        let qualify = |ty: &Type| ty.qualify(clashing);
+    pub(crate) fn qualify(&self, qualified: &impl Fn(&TypeRef) -> bool) -> Type {
+        let qualify = |ty: &Type| ty.qualify(qualified);
         match self {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {
                 self.clone()
@@ -226,7 +226,7 @@ impl Type {
             Type::List(elem) => Type::list(qualify(elem)),
             Type::Named(r, args) => {
                 let r = match &r.module {
-                    Some(module) if clashing.contains(&*r.name) => TypeRef {
+                    Some(module) if qualified(r) => TypeRef {
                         id: r.id,
                         name: format!("{module}.{}", r.name).into(),
                         module: None,
@@ -251,7 +251,8 @@ impl Type {
         if clashing.is_empty() {
             return (a, b);
         }
-        (a.qualify(&clashing), b.qualify(&clashing))
+        let qualified = |r: &TypeRef| clashing.contains(&*r.name);
+        (a.qualify(&qualified), b.qualify(&qualified))
     }
 
     pub fn normalize(&self) -> Type {

@@ -1,5 +1,6 @@
-use crate::env::{LocalId, Target};
-use crate::registry::{CtorId, DefId, TraitId, TypeId, TypeRegistry};
+use crate::env::{LocalId, Target, TypeEnv};
+use crate::infer::TypeChecker;
+use crate::registry::{CtorId, DefId, ModuleId, TraitId, TypeId, TypeRegistry};
 use crate::subst::Subst;
 use crate::types::{Scheme, Type, TypeRef, TypeVar};
 use ivy_utils::{BinOp, Literal, Span, UnaryOp};
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-/// One checked input: a file, a module or a REPL entry, its items in source order
+/// One checked input: a file, a module or a REPL entry; its items in source order
 #[derive(Debug, Clone)]
 pub struct Module {
     pub items: Vec<Item>,
@@ -15,7 +16,6 @@ pub struct Module {
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    /// One `fn` clause; the clauses of a function share its `DefId`
     Fn(FnClause),
     Let(LetDef),
     Impl(ImplDef),
@@ -46,7 +46,6 @@ pub struct LetDef {
 #[derive(Debug, Clone)]
 pub enum LetBinder {
     Def(DefId, Scheme),
-    /// A top-level expression is a `let _`
     Pattern(Pattern),
 }
 
@@ -107,7 +106,6 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<Arm>,
     },
-    /// A `let` outside a `do` is a one-statement block: its names reach nothing
     Do(Vec<Stmt>),
     Assign {
         target: Box<Expr>,
@@ -151,7 +149,7 @@ pub enum Stmt {
 }
 
 impl Module {
-    /// Replace each type with what the substitution solved it to
+    /// Zonk: walk the finished IR and replace each type with what the substitution solved it to
     pub fn zonk(&mut self, subst: &Subst) {
         for item in &mut self.items {
             match item {
@@ -172,7 +170,6 @@ impl Module {
                     }
                     value.zonk(subst);
                 }
-                // An impl's methods are zonked while it is checked, before its substitution is thrown away
                 Item::Impl(_) => {}
             }
         }
@@ -192,7 +189,6 @@ impl Clause {
 }
 
 impl Expr {
-    /// Call `visit_expr` on this expression and each expression inside it, and `visit_pattern` on each pattern
     pub fn visit_mut(&mut self, visit_expr: &mut impl FnMut(&mut Expr), visit_pattern: &mut impl FnMut(&mut Pattern)) {
         visit_expr(self);
         let Expr { kind, ty: _, span: _ } = self;
@@ -253,7 +249,6 @@ impl Expr {
         }
     }
 
-    /// Replace each type with what the substitution solved it to
     pub fn zonk(&mut self, subst: &Subst) {
         self.visit_mut(&mut |expr| expr.ty = subst.apply(&expr.ty), &mut |pattern| {
             pattern.ty = subst.apply(&pattern.ty);
@@ -294,7 +289,6 @@ pub enum PatternKind {
 }
 
 impl Pattern {
-    /// Call `visit` on this pattern, then on each pattern inside it
     pub fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Pattern)) {
         visit(self);
         match &mut self.kind {
@@ -320,31 +314,38 @@ impl Pattern {
         }
     }
 
-    /// Replace each type with what the substitution solved it to
     pub fn zonk(&mut self, subst: &Subst) {
         self.visit_mut(&mut |pattern| pattern.ty = subst.apply(&pattern.ty));
     }
 }
 
-/// Prints IR as text: types appear only on bindings, locals print as `name#n` and type variables as `a`, `b`,
-/// numbered afresh for each printer. Constructors and types of another module print as `Module.Name`
+/// Prints IR as text. Types appear only on definitions, parameters and bindings, and each item numbers its locals
+/// (`name#n`) and type variables afresh.
+///
+/// Definitions, constructors and types of a module other than the user's own and the prelude print as `Module.name`
 #[derive(Debug)]
 pub struct Printer<'r> {
     registry: &'r TypeRegistry,
+    prelude: Option<ModuleId>,
     out: String,
+    numbering: Numbering,
+}
+
+/// How the item being printed numbers its locals and type variables
+#[derive(Debug, Default)]
+struct Numbering {
     locals: HashMap<LocalId, usize>,
     vars: HashMap<TypeVar, TypeVar>,
     next_var: u32,
 }
 
 impl<'r> Printer<'r> {
-    pub fn new(registry: &'r TypeRegistry) -> Self {
+    pub fn new(checker: &'r TypeChecker) -> Self {
         Printer {
-            registry,
+            registry: &checker.registry,
+            prelude: checker.prelude_module,
             out: String::new(),
-            locals: HashMap::new(),
-            vars: HashMap::new(),
-            next_var: 0,
+            numbering: Numbering::default(),
         }
     }
 
@@ -352,7 +353,300 @@ impl<'r> Printer<'r> {
         self.out
     }
 
-    pub fn params(&mut self, params: &[Pattern]) {
+    pub fn module(&mut self, module: &Module, env: &TypeEnv) {
+        let schemes: HashMap<DefId, &Scheme> = env
+            .binding_names()
+            .filter_map(|name| env.binding(name))
+            .filter_map(|binding| match binding.target {
+                Target::Def(def) => Some((def, &binding.scheme)),
+                _ => None,
+            })
+            .collect();
+        for item in &module.items {
+            self.numbering = Numbering::default();
+            self.item(item, &schemes);
+            self.out.push('\n');
+        }
+    }
+
+    fn item(&mut self, item: &Item, schemes: &HashMap<DefId, &Scheme>) {
+        match item {
+            Item::Fn(FnClause { def, clause, span: _ }) => {
+                self.out.push_str("fn ");
+                self.definition(*def);
+                self.out.push_str(": ");
+                match schemes.get(def) {
+                    Some(scheme) => self.scheme(scheme),
+                    None => self.out.push('?'),
+                }
+                self.newline(1);
+                self.clause(clause, 1);
+            }
+            Item::Let(LetDef {
+                binder,
+                is_mut,
+                value,
+                span: _,
+            }) => {
+                let keyword = if *is_mut { "let mut " } else { "let " };
+                match binder {
+                    LetBinder::Def(def, scheme) => {
+                        self.out.push_str(keyword);
+                        self.definition(*def);
+                        self.out.push_str(": ");
+                        self.scheme(scheme);
+                        self.out.push_str(" = ");
+                    }
+                    LetBinder::Pattern(Pattern {
+                        kind: PatternKind::Wildcard,
+                        ty: _,
+                        span: _,
+                    }) => {}
+                    LetBinder::Pattern(pattern) => {
+                        self.out.push_str(keyword);
+                        self.pattern(pattern);
+                        self.out.push_str(" = ");
+                    }
+                }
+                self.expr(value, 0);
+            }
+            Item::Impl(ImplDef {
+                trait_id,
+                head,
+                methods,
+                span: _,
+            }) => {
+                _ = write!(self.out, "impl {} for ", self.registry.trait_info(*trait_id).name);
+                self.ty(head);
+                for Method {
+                    name,
+                    ty,
+                    clause,
+                    span: _,
+                } in methods
+                {
+                    self.newline(1);
+                    _ = write!(self.out, "fn {name}: ");
+                    self.ty(ty);
+                    self.newline(2);
+                    self.clause(clause, 2);
+                }
+            }
+        }
+    }
+
+    fn clause(&mut self, clause: &Clause, indent: usize) {
+        let Clause { params, guard, body } = clause;
+        self.params(params);
+        if let Some(guard) = guard {
+            self.out.push_str(" if ");
+            self.expr(guard, indent);
+        }
+        self.out.push_str(" => ");
+        self.expr(body, indent);
+    }
+
+    fn expr(&mut self, expr: &Expr, indent: usize) {
+        let Expr { kind, ty: _, span: _ } = expr;
+        match kind {
+            ExprKind::Lit(literal) => self.literal(literal),
+            ExprKind::Var { target, name } => match target {
+                Target::Local(local) => self.local(*local, name),
+                Target::Def(def) => self.definition(*def),
+                Target::Ctor(ctor) => self.constructor(*ctor),
+                Target::Method(trait_id, method) => {
+                    _ = write!(self.out, "{}.{method}", self.registry.trait_info(*trait_id).name);
+                }
+                Target::Builtin(builtin) => self.out.push_str(builtin.name()),
+            },
+            ExprKind::Unary { op, operand } => {
+                self.out.push_str(match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "not ",
+                });
+                self.atom(operand, indent);
+            }
+            ExprKind::Binary {
+                op: BinOp::Cons,
+                left,
+                right,
+            } => {
+                self.out.push('[');
+                self.expr(left, indent);
+                self.out.push_str(", ..");
+                self.expr(right, indent);
+                self.out.push(']');
+            }
+            ExprKind::Binary { op, left, right } => {
+                self.atom(left, indent);
+                _ = write!(self.out, " {op} ");
+                self.atom(right, indent);
+            }
+            ExprKind::Call { callee, args } => {
+                self.atom(callee, indent);
+                self.out.push('(');
+                self.exprs(args, indent);
+                self.out.push(')');
+            }
+            ExprKind::Lambda { params, body } => {
+                self.out.push_str("fn ");
+                self.params(params);
+                self.out.push_str(" => ");
+                self.expr(body, indent);
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.out.push_str("if ");
+                self.expr(condition, indent);
+                self.out.push_str(" then ");
+                self.expr(then_branch, indent);
+                self.out.push_str(" else ");
+                self.expr(else_branch, indent);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.expr(scrutinee, indent);
+                self.out.push_str(" with");
+                for Arm { pattern, guard, body } in arms {
+                    self.newline(indent + 1);
+                    self.out.push_str("| ");
+                    self.pattern(pattern);
+                    if let Some(guard) = guard {
+                        self.out.push_str(" if ");
+                        self.expr(guard, indent + 1);
+                    }
+                    self.out.push_str(" => ");
+                    self.expr(body, indent + 1);
+                }
+                self.newline(indent);
+                self.out.push_str("end");
+            }
+            ExprKind::Do(stmts) => {
+                self.out.push_str("do {");
+                for (i, stmt) in stmts.iter().enumerate() {
+                    self.newline(indent + 1);
+                    match stmt {
+                        Stmt::Let { pattern, is_mut, value } => {
+                            self.out.push_str(if *is_mut { "let mut " } else { "let " });
+                            self.pattern(pattern);
+                            self.out.push_str(" = ");
+                            self.expr(value, indent + 1);
+                        }
+                        Stmt::Expr(expr) => self.expr(expr, indent + 1),
+                    }
+                    if i + 1 < stmts.len() {
+                        self.out.push(';');
+                    }
+                }
+                self.newline(indent);
+                self.out.push('}');
+            }
+            ExprKind::Assign { target, value } => {
+                self.expr(target, indent);
+                self.out.push_str(" = ");
+                self.expr(value, indent);
+            }
+            ExprKind::Tuple(elements) => {
+                self.out.push('(');
+                self.exprs(elements, indent);
+                self.out.push(')');
+            }
+            ExprKind::List(elements) => {
+                self.out.push('[');
+                self.exprs(elements, indent);
+                self.out.push(']');
+            }
+            ExprKind::Record { type_id, fields } => {
+                let record = self.registry.type_def(*type_id);
+                self.qualified(record.module, &record.name);
+                self.out.push_str(" { ");
+                self.fields(fields, indent);
+                self.out.push_str(" }");
+            }
+            ExprKind::RecordUpdate { base, fields } => {
+                self.out.push_str("{ ");
+                self.expr(base, indent);
+                self.out.push_str(" | ");
+                self.fields(fields, indent);
+                self.out.push_str(" }");
+            }
+            ExprKind::Field { object, field } => {
+                self.atom(object, indent);
+                _ = write!(self.out, ".{field}");
+            }
+            ExprKind::Index { object, index } => {
+                self.atom(object, indent);
+                self.out.push('[');
+                self.expr(index, indent);
+                self.out.push(']');
+            }
+        }
+    }
+
+    fn atom(&mut self, expr: &Expr, indent: usize) {
+        let unit = match &expr.kind {
+            ExprKind::Lit(_)
+            | ExprKind::Var { target: _, name: _ }
+            | ExprKind::Call { callee: _, args: _ }
+            | ExprKind::Tuple(_)
+            | ExprKind::List(_)
+            | ExprKind::Record { type_id: _, fields: _ }
+            | ExprKind::RecordUpdate { base: _, fields: _ }
+            | ExprKind::Field { object: _, field: _ }
+            | ExprKind::Index { object: _, index: _ }
+            | ExprKind::Do(_)
+            | ExprKind::Binary {
+                op: BinOp::Cons,
+                left: _,
+                right: _,
+            } => true,
+            ExprKind::Unary { op: _, operand: _ }
+            | ExprKind::Binary {
+                op: _,
+                left: _,
+                right: _,
+            }
+            | ExprKind::Lambda { params: _, body: _ }
+            | ExprKind::If {
+                condition: _,
+                then_branch: _,
+                else_branch: _,
+            }
+            | ExprKind::Match { scrutinee: _, arms: _ }
+            | ExprKind::Assign { target: _, value: _ } => false,
+        };
+        if !unit {
+            self.out.push('(');
+        }
+        self.expr(expr, indent);
+        if !unit {
+            self.out.push(')');
+        }
+    }
+
+    fn exprs(&mut self, exprs: &[Expr], indent: usize) {
+        for (i, expr) in exprs.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.expr(expr, indent);
+        }
+    }
+
+    fn fields(&mut self, fields: &[(Arc<str>, Expr)], indent: usize) {
+        for (i, (field, value)) in fields.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            _ = write!(self.out, "{field} = ");
+            self.expr(value, indent);
+        }
+    }
+
+    fn params(&mut self, params: &[Pattern]) {
         self.out.push('(');
         self.patterns(params);
         self.out.push(')');
@@ -368,19 +662,17 @@ impl<'r> Printer<'r> {
     }
 
     fn pattern(&mut self, pattern: &Pattern) {
-        match &pattern.kind {
+        let Pattern { kind, ty, span: _ } = pattern;
+        match kind {
             PatternKind::Wildcard => self.out.push('_'),
-            PatternKind::Lit(Literal::Float(number)) => _ = write!(self.out, "{number:?}"),
-            PatternKind::Lit(literal) => _ = write!(self.out, "{literal}"),
+            PatternKind::Lit(literal) => self.literal(literal),
             PatternKind::Bind { local, name } => {
-                let next = self.locals.len();
-                let number = *self.locals.entry(*local).or_insert(next);
-                let ty = pattern.ty.normalize_with_mapping(&mut self.vars, &mut self.next_var);
-                _ = write!(self.out, "{name}#{number}: {ty}");
+                self.local(*local, name);
+                self.out.push_str(": ");
+                self.ty(ty);
             }
             PatternKind::Ctor { ctor, args } => {
-                let ctor = self.registry.constructor(*ctor);
-                self.qualified(&self.registry.type_ref(ctor.owner), &ctor.name);
+                self.constructor(*ctor);
                 if !args.is_empty() {
                     self.params(args);
                 }
@@ -407,8 +699,8 @@ impl<'r> Printer<'r> {
                 self.out.push(']');
             }
             PatternKind::Record { type_id, fields } => {
-                let record = self.registry.type_ref(*type_id);
-                self.qualified(&record, &record.name);
+                let record = self.registry.type_def(*type_id);
+                self.qualified(record.module, &record.name);
                 self.out.push_str(" { ");
                 for (i, (field, pattern)) in fields.iter().enumerate() {
                     if i > 0 {
@@ -427,27 +719,107 @@ impl<'r> Printer<'r> {
         }
     }
 
-    /// `name`, qualified when `owner` belongs to another module
-    fn qualified(&mut self, owner: &TypeRef, name: &str) {
-        match &owner.module {
-            Some(module) => _ = write!(self.out, "{module}.{name}"),
+    /// Floats, strings and chars print as Rust writes them: `1.0`, not `1` and with escapes
+    fn literal(&mut self, literal: &Literal) {
+        match literal {
+            Literal::Float(number) => _ = write!(self.out, "{number:?}"),
+            Literal::String(text) => _ = write!(self.out, "{text:?}"),
+            Literal::Char(character) => _ = write!(self.out, "{character:?}"),
+            Literal::Int(_) | Literal::Bool(_) | Literal::Unit => _ = write!(self.out, "{literal}"),
+        }
+    }
+
+    fn scheme(&mut self, scheme: &Scheme) {
+        let Scheme { vars, constraints, ty } = scheme;
+        let ty = ty.normalize_with_mapping(&mut self.numbering.vars, &mut self.numbering.next_var);
+        let mut quantified: Vec<TypeVar> = vars
+            .iter()
+            .filter_map(|var| self.numbering.vars.get(var))
+            .copied()
+            .collect();
+        quantified.sort_by_key(|var| var.0);
+        if !quantified.is_empty() {
+            self.out.push_str("forall");
+            for var in quantified {
+                _ = write!(self.out, " {var}");
+            }
+            self.out.push_str(". ");
+        }
+        for (i, constraint) in constraints.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            _ = write!(self.out, "{}<", constraint.trait_name);
+            for (i, arg) in constraint.type_args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.ty(arg);
+            }
+            self.out.push('>');
+        }
+        if !constraints.is_empty() {
+            self.out.push_str(" => ");
+        }
+        let ty = ty.qualify(&|r: &TypeRef| self.foreign(self.registry.type_def(r.id).module).is_some());
+        _ = write!(self.out, "{ty}");
+    }
+
+    fn ty(&mut self, ty: &Type) {
+        let ty = ty.normalize_with_mapping(&mut self.numbering.vars, &mut self.numbering.next_var);
+        let ty = ty.qualify(&|r: &TypeRef| self.foreign(self.registry.type_def(r.id).module).is_some());
+        _ = write!(self.out, "{ty}");
+    }
+
+    fn local(&mut self, local: LocalId, name: &str) {
+        let next = self.numbering.locals.len();
+        let number = *self.numbering.locals.entry(local).or_insert(next);
+        _ = write!(self.out, "{name}#{number}");
+    }
+
+    fn definition(&mut self, def: DefId) {
+        let def = self.registry.def(def);
+        self.qualified(def.module, &def.name);
+    }
+
+    fn constructor(&mut self, ctor: CtorId) {
+        let ctor = self.registry.constructor(ctor);
+        self.qualified(self.registry.type_def(ctor.owner).module, &ctor.name);
+    }
+
+    /// `name`, qualified when `module` is neither the user's own nor the prelude
+    fn qualified(&mut self, module: ModuleId, name: &str) {
+        match self.foreign(module) {
+            Some(module_name) => _ = write!(self.out, "{module_name}.{name}"),
             None => self.out.push_str(name),
         }
+    }
+
+    /// The name of `module` when it is neither the user's own nor the prelude
+    fn foreign(&self, module: ModuleId) -> Option<&'r Arc<str>> {
+        let registry: &'r TypeRegistry = self.registry;
+        registry.module_name(module).filter(|_| Some(module) != self.prelude)
+    }
+
+    fn newline(&mut self, indent: usize) {
+        self.out.push('\n');
+        self.out.push_str(&"  ".repeat(indent));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ExprKind, Item, Module, PatternKind, Printer};
-    use crate::{check_program_with_env, type_check_module, Target, Type, TypeChecker, TypeEnv};
-    use ivy_syntax::decl::Decl;
-    use ivy_syntax::Program;
+    use super::{ExprKind, Item, Module, Printer};
+    use crate::{check_prelude, check_program_with_env, type_check_module, Target, TypeChecker, TypeEnv};
 
-    /// Check `source` in a program that can import each of `modules` (name and source)
-    fn checked(modules: &[(&str, &str)], source: &str) -> (TypeChecker, TypeEnv, Program, Module) {
+    fn checked(prelude: &str, modules: &[(&str, &str)], source: &str) -> (TypeChecker, TypeEnv, Module) {
         let mut checker = TypeChecker::new();
         let mut env = TypeEnv::with_builtins();
         let mut loader = ivy_parse::ModuleLoader::new(vec![]);
+        if !prelude.is_empty() {
+            let prelude = ivy_parse::parse(prelude).expect("prelude parse failed");
+            check_prelude(&prelude, &mut checker, &mut env, &mut loader).expect("prelude type check failed");
+        }
         for (name, module_source) in modules {
             let module = ivy_parse::parse(module_source).expect("module parse failed");
             let exports =
@@ -456,44 +828,29 @@ mod tests {
         }
         let program = ivy_parse::parse(source).expect("parse failed");
         let module = check_program_with_env(&program, &mut checker, &mut env, &mut loader).expect("type check failed");
-        (checker, env, program, module)
+        (checker, env, module)
     }
 
-    /// The IR of the last function's parameters, each checked against a fresh type
-    fn params_ir(modules: &[(&str, &str)], source: &str) -> String {
-        let (mut checker, env, program, _) = checked(modules, source);
-        let Some(Decl::Fn(function)) = program.declarations.last().map(|decl| &decl.node) else {
-            panic!("the program doesn't end with a function");
-        };
-        let mut params = Vec::new();
-        for param in &function.params {
-            let ty = checker.fresh_type();
-            let (pattern, _) = checker
-                .infer_pattern(&param.pattern, &ty, &env)
-                .expect("pattern check failed");
-            params.push(pattern);
-        }
-        for pattern in &mut params {
-            pattern.zonk(&checker.subst);
-        }
-        let mut printer = Printer::new(&checker.registry);
-        printer.params(&params);
-        printer.finish()
+    fn printed(prelude: &str, modules: &[(&str, &str)], source: &str) -> Vec<String> {
+        let (checker, env, module) = checked(prelude, modules, source);
+        let mut printer = Printer::new(&checker);
+        printer.module(&module, &env);
+        printer.finish().lines().map(String::from).collect()
     }
 
     #[test]
     fn or_pattern_sides_share_locals_by_name() {
         let source = "type Shape = Rectangle(Int, Int) | Circle(Int) | Square(Int);\n\
-                      fn swapped(Rectangle(first, second) | Rectangle(second, first)) => first;";
-        similar_asserts::assert_eq!(
-            params_ir(&[], source),
-            "(Rectangle(first#0: Int, second#1: Int) | Rectangle(second#1: Int, first#0: Int))"
-        );
-        let source = "type Shape = Rectangle(Int, Int) | Circle(Int) | Square(Int);\n\
+                      fn swapped(Rectangle(first, second) | Rectangle(second, first)) => first;\n\
                       fn sideLength(Rectangle(side, _) | (Circle(side) | Square(side))) => side;";
         similar_asserts::assert_eq!(
-            params_ir(&[], source),
-            "(Rectangle(side#0: Int, _) | Circle(side#0: Int) | Square(side#0: Int))"
+            printed("", &[], source),
+            [
+                "fn swapped: Shape -> Int",
+                "  (Rectangle(first#0: Int, second#1: Int) | Rectangle(second#1: Int, first#0: Int)) => first#0",
+                "fn sideLength: Shape -> Int",
+                "  (Rectangle(side#0: Int, _) | Circle(side#0: Int) | Square(side#0: Int)) => side#0",
+            ]
         );
     }
 
@@ -501,17 +858,26 @@ mod tests {
     fn tuple_list_and_literal_patterns() {
         let source = "fn describe((count, label), [first, second], _, 0, 1.0) => label;";
         similar_asserts::assert_eq!(
-            params_ir(&[], source),
-            "((count#0: a, label#1: b), [first#2: c, second#3: c], _, 0, 1.0)"
+            printed("", &[], source),
+            [
+                "fn describe: forall a b c d. (a, b) -> [c] -> d -> Int -> Float -> b",
+                "  ((count#0: a, label#1: b), [first#2: c, second#3: c], _, 0, 1.0) => label#1",
+            ]
         );
     }
 
     #[test]
     fn list_rest_patterns_print_as_one_list() {
-        let source = "fn afterSecond([first, second, ..rest]) => rest;";
-        similar_asserts::assert_eq!(params_ir(&[], source), "([first#0: a, second#1: a, ..rest#2: [a]])");
-        let source = "fn isLong([_, _, ..]) => True;";
-        similar_asserts::assert_eq!(params_ir(&[], source), "([_, _, ..])");
+        let source = "fn afterSecond([first, second, ..rest]) => rest;\nfn isLong([_, _, ..]) => True;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn afterSecond: forall a. [a] -> [a]",
+                "  ([first#0: a, second#1: a, ..rest#2: [a]]) => rest#2",
+                "fn isLong: forall a. [a] -> Bool",
+                "  ([_, _, ..]) => True",
+            ]
+        );
     }
 
     #[test]
@@ -519,27 +885,224 @@ mod tests {
         let source = "type Point = { x: Int, y: Float };\n\
                       fn horizontal(Point { x, y = vertical }) => x;";
         similar_asserts::assert_eq!(
-            params_ir(&[], source),
-            "(Point { x = x#0: Int, y = vertical#1: Float })"
+            printed("", &[], source),
+            [
+                "fn horizontal: Point -> Int",
+                "  (Point { x = x#0: Int, y = vertical#1: Float }) => x#0",
+            ]
         );
     }
 
     #[test]
-    fn constructor_patterns_take_the_constructor_argument_types() {
-        let source = "type Box<a> = Full(a) | Empty;\n\
-                      fn unwrapTwice(Full(Full(value)), Empty) => value;";
-        similar_asserts::assert_eq!(params_ir(&[], source), "(Full(Full(value#0: a)), Empty)");
+    fn another_module_names_its_definitions_qualified() {
+        let geometry = "module Geometry;\n\
+                        pub type Shape = Circle(Int) | Dot;\n\
+                        pub type Point = { x: Int, y: Int };\n\
+                        pub fn unit(): Int => 1;";
+        let source = "type Shape = Circle(Int) | Dot;\n\
+                      import Geometry;\n\
+                      import Geometry as Geo;\n\
+                      fn compare(Geometry.Circle(radius), Circle(size)) => radius + size + Geo.unit();\n\
+                      fn origin(Geometry.Point { x, y = _ }) => Geometry.Point { x = x, y = 0 };";
+        similar_asserts::assert_eq!(
+            printed("", &[("Geometry", geometry)], source),
+            [
+                "fn compare: Geometry.Shape -> Shape -> Int",
+                "  (Geometry.Circle(radius#0: Int), Circle(size#1: Int)) => (radius#0 + size#1) + Geometry.unit()",
+                "fn origin: Geometry.Point -> Geometry.Point",
+                "  (Geometry.Point { x = x#0: Int, y = _ }) => Geometry.Point { x = x#0, y = 0 }",
+            ]
+        );
     }
 
     #[test]
-    fn another_module_names_its_constructors_and_records_qualified() {
-        let geometry = "module Geometry;\npub type Shape = Circle(Int) | Dot;\npub type Point = { x: Int, y: Int };";
-        let source = "type Shape = Circle(Int) | Dot;\n\
-                      import Geometry;\n\
-                      fn compare(Geometry.Circle(radius), Circle(size), Geometry.Point { x, y = _ }) => radius;";
+    fn the_prelude_prints_bare_next_to_another_module() {
+        let prelude = "module Prelude;\n\
+                       type Option<a> = None | Some(a);\n\
+                       fn orElse(fallback, None) => fallback;\n\
+                       fn orElse(_, Some(value)) => value;";
+        let geometry = "module Geometry;\npub type Point = { x: Int, y: Int };\npub fn unit(): Int => 1;";
+        let source = "import Geometry;\n\
+                      fn pick(maybe: Option<Geometry.Point>) => orElse(Geometry.Point { x = Geometry.unit(), y = 0 }, maybe);\n\
+                      fn wrap(point: Geometry.Point) => Some(point);";
         similar_asserts::assert_eq!(
-            params_ir(&[("Geometry", geometry)], source),
-            "(Geometry.Circle(radius#0: Int), Circle(size#1: Int), Geometry.Point { x = x#2: Int, y = _ })"
+            printed(prelude, &[("Geometry", geometry)], source),
+            [
+                "fn pick: Option<Geometry.Point> -> Geometry.Point",
+                "  (maybe#0: Option<Geometry.Point>) => orElse(Geometry.Point { x = Geometry.unit(), y = 0 }, maybe#0)",
+                "fn wrap: Geometry.Point -> Option<Geometry.Point>",
+                "  (point#0: Geometry.Point) => Some(point#0)",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_expression_form() {
+        let source = "type Point = { x: Int, y: Int };\n\
+                      type Shape = Circle(Int) | Dot;\n\
+                      fn shapes(point: Point, flag) => do {\n\
+                        let mut count = 0;\n\
+                        count = count + 1;\n\
+                        let moved = { point | x = -point.x };\n\
+                        let label = if flag and not (count == 1) then \"many\" else \"one\" ++ \"!\";\n\
+                        let sizes = [count, ..[moved.y, 2]];\n\
+                        let first = sizes[0];\n\
+                        let addOne = fn (number) => number + 1;\n\
+                        if flag then let ignored = 5 else ();\n\
+                        match Circle(first) with\n\
+                          | Circle(radius) if radius > 0 => (addOne(radius), label, 1.5)\n\
+                          | _ => (Point { x = 1, y = 2 }.x, \"none\", 0.0)\n\
+                        end\n\
+                      };";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn shapes: Point -> Bool -> (Int, String, Float)",
+                "  (point#0: Point, flag#1: Bool) => do {",
+                "    let mut count#2: Int = 0;",
+                "    count#2 = count#2 + 1;",
+                "    let moved#3: Point = { point#0 | x = -point#0.x };",
+                "    let label#4: String = if flag#1 and (not (count#2 == 1)) then \"many\" else \"one\" ++ \"!\";",
+                "    let sizes#5: [Int] = [count#2, ..[moved#3.y, 2]];",
+                "    let first#6: Int = sizes#5[0];",
+                "    let addOne#7: Int -> Int = fn (number#8: Int) => number#8 + 1;",
+                "    if flag#1 then do {",
+                "      let ignored#9: Int = 5",
+                "    } else ();",
+                "    match Circle(first#6) with",
+                "      | Circle(radius#10: Int) if radius#10 > 0 => (addOne#7(radius#10), label#4, 1.5)",
+                "      | _ => (Point { x = 1, y = 2 }.x, \"none\", 0.0)",
+                "    end",
+                "  }",
+            ]
+        );
+    }
+
+    #[test]
+    fn parentheses_and_escapes_keep_the_structure() {
+        let source = "fn grouping(flag, numbers: [Int], others) => do {\n\
+                        let grouped = (if flag then 1 else 2) + 3;\n\
+                        let ungrouped = if flag then 1 else 2 + 3;\n\
+                        let picked = (numbers ++ others)[0] + numbers[0];\n\
+                        let applied = (fn (value) => value)(grouped);\n\
+                        let joined = [ungrouped, ..[picked]] ++ [applied];\n\
+                        (joined, \"say \\\"hi\\\"\\nbye\", '\\n')\n\
+                      };";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn grouping: Bool -> [Int] -> [Int] -> ([Int], String, Char)",
+                "  (flag#0: Bool, numbers#1: [Int], others#2: [Int]) => do {",
+                "    let grouped#3: Int = (if flag#0 then 1 else 2) + 3;",
+                "    let ungrouped#4: Int = if flag#0 then 1 else 2 + 3;",
+                "    let picked#5: Int = (numbers#1 ++ others#2)[0] + numbers#1[0];",
+                "    let applied#6: Int = (fn (value#7: Int) => value#7)(grouped#3);",
+                "    let joined#8: [Int] = [ungrouped#4, ..[picked#5]] ++ [applied#6];",
+                "    (joined#8, \"say \\\"hi\\\"\\nbye\", '\\n')",
+                "  }",
+            ]
+        );
+    }
+
+    #[test]
+    fn clauses_print_their_guards_and_recursive_calls() {
+        let source = "fn factorial(0) => 1;\n\
+                      fn factorial(number) if number > 0 => number * factorial(number - 1);\n\
+                      fn factorial(_) => 0;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn factorial: Int -> Int",
+                "  (0) => 1",
+                "fn factorial: Int -> Int",
+                "  (number#0: Int) if number#0 > 0 => number#0 * factorial(number#0 - 1)",
+                "fn factorial: Int -> Int",
+                "  (_) => 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn schemes_print_their_variables_and_constraints() {
+        let source = "fn double(number) => number + number;\nfn pair(first, second) => (first, second);";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn double: forall a. Num<a> => a -> a",
+                "  (number#0: a) => number#0 + number#0",
+                "fn pair: forall a b. a -> b -> (a, b)",
+                "  (first#0: a, second#1: b) => (first#0, second#1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn impls_share_their_variables_with_their_methods() {
+        let source = "trait Describe<a> { fn describe(value: a): String; }\n\
+                      impl Describe for Int { fn describe(number) => \"int\"; }\n\
+                      impl Describe for [a] { fn describe(values) => \"list\"; }\n\
+                      println(describe([1, 2]));";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "impl Describe for Int",
+                "  fn describe: Int -> String",
+                "    (number#0: Int) => \"int\"",
+                "impl Describe for [a]",
+                "  fn describe: [a] -> String",
+                "    (values#0: [a]) => \"list\"",
+                "println(Describe.describe([1, 2]))",
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_lets_and_lambda_patterns() {
+        let source = "let (first, second) = (1, \"one\");\n\
+                      let mut total = 0;\n\
+                      let addPair = fn ((left, right)) => left + right;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "let (first#0: Int, second#1: String) = (1, \"one\")",
+                "let mut total: Int = 0",
+                "let addPair: forall a. Num<a> => (a, a) -> a = fn ((left#0: a, right#1: a)) => left#0 + right#1",
+            ]
+        );
+    }
+
+    #[test]
+    fn shadowed_names_are_different_locals() {
+        let source = "fn grow(number) => do {\n\
+                        let number = number + 1;\n\
+                        let number = number * 2;\n\
+                        number\n\
+                      };";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn grow: Int -> Int",
+                "  (number#0: Int) => do {",
+                "    let number#1: Int = number#0 + 1;",
+                "    let number#2: Int = number#1 * 2;",
+                "    number#2",
+                "  }",
+            ]
+        );
+    }
+
+    #[test]
+    fn mutually_recursive_functions_are_solved_together() {
+        let source = "fn first(value) => second(value);\n\
+                      fn second(value) => if value then first(False) else 1.5;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn first: Bool -> Float",
+                "  (value#0: Bool) => second(value#0)",
+                "fn second: Bool -> Float",
+                "  (value#0: Bool) => if value#0 then first(False) else 1.5",
+            ]
         );
     }
 
@@ -556,7 +1119,7 @@ mod tests {
                       fn area(Circle(radius)) => double(radius) + Geometry.unit();\n\
                       let grow = fn (size) => size + Geo.unit();\n\
                       println(describe(grow(area(Circle(3)))));";
-        let (checker, _, _, module) = checked(&[("Geometry", geometry)], source);
+        let (checker, _, module) = checked("", &[("Geometry", geometry)], source);
         let mut names = Vec::new();
         for item in module.items {
             let bodies = match item {
@@ -609,70 +1172,5 @@ mod tests {
                 "Circle: constructor Circle",
             ]
         );
-    }
-
-    #[test]
-    fn a_name_bound_by_both_sides_of_an_or_pattern_is_one_local() {
-        let source = "type Shape = Circle(Int) | Square(Int) | Dot;\n\
-                      fn size(Circle(length) | Square(length)) => length;";
-        let (_, _, _, module) = checked(&[], source);
-        let [Item::Fn(function)] = module.items.as_slice() else {
-            panic!("expected one function, got {:?}", module.items);
-        };
-        let PatternKind::Or(left, right) = &function.clause.params[0].kind else {
-            panic!("expected an or-pattern");
-        };
-        let side_local = |side: &super::Pattern| match &side.kind {
-            PatternKind::Ctor { ctor: _, args } => match &args[0].kind {
-                PatternKind::Bind { local, name: _ } => *local,
-                other => panic!("expected a binding, got {other:?}"),
-            },
-            other => panic!("expected a constructor, got {other:?}"),
-        };
-        let ExprKind::Var {
-            target: Target::Local(used),
-            name: _,
-        } = &function.clause.body.kind
-        else {
-            panic!("expected a local, got {:?}", function.clause.body.kind);
-        };
-        assert_eq!((side_local(left), side_local(right)), (*used, *used));
-    }
-
-    #[test]
-    fn impl_methods_are_solved_before_the_impl_is_done() {
-        let source = "trait Describe<a> { fn describe(value: a): String; }\n\
-                      impl Describe for Int { fn describe(number) => \"int\"; }";
-        let (_, _, _, module) = checked(&[], source);
-        let [Item::Impl(implementation)] = module.items.as_slice() else {
-            panic!("expected an impl, got {:?}", module.items);
-        };
-        let method = &implementation.methods[0];
-        assert_eq!(method.clause.params[0].ty, Type::Int);
-        assert_eq!(method.ty, Type::fun(Type::Int, Type::String));
-    }
-
-    #[test]
-    fn a_later_definition_can_solve_an_earlier_one() {
-        let source = "fn first(value) => second(value);\n\
-                      fn second(value) => if value then first(False) else 1.5;";
-        let (_, _, _, module) = checked(&[], source);
-        let Some(Item::Fn(first)) = module.items.first() else {
-            panic!("expected a function, got {:?}", module.items);
-        };
-        assert_eq!(first.clause.params[0].ty, Type::Bool);
-    }
-
-    #[test]
-    fn impl_methods_use_the_variables_of_the_impl_head() {
-        let source = "trait Describe<a> { fn describe(value: a): String; }\n\
-                      impl Describe for [a] where Describe<a> { fn describe(values) => \"list\"; }";
-        let (_, _, _, module) = checked(&[], source);
-        let [Item::Impl(implementation)] = module.items.as_slice() else {
-            panic!("expected an impl, got {:?}", module.items);
-        };
-        let method = &implementation.methods[0];
-        assert_eq!(method.ty, Type::fun(implementation.head.clone(), Type::String));
-        assert_eq!(method.clause.params[0].ty, implementation.head);
     }
 }
