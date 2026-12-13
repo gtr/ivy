@@ -1,0 +1,4 @@
+fn first([head, ..]) => head;
+
+let empty: [Int] = [];
+println(show(first(empty)));

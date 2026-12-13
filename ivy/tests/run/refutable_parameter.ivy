@@ -1,0 +1,3 @@
+let open = fn (Some(content)) => content + 1;
+
+println(show(open(None)));

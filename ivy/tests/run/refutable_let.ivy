@@ -1,0 +1,6 @@
+fn firstOf(items: [Int]): Int => do {
+    let [first, ..] = items;
+    first
+};
+
+println(show(firstOf([])));

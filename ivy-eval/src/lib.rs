@@ -13,6 +13,6 @@ mod pattern;
 mod tests;
 mod value;
 
-pub use error::{EvalError, EvalResult};
+pub use error::{CallSite, EvalError, EvalResult, Origin};
 pub use eval::Interpreter;
 pub use value::Value;

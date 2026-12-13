@@ -15,8 +15,16 @@ use crate::error::{EvalError, EvalResult};
 use crate::value::{vec_to_list, CtorInfo, Value};
 use ivy_utils::{Builtin, Span};
 
-pub fn call(builtin: Builtin, args: &[Value], prelude: &PreludeCtors) -> EvalResult<Value> {
+pub fn call(builtin: Builtin, args: &[Value], span: Span, prelude: &PreludeCtors) -> EvalResult<Value> {
     match builtin {
+        Builtin::Panic => Err(EvalError::Panic {
+            message: args[0].to_string(),
+            span,
+        }),
+        Builtin::Todo => Err(EvalError::Todo {
+            message: args[0].to_string(),
+            span,
+        }),
         Builtin::Print => builtin_print(args),
         Builtin::Println => builtin_println(args),
         Builtin::IntToString => builtin_int_to_string(args),

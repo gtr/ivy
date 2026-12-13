@@ -3,44 +3,20 @@
 //! Based on Maranget, "Warnings for Pattern Matching" (2007)
 //! http://moscova.inria.fr/~maranget/papers/warn/warn.pdf
 
-use ivy_syntax::ast::{Ident, QualifiedName};
-use ivy_syntax::pattern::Pattern;
-use ivy_syntax::Literal;
-use ivy_syntax::{Span, Spanned};
+use crate::ir;
+use crate::registry::{CtorId, RecordFieldInfo, TypeId, TypeRegistry};
+use crate::types::Type;
+use ivy_utils::{Literal, Span};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::ptr;
+use std::rc::Rc;
 
-use crate::env::TypeEnv;
-use crate::registry::TypeRegistry;
-
-pub(super) const MAX_ROWS: usize = 4096;
-
-#[derive(Clone, Copy)]
-pub(crate) struct ConstructorScope<'a> {
-    pub(crate) registry: &'a TypeRegistry,
-    pub(crate) env: &'a TypeEnv,
-}
-
-impl ConstructorScope<'_> {
-    fn siblings(&self, name: &QualifiedName) -> Option<Vec<(String, usize)>> {
-        let constructors = match &name.module {
-            Some(module) => &self.env.get_module(&module.name)?.constructors,
-            None => &self.env.constructors,
-        };
-        let ctor = constructors.get(&name.name.name).copied()?;
-        let siblings = self.registry.constructors_of(self.registry.constructor(ctor).owner);
-        if !siblings.contains(&ctor) {
-            return None;
-        }
-        let siblings = siblings.iter().map(|&ctor| {
-            let ctor = self.registry.constructor(ctor);
-            (ctor.name.to_string(), ctor.arity)
-        });
-        Some(siblings.collect())
-    }
-}
-
-#[derive(Clone, PartialEq)]
-enum Head {
-    Variant(String),
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Head {
+    Ctor(CtorId),
+    /// A record is one constructor over its fields, in declaration order
+    Record(TypeId),
     Bool(bool),
     Unit,
     Tuple(usize),
@@ -52,349 +28,498 @@ enum Head {
     Float(u64),
 }
 
-fn dummy(pat: Pattern) -> Spanned<Pattern> {
-    Spanned::new(pat, Span::new(0, 0))
+/// A pattern as the matrix reads it: what it binds and where it was written don't matter
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Pat {
+    Wild,
+    Head(Head, Vec<Pat>),
+    /// Kept whole until its column is looked at: multiplying the alternatives out upfront grows without bound
+    Or(Vec<Pat>),
 }
 
-fn deconstruct(pattern: &Pattern) -> Option<(Head, Vec<Pattern>)> {
-    match pattern {
-        Pattern::Wildcard | Pattern::Var(_) => None,
-        Pattern::Lit(Literal::Bool(b)) => Some((Head::Bool(*b), vec![])),
-        Pattern::Lit(Literal::Unit) => Some((Head::Unit, vec![])),
-        Pattern::Lit(Literal::Int(n)) => Some((Head::Int(*n), vec![])),
-        Pattern::Lit(Literal::Char(c)) => Some((Head::Char(*c), vec![])),
-        Pattern::Lit(Literal::String(s)) => Some((Head::Str(s.clone()), vec![])),
-        Pattern::Lit(Literal::Float(f)) => Some((Head::Float(f.to_bits()), vec![])),
-        // TODO: constructors are compared by name alone: `Dot` and `Geo.Dot` are one constructor. This is safe while
-        // the checker keeps every pattern at one position the same type. An ill-typed match could merge two different
-        // `Dot`s and pass as complete. We will compare by CtorId once the typed IR resolves patterns.
-        Pattern::Constructor { name, args } => Some((
-            Head::Variant(name.name.name.clone()),
-            args.iter().map(|a| a.node.clone()).collect(),
-        )),
-        Pattern::Tuple { elements } => Some((
-            Head::Tuple(elements.len()),
-            elements.iter().map(|e| e.node.clone()).collect(),
-        )),
-        Pattern::List { elements } if elements.is_empty() => Some((Head::Nil, vec![])),
-        Pattern::List { elements } => {
-            let head = elements[0].node.clone();
-            let tail = Pattern::List {
-                elements: elements[1..].to_vec(),
-            };
-            Some((Head::Cons, vec![head, tail]))
-        }
-        Pattern::Cons { head, tail } => Some((Head::Cons, vec![head.node.clone(), tail.node.clone()])),
-        Pattern::Or { .. } | Pattern::Record { .. } => None,
+/// A row of the matrix, borrowed from the lowered patterns: specialising it copies pointers, never patterns
+pub(super) type Patterns<'p> = Vec<&'p Pat>;
+
+/// The one wildcard every row points at, for two rows that match the same values to also be the same pointers
+static WILD: Pat = Pat::Wild;
+
+fn shared(pat: &Pat) -> &Pat {
+    match pat {
+        Pat::Wild => &WILD,
+        Pat::Head(_, _) | Pat::Or(_) => pat,
     }
 }
 
-fn expand(pattern: &Pattern) -> Vec<Pattern> {
-    match pattern {
-        Pattern::Or { left, right } => {
-            let mut alts = expand(&left.node);
-            alts.extend(expand(&right.node));
-            alts
+pub(super) fn shared_row(patterns: &[Pat]) -> Patterns<'_> {
+    patterns.iter().map(shared).collect()
+}
+
+fn record_fields(type_id: TypeId, registry: &TypeRegistry) -> &[RecordFieldInfo] {
+    match registry.get_record(type_id) {
+        Some(record) => &record.fields,
+        None => unreachable!("a record pattern was checked against a record type"),
+    }
+}
+
+pub(super) fn lower(pattern: &ir::Pattern, registry: &TypeRegistry) -> Pat {
+    let ir::Pattern { kind, ty: _, span: _ } = pattern;
+    let lower_all = |patterns: &[ir::Pattern]| patterns.iter().map(|pattern| lower(pattern, registry)).collect();
+    match kind {
+        ir::PatternKind::Wildcard | ir::PatternKind::Bind { local: _, name: _ } => Pat::Wild,
+        ir::PatternKind::Lit(literal) => {
+            let head = match literal {
+                Literal::Bool(value) => Head::Bool(*value),
+                Literal::Unit => Head::Unit,
+                Literal::Int(number) => Head::Int(*number),
+                Literal::Char(character) => Head::Char(*character),
+                Literal::String(text) => Head::Str(text.clone()),
+                Literal::Float(number) => Head::Float(number.to_bits()),
+            };
+            Pat::Head(head, vec![])
         }
-        Pattern::Constructor { name, args } => product(args)
-            .into_iter()
-            .map(|combo| Pattern::Constructor {
-                name: name.clone(),
-                args: combo,
-            })
-            .collect(),
-        Pattern::Tuple { elements } => product(elements)
-            .into_iter()
-            .map(|combo| Pattern::Tuple { elements: combo })
-            .collect(),
-        Pattern::List { elements } => product(elements)
-            .into_iter()
-            .map(|combo| Pattern::List { elements: combo })
-            .collect(),
-        Pattern::Cons { head, tail } => {
-            let mut out = Vec::new();
-            for h in expand(&head.node) {
-                for t in expand(&tail.node) {
-                    out.push(Pattern::Cons {
-                        head: Box::new(Spanned::new(h.clone(), head.span)),
-                        tail: Box::new(Spanned::new(t, tail.span)),
-                    });
+        ir::PatternKind::Ctor { ctor, args } => Pat::Head(Head::Ctor(*ctor), lower_all(args)),
+        ir::PatternKind::Tuple(elements) => Pat::Head(Head::Tuple(elements.len()), lower_all(elements)),
+        ir::PatternKind::List(elements) => elements
+            .iter()
+            .rev()
+            .fold(Pat::Head(Head::Nil, vec![]), |tail, element| {
+                Pat::Head(Head::Cons, vec![lower(element, registry), tail])
+            }),
+        ir::PatternKind::Cons { head, tail } => {
+            Pat::Head(Head::Cons, vec![lower(head, registry), lower(tail, registry)])
+        }
+        ir::PatternKind::Record { type_id, fields } => {
+            let columns = record_fields(*type_id, registry).iter().map(|declared| {
+                let written = fields.iter().find(|(name, _)| **name == *declared.name);
+                written.map_or(Pat::Wild, |(_, pattern)| lower(pattern, registry))
+            });
+            Pat::Head(Head::Record(*type_id), columns.collect())
+        }
+        ir::PatternKind::Or(left, right) => {
+            let mut alternatives = Vec::new();
+            for side in [left, right] {
+                match lower(side, registry) {
+                    Pat::Or(nested) => alternatives.extend(nested),
+                    alternative => alternatives.push(alternative),
                 }
             }
-            out
+            Pat::Or(alternatives)
         }
-        other => vec![other.clone()],
     }
 }
 
-fn expansion_size(pattern: &Pattern) -> usize {
-    match pattern {
-        Pattern::Or { left, right } => expansion_size(&left.node).saturating_add(expansion_size(&right.node)),
-        Pattern::Constructor { args, .. } => args
-            .iter()
-            .map(|a| expansion_size(&a.node))
-            .fold(1, usize::saturating_mul),
-        Pattern::Tuple { elements } | Pattern::List { elements } => elements
-            .iter()
-            .map(|e| expansion_size(&e.node))
-            .fold(1, usize::saturating_mul),
-        Pattern::Cons { head, tail } => expansion_size(&head.node).saturating_mul(expansion_size(&tail.node)),
-        _ => 1,
-    }
-}
-
-fn product(elements: &[Spanned<Pattern>]) -> Vec<Vec<Spanned<Pattern>>> {
-    let columns: Vec<&Pattern> = elements.iter().map(|e| &e.node).collect();
-    rows(&columns)
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .zip(elements)
-                .map(|(p, e)| Spanned::new(p, e.span))
-                .collect()
-        })
-        .collect()
-}
-
-pub(super) fn rows(columns: &[&Pattern]) -> Vec<Vec<Pattern>> {
-    let mut rows = vec![vec![]];
-    for column in columns {
-        let alts = expand(column);
-        let mut next = Vec::new();
-        for row in &rows {
-            for alt in &alts {
-                let mut extended = row.clone();
-                extended.push(alt.clone());
-                next.push(extended);
+/// A missing case as a pattern the IR printer can write; it is never typed or located
+pub(super) fn raise(pat: &Pat, registry: &TypeRegistry) -> ir::Pattern {
+    let raise_all = |pats: &[Pat]| -> Vec<ir::Pattern> { pats.iter().map(|pat| raise(pat, registry)).collect() };
+    let kind = match pat {
+        Pat::Wild => ir::PatternKind::Wildcard,
+        Pat::Or(_) => unreachable!("a missing case is built from heads and wildcards"),
+        Pat::Head(head, args) => match head {
+            Head::Ctor(ctor) => ir::PatternKind::Ctor {
+                ctor: *ctor,
+                args: raise_all(args),
+            },
+            Head::Record(type_id) => {
+                let names = record_fields(*type_id, registry)
+                    .iter()
+                    .map(|field| field.name.as_str().into());
+                ir::PatternKind::Record {
+                    type_id: *type_id,
+                    fields: names.zip(raise_all(args)).collect(),
+                }
             }
-        }
-        rows = next;
+            Head::Tuple(_) => ir::PatternKind::Tuple(raise_all(args)),
+            Head::Nil => ir::PatternKind::List(vec![]),
+            Head::Cons => {
+                let head = raise(&args[0], registry);
+                match raise(&args[1], registry) {
+                    ir::Pattern {
+                        kind: ir::PatternKind::List(mut elements),
+                        ty: _,
+                        span: _,
+                    } => {
+                        elements.insert(0, head);
+                        ir::PatternKind::List(elements)
+                    }
+                    tail => ir::PatternKind::Cons {
+                        head: Box::new(head),
+                        tail: Box::new(tail),
+                    },
+                }
+            }
+            Head::Bool(value) => ir::PatternKind::Lit(Literal::Bool(*value)),
+            Head::Unit => ir::PatternKind::Lit(Literal::Unit),
+            Head::Int(_) | Head::Char(_) | Head::Str(_) | Head::Float(_) => {
+                unreachable!("a literal of a type with no end of values is reported as `_`")
+            }
+        },
+    };
+    unplaced(kind)
+}
+
+pub(super) fn raise_tuple(columns: Vec<ir::Pattern>) -> ir::Pattern {
+    unplaced(ir::PatternKind::Tuple(columns))
+}
+
+fn unplaced(kind: ir::PatternKind) -> ir::Pattern {
+    ir::Pattern {
+        kind,
+        ty: Type::Unit,
+        span: Span::new(0, 0),
     }
-    rows
 }
 
-pub(super) fn row_count(columns: &[&Pattern]) -> usize {
-    columns.iter().map(|p| expansion_size(p)).fold(1, usize::saturating_mul)
-}
-
-pub(super) fn contains_record(pattern: &Pattern) -> bool {
-    match pattern {
-        Pattern::Record { .. } => true,
-        Pattern::Constructor { args, .. } => args.iter().any(|a| contains_record(&a.node)),
-        Pattern::Tuple { elements } | Pattern::List { elements } => elements.iter().any(|e| contains_record(&e.node)),
-        Pattern::Cons { head, tail } => contains_record(&head.node) || contains_record(&tail.node),
-        Pattern::Or { left, right } => contains_record(&left.node) || contains_record(&right.node),
-        _ => false,
-    }
-}
-
-fn specialize(matrix: &[Vec<Pattern>], head: &Head, arity: usize) -> Vec<Vec<Pattern>> {
-    let mut out = Vec::new();
+/// Visit each row as its first pattern and the rest; an or-pattern in the first column gives one visit per alternative
+fn each_first_column<'m, 'p>(matrix: &'m [Patterns<'p>], mut visit: impl FnMut(&'p Pat, &'m [&'p Pat])) {
     for row in matrix {
-        match deconstruct(&row[0]) {
-            None => {
-                let mut new_row = vec![Pattern::Wildcard; arity];
-                new_row.extend_from_slice(&row[1..]);
-                out.push(new_row);
-            }
-            Some((h, args)) if h == *head => {
-                let mut new_row = args;
-                new_row.extend_from_slice(&row[1..]);
-                out.push(new_row);
-            }
-            Some(_) => {}
+        let first: &'p Pat = row[0];
+        match first {
+            Pat::Or(alternatives) => alternatives
+                .iter()
+                .for_each(|alternative| visit(alternative, &row[1..])),
+            Pat::Wild | Pat::Head(_, _) => visit(first, &row[1..]),
         }
     }
+}
+
+fn specialize<'p>(matrix: &[Patterns<'p>], head: &Head, arity: usize) -> Vec<Patterns<'p>> {
+    let mut out = Vec::new();
+    each_first_column(matrix, |first, rest| {
+        let mut row: Patterns = match first {
+            Pat::Head(row_head, args) if row_head == head => shared_row(args),
+            Pat::Head(_, _) => return,
+            Pat::Wild => vec![&WILD; arity],
+            Pat::Or(_) => unreachable!("an or-pattern's alternatives are flat"),
+        };
+        row.extend_from_slice(rest);
+        out.push(row);
+    });
     out
 }
 
-fn default_matrix(matrix: &[Vec<Pattern>]) -> Vec<Vec<Pattern>> {
-    matrix
-        .iter()
-        .filter_map(|row| match deconstruct(&row[0]) {
-            None => Some(row[1..].to_vec()),
-            Some(_) => None,
-        })
-        .collect()
+fn default_matrix<'p>(matrix: &[Patterns<'p>]) -> Vec<Patterns<'p>> {
+    let mut out = Vec::new();
+    each_first_column(matrix, |first, rest| {
+        if let Pat::Wild = first {
+            out.push(rest.to_vec());
+        }
+    });
+    out
 }
 
-fn column_heads(matrix: &[Vec<Pattern>]) -> Vec<Head> {
-    let mut heads: Vec<Head> = Vec::new();
-    for row in matrix {
-        if let Some((head, _)) = deconstruct(&row[0]) {
+fn column_heads<'p>(matrix: &[Patterns<'p>]) -> Vec<&'p Head> {
+    let mut heads: Vec<&Head> = Vec::new();
+    each_first_column(matrix, |first, _| {
+        if let Pat::Head(head, _) = first {
             if !heads.contains(&head) {
                 heads.push(head);
             }
         }
-    }
+    });
     heads
 }
 
-fn column_constructor(matrix: &[Vec<Pattern>]) -> Option<&QualifiedName> {
-    matrix.iter().find_map(|row| match &row[0] {
-        Pattern::Constructor { name, .. } => Some(name),
-        _ => None,
-    })
-}
-
-/// A witness (or type evidence?) for a constructor the column names qualified is qualified too.
-fn witness_name(ctor: String, column: Option<&QualifiedName>) -> QualifiedName {
-    QualifiedName {
-        module: column.and_then(|name| name.module.clone()),
-        name: Ident::new(ctor, Span::new(0, 0)),
-    }
-}
-
-fn complete_signature(
-    heads: &[Head],
-    column: Option<&QualifiedName>,
-    scope: ConstructorScope,
-) -> Option<Vec<(Head, usize)>> {
-    let first = heads.first()?;
-    match first {
-        Head::Bool(_) => {
-            let full = [Head::Bool(true), Head::Bool(false)];
-            full.iter()
-                .all(|h| heads.contains(h))
-                .then(|| vec![(Head::Bool(true), 0), (Head::Bool(false), 0)])
-        }
+/// Every head of the column's type with its arity, read off one of them: a column holds one type
+fn signature(head: &Head, registry: &TypeRegistry) -> Option<Vec<(Head, usize)>> {
+    match head {
+        Head::Bool(_) => Some(vec![(Head::Bool(true), 0), (Head::Bool(false), 0)]),
         Head::Unit => Some(vec![(Head::Unit, 0)]),
-        Head::Tuple(n) => Some(vec![(Head::Tuple(*n), *n)]),
-        Head::Nil | Head::Cons => {
-            (heads.contains(&Head::Nil) && heads.contains(&Head::Cons)).then(|| vec![(Head::Nil, 0), (Head::Cons, 2)])
+        Head::Tuple(size) => Some(vec![(Head::Tuple(*size), *size)]),
+        Head::Nil | Head::Cons => Some(vec![(Head::Nil, 0), (Head::Cons, 2)]),
+        Head::Ctor(ctor) => {
+            let siblings = registry.constructors_of(registry.constructor(*ctor).owner).iter();
+            Some(
+                siblings
+                    .map(|&sibling| (Head::Ctor(sibling), registry.constructor(sibling).arity))
+                    .collect(),
+            )
         }
-        Head::Variant(_) => {
-            let ctors = scope.siblings(column?)?;
-            let all_present = ctors.iter().all(|(c, _)| heads.contains(&Head::Variant(c.clone())));
-            all_present.then(|| ctors.into_iter().map(|(c, arity)| (Head::Variant(c), arity)).collect())
-        }
+        Head::Record(type_id) => Some(vec![(Head::Record(*type_id), record_fields(*type_id, registry).len())]),
         Head::Int(_) | Head::Char(_) | Head::Str(_) | Head::Float(_) => None,
     }
 }
 
-pub(super) fn useful(matrix: &[Vec<Pattern>], row: &[Pattern], scope: ConstructorScope) -> bool {
-    if row.is_empty() {
-        return matrix.is_empty();
-    }
-    match deconstruct(&row[0]) {
-        Some((head, args)) => {
-            let arity = args.len();
-            let specialized = specialize(matrix, &head, arity);
-            let mut rest = args;
-            rest.extend_from_slice(&row[1..]);
-            useful(&specialized, &rest, scope)
+pub(super) fn matches_anything(pat: &Pat, registry: &TypeRegistry) -> bool {
+    match pat {
+        Pat::Wild => true,
+        Pat::Head(head, args) => {
+            signature(head, registry).is_some_and(|full| full.len() == 1)
+                && args.iter().all(|arg| matches_anything(arg, registry))
         }
-        None => match complete_signature(&column_heads(matrix), column_constructor(matrix), scope) {
-            Some(full) => full.iter().any(|(head, arity)| {
-                let specialized = specialize(matrix, head, *arity);
-                let mut rest = vec![Pattern::Wildcard; *arity];
-                rest.extend_from_slice(&row[1..]);
-                useful(&specialized, &rest, scope)
-            }),
-            None => useful(&default_matrix(matrix), &row[1..], scope),
-        },
+        Pat::Or(_) => unreachable!("a missing case is built from heads and wildcards"),
     }
 }
 
-fn head_to_pattern(head: &Head, args: Vec<Pattern>, column: Option<&QualifiedName>) -> Pattern {
-    match head {
-        Head::Variant(name) => Pattern::Constructor {
-            name: witness_name(name.clone(), column),
-            args: args.into_iter().map(dummy).collect(),
-        },
-        Head::Bool(b) => Pattern::Lit(Literal::Bool(*b)),
-        Head::Unit => Pattern::Lit(Literal::Unit),
-        Head::Tuple(_) => Pattern::Tuple {
-            elements: args.into_iter().map(dummy).collect(),
-        },
-        Head::Nil => Pattern::List { elements: vec![] },
-        Head::Cons => {
-            let mut it = args.into_iter();
-            let head_p = it.next().unwrap_or(Pattern::Wildcard);
-            let tail_p = it.next().unwrap_or(Pattern::Wildcard);
-            Pattern::Cons {
-                head: Box::new(dummy(head_p)),
-                tail: Box::new(dummy(tail_p)),
+pub(super) fn overlap(left: &Pat, right: &Pat) -> bool {
+    match (left, right) {
+        (Pat::Wild, _) | (_, Pat::Wild) => true,
+        (Pat::Or(alternatives), other) | (other, Pat::Or(alternatives)) => {
+            alternatives.iter().any(|alternative| overlap(alternative, other))
+        }
+        (Pat::Head(left, left_args), Pat::Head(right, right_args)) => {
+            left == right
+                && left_args
+                    .iter()
+                    .zip(right_args)
+                    .all(|(left, right)| overlap(left, right))
+        }
+    }
+}
+
+fn covers_everything(row: &[&Pat]) -> bool {
+    row.iter().all(|pat| matches!(pat, Pat::Wild))
+}
+
+/// The pointers of a matrix, row after row: rows with the same pointers match the same values
+fn identity(matrix: &[Patterns]) -> Vec<*const Pat> {
+    matrix.iter().flatten().map(|&pat| ptr::from_ref(pat)).collect()
+}
+
+/// Maranget's `U`: whether `row` matches a value that no row of `matrix` does
+///
+/// TODO(gtr): a match that encodes a hard yes/no puzzle still takes exponential time: 22 Bool columns with 95 arms
+/// that each fix three of them take seconds. no limit yet
+pub(super) fn useful<'p>(matrix: &[Patterns<'p>], row: &[&'p Pat], registry: &TypeRegistry) -> bool {
+    /// `searched` holds the questions asked since the search first branched: before that none can repeat
+    fn search<'p>(
+        matrix: &[Patterns<'p>],
+        row: &[&'p Pat],
+        searched: &mut Option<HashSet<Vec<*const Pat>>>,
+        registry: &TypeRegistry,
+    ) -> bool {
+        let mut matrix = Cow::Borrowed(matrix);
+        let mut row = Cow::Borrowed(row);
+        loop {
+            if matrix.is_empty() {
+                return true;
+            }
+            if matrix.iter().any(|covering| covers_everything(covering)) {
+                return false;
+            }
+            // A question asked before was answered no: a yes ends the whole search. Alternatives and constructors
+            // often leave the same question behind, and each column of `True | False` would double the work
+            if let Some(searched) = searched {
+                let mut question = identity(&matrix);
+                question.extend(row.iter().map(|&pat| ptr::from_ref(pat)));
+                if !searched.insert(question) {
+                    return false;
+                }
+            }
+            let Some((&first, rest)) = row.split_first() else {
+                unreachable!("a row without columns covers everything")
+            };
+            let with_rest = |mut columns: Patterns<'p>| {
+                columns.extend_from_slice(rest);
+                columns
+            };
+            match first {
+                Pat::Or(alternatives) => {
+                    searched.get_or_insert_default();
+                    return alternatives
+                        .iter()
+                        .any(|alternative| search(&matrix, &with_rest(vec![alternative]), searched, registry));
+                }
+                Pat::Head(head, args) => {
+                    let specialized = specialize(&matrix, head, args.len());
+                    row = Cow::Owned(with_rest(shared_row(args)));
+                    matrix = Cow::Owned(specialized);
+                }
+                Pat::Wild => {
+                    let heads = column_heads(&matrix);
+                    let full = heads.first().and_then(|head| signature(head, registry));
+                    match full.filter(|full| full.iter().all(|(head, _)| heads.contains(&head))) {
+                        Some(full) => {
+                            searched.get_or_insert_default();
+                            return full.iter().any(|(head, arity)| {
+                                let specialized = specialize(&matrix, head, *arity);
+                                search(&specialized, &with_rest(vec![&WILD; *arity]), searched, registry)
+                            });
+                        }
+                        None => {
+                            let default = default_matrix(&matrix);
+                            row = Cow::Owned(rest.to_vec());
+                            matrix = Cow::Owned(default);
+                        }
+                    }
+                }
             }
         }
-        Head::Int(n) => Pattern::Lit(Literal::Int(*n)),
-        Head::Char(c) => Pattern::Lit(Literal::Char(*c)),
-        Head::Str(s) => Pattern::Lit(Literal::String(s.clone())),
-        Head::Float(bits) => Pattern::Lit(Literal::Float(f64::from_bits(*bits))),
     }
+    search(matrix, row, &mut None, registry)
 }
 
-fn missing_heads(heads: &[Head], column: Option<&QualifiedName>, scope: ConstructorScope) -> Vec<Pattern> {
-    match heads.first() {
-        Some(Head::Bool(_)) => vec![Pattern::Lit(Literal::Bool(!heads.contains(&Head::Bool(true))))],
-        Some(Head::Nil | Head::Cons) => {
-            if !heads.contains(&Head::Nil) {
-                vec![Pattern::List { elements: vec![] }]
-            } else {
-                vec![Pattern::Cons {
-                    head: Box::new(dummy(Pattern::Wildcard)),
-                    tail: Box::new(dummy(Pattern::Wildcard)),
-                }]
-            }
-        }
-        Some(Head::Variant(_)) => match column.and_then(|name| scope.siblings(name)) {
-            Some(ctors) => ctors
-                .into_iter()
-                .filter(|(ctor, _)| !heads.contains(&Head::Variant(ctor.clone())))
-                .map(|(ctor, arity)| Pattern::Constructor {
-                    name: witness_name(ctor, column),
-                    args: (0..arity).map(|_| dummy(Pattern::Wildcard)).collect(),
-                })
-                .collect(),
-            None => vec![Pattern::Wildcard],
-        },
-        _ => vec![Pattern::Wildcard],
-    }
-}
-
-/// Maranget's `I`: up to `limit` patterns of length `width` matched by no row of `matrix`
+/// Maranget's `I`, giving every case instead of one: up to `limit` rows of `width` patterns that between them match
+/// the values no row of `matrix` does, and only those. The exception is a column of numbers, chars or strings, which
+/// is reported as `_` even when some of them are matched
 ///
 /// Empty if the matrix is exhaustive.
 pub(super) fn missing_patterns(
-    matrix: &[Vec<Pattern>],
+    matrix: &[Patterns],
     width: usize,
     limit: usize,
-    scope: ConstructorScope,
-) -> Vec<Vec<Pattern>> {
-    if width == 0 {
-        return if matrix.is_empty() { vec![vec![]] } else { vec![] };
-    }
-    let heads = column_heads(matrix);
-    let column = column_constructor(matrix);
-    let mut found = Vec::new();
-    match complete_signature(&heads, column, scope) {
-        Some(full) => {
-            for (head, arity) in &full {
-                let specialized = specialize(matrix, head, *arity);
-                for sub in missing_patterns(&specialized, arity + width - 1, limit - found.len(), scope) {
-                    let (ctor_args, rest) = sub.split_at(*arity);
-                    let mut witness = vec![head_to_pattern(head, ctor_args.to_vec(), column)];
-                    witness.extend_from_slice(rest);
-                    found.push(witness);
-                }
-                if found.len() == limit {
-                    break;
-                }
+    registry: &TypeRegistry,
+) -> Vec<Vec<Pat>> {
+    type Found = Rc<Vec<Vec<Pat>>>;
+    fn search(
+        matrix: &[Patterns],
+        width: usize,
+        limit: usize,
+        searched: &mut HashMap<(usize, Vec<*const Pat>), Found>,
+        registry: &TypeRegistry,
+    ) -> Found {
+        if matrix.is_empty() {
+            return Rc::new(vec![vec![Pat::Wild; width]]);
+        }
+        if matrix.iter().any(|covering| covers_everything(covering)) {
+            return Rc::new(vec![]);
+        }
+        let question = (width, identity(matrix));
+        if let Some(found) = searched.get(&question) {
+            return found.clone();
+        }
+
+        let heads = column_heads(matrix);
+        let full = heads.first().and_then(|head| signature(head, registry));
+        let mut found: Vec<Vec<Pat>> = Vec::new();
+        for (head, arity) in full.iter().flatten().filter(|(head, _)| heads.contains(&head)) {
+            if found.len() == limit {
+                break;
+            }
+            let under_head = search(
+                &specialize(matrix, head, *arity),
+                arity + width - 1,
+                limit,
+                searched,
+                registry,
+            );
+            for missing in under_head.iter().take(limit - found.len()) {
+                let (args, rest) = missing.split_at(*arity);
+                let mut witness = vec![Pat::Head(head.clone(), args.to_vec())];
+                witness.extend_from_slice(rest);
+                found.push(witness);
             }
         }
-        None => {
-            let rests = missing_patterns(&default_matrix(matrix), width - 1, limit, scope);
-            for head in missing_heads(&heads, column, scope) {
-                for rest in &rests {
-                    if found.len() == limit {
-                        return found;
-                    }
+        // A value whose head no row names gets past every row that names one
+        let unnamed: Vec<Pat> = match &full {
+            Some(full) => full
+                .iter()
+                .filter(|(head, _)| !heads.contains(&head))
+                .map(|(head, arity)| Pat::Head(head.clone(), vec![Pat::Wild; *arity]))
+                .collect(),
+            None => vec![Pat::Wild],
+        };
+        if !unnamed.is_empty() && found.len() < limit {
+            let under_any = search(&default_matrix(matrix), width - 1, limit, searched, registry);
+            for head in unnamed {
+                for missing in under_any.iter().take(limit - found.len()) {
                     let mut witness = vec![head.clone()];
-                    witness.extend_from_slice(rest);
+                    witness.extend_from_slice(missing);
                     found.push(witness);
                 }
             }
         }
+        let found = Rc::new(found);
+        searched.insert(question, found.clone());
+        found
     }
-    found
+    let found = search(matrix, width, limit, &mut HashMap::new(), registry);
+    Rc::unwrap_or_clone(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{missing_patterns, shared_row, useful, Head, Pat, Patterns};
+    use crate::registry::TypeRegistry;
+    use proptest::prelude::*;
+
+    fn boolean(value: bool) -> Pat {
+        Pat::Head(Head::Bool(value), vec![])
+    }
+
+    fn pair((left, right): (Pat, Pat)) -> Pat {
+        Pat::Head(Head::Tuple(2), vec![left, right])
+    }
+
+    fn list((elements, tail): (Vec<Pat>, Pat)) -> Pat {
+        let cons = |tail, element| Pat::Head(Head::Cons, vec![element, tail]);
+        elements.into_iter().rev().fold(tail, cons)
+    }
+
+    /// A value is a pattern of heads alone
+    fn matches(pat: &Pat, value: &Pat) -> bool {
+        match (pat, value) {
+            (Pat::Wild, _) => true,
+            (Pat::Or(alternatives), _) => alternatives.iter().any(|alternative| matches(alternative, value)),
+            (Pat::Head(head, args), Pat::Head(value_head, value_args)) => {
+                head == value_head && args.iter().zip(value_args).all(|(arg, value)| matches(arg, value))
+            }
+            (Pat::Head(_, _), Pat::Wild | Pat::Or(_)) => unreachable!("a value is built from heads"),
+        }
+    }
+
+    fn row_matches(row: &[Pat], values: &[Pat]) -> bool {
+        row.iter().zip(values).all(|(pat, value)| matches(pat, value))
+    }
+
+    /// Every `(Bool, (Bool, Bool), [Bool])` with a list of up to three elements: longer than any pattern below
+    fn every_value() -> Vec<Vec<Pat>> {
+        let booleans = [boolean(true), boolean(false)];
+        let nil = || Pat::Head(Head::Nil, vec![]);
+        let mut lists = vec![nil()];
+        for length in 1..=3 {
+            for bits in 0..1 << length {
+                let elements = (0..length).map(|element| boolean(bits >> element & 1 == 1)).collect();
+                lists.push(list((elements, nil())));
+            }
+        }
+        let mut values = Vec::new();
+        for first in &booleans {
+            for left in &booleans {
+                for right in &booleans {
+                    for elements in &lists {
+                        values.push(vec![
+                            first.clone(),
+                            pair((left.clone(), right.clone())),
+                            elements.clone(),
+                        ]);
+                    }
+                }
+            }
+        }
+        values
+    }
+
+    /// One `(Bool, (Bool, Bool), [Bool])` row; an or-pattern never sits directly in another, as `lower` leaves them
+    fn row() -> impl Strategy<Value = Vec<Pat>> {
+        fn alternatives(leaf: impl Strategy<Value = Pat> + Clone) -> impl Strategy<Value = Pat> + Clone {
+            prop_oneof![3 => leaf.clone(), 1 => prop::collection::vec(leaf, 2).prop_map(Pat::Or)]
+        }
+        let boolean = prop_oneof![Just(Pat::Wild), Just(boolean(true)), Just(boolean(false))];
+        let pair = prop_oneof![
+            Just(Pat::Wild),
+            (alternatives(boolean.clone()), alternatives(boolean.clone())).prop_map(pair)
+        ];
+        let tail = prop_oneof![Just(Pat::Wild), Just(Pat::Head(Head::Nil, vec![]))];
+        let list = (prop::collection::vec(boolean.clone(), 0..3), tail).prop_map(list);
+        (alternatives(boolean), alternatives(pair), alternatives(list))
+            .prop_map(|(first, second, third)| vec![first, second, third])
+    }
+
+    proptest! {
+        #[test]
+        fn the_matrix_agrees_with_trying_every_value(matrix in prop::collection::vec(row(), 0..6), last in row()) {
+            let registry = TypeRegistry::new();
+            let unmatched = |values: &[Pat]| !matrix.iter().any(|row| row_matches(row, values));
+            let rows: Vec<Patterns> = matrix.iter().map(|row| shared_row(row)).collect();
+
+            let reaches_a_new_value = every_value().iter().any(|values| row_matches(&last, values) && unmatched(values));
+            prop_assert_eq!(useful(&rows, &shared_row(&last), &registry), reaches_a_new_value);
+
+            let missing = missing_patterns(&rows, last.len(), usize::MAX, &registry);
+            for values in every_value() {
+                let reported = missing.iter().any(|witness| row_matches(witness, &values));
+                prop_assert_eq!(reported, unmatched(&values), "{:?} in {:?}", values, missing);
+            }
+        }
+    }
 }

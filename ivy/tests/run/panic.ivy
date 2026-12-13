@@ -1,0 +1,6 @@
+fn half(number: Int): Int =>
+    if number % 2 == 0 then number / 2 else panic("half of an odd number");
+
+println(show(half(4)));
+println(show(half(3)));
+println("not reached");

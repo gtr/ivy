@@ -1,0 +1,5 @@
+fn describe(number: Int): String => todo("describe a number");
+
+println("before");
+println(describe(1));
+println("not reached");

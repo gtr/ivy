@@ -3,6 +3,7 @@ use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::error::Origin;
 use crate::frame::Slot;
 use ivy_types::ir::{Clause, Lambda};
 use ivy_types::registry::TypeId;
@@ -113,14 +114,16 @@ pub struct Function {
     pub arity: usize,
     pub clauses: Rc<[Clause]>,
     pub name: Arc<str>,
+    pub origin: Origin,
 }
 
 impl Function {
-    pub fn value(name: Arc<str>, arity: usize, clauses: &Rc<[Clause]>) -> Value {
+    pub fn value(name: Arc<str>, arity: usize, clauses: &Rc<[Clause]>, origin: Origin) -> Value {
         Value::Function(Rc::new(Function {
             arity,
             clauses: clauses.clone(),
             name,
+            origin,
         }))
     }
 }
@@ -128,6 +131,7 @@ impl Function {
 pub struct Closure {
     pub lambda: Rc<Lambda>,
     pub captured: Rc<[Slot]>,
+    pub origin: Origin,
 }
 
 impl Value {

@@ -13,7 +13,7 @@ pub mod types;
 pub mod unify;
 use bindgroups::TypeDecl;
 pub use env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen};
-pub use error::{Provider, TypeError, TypeErrorKind, TypeResult, TypeWarning};
+pub use error::{Cause, Missing, MissingIn, Provider, Rest, TypeError, TypeErrorKind, TypeResult, TypeWarning};
 pub use infer::TypeChecker;
 use infer::{Definition, Expected, ModuleNames};
 use ivy_parse::ModuleLoader;
@@ -22,7 +22,7 @@ use ivy_syntax::hints;
 use ivy_syntax::pattern::{collect_pattern_idents, Pattern};
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{collect_public_names, Ident, Program, Span, Spanned, SHOW_ALIAS, SHOW_METHOD};
-pub use patterns::unreachable_clause_warnings;
+use patterns::Unreachable;
 use registry::TypeId;
 pub use registry::{CtorId, DefId, ImplInfo, ModuleId, TraitId, TraitInfo, TypeRegistry, VariantInfo};
 use std::collections::{HashMap, HashSet};
@@ -236,7 +236,9 @@ fn check_declarations(
             match &decls[i].node {
                 Decl::Fn(_) => {}
                 Decl::Let { pattern, .. } => {
-                    if let Pattern::Var(ident) = &pattern.node {
+                    let mut idents = Vec::new();
+                    collect_pattern_idents(&pattern.node, &mut idents);
+                    for ident in idents {
                         if bound.insert(&ident.name) {
                             env.remove(&ident.name);
                         }
@@ -380,15 +382,16 @@ pub fn check_program_with_env(
     loader: &mut ModuleLoader,
 ) -> TypeResult<ir::Module> {
     checker.warnings.clear();
-    // A rejected input leaves the session's names and its own impls as they were; a module it imported stays checked
-    let names = (checker.names.clone(), checker.type_names.clone());
-    let impls = checker.registry.impl_counts();
-    let constraints = checker.constraints.clone();
+    // A rejected input leaves nothing behind: not a name, a type, a trait, an impl, a module it imported, nor the
+    // placeholder type a function has while its clauses are checked. Restoring the checker and the env whole is the
+    // one way to be sure of that
+    let before = (checker.clone(), env.clone());
     let checked = check_declarations(checker, &program.declarations, env, loader);
     if checked.is_err() {
-        (checker.names, checker.type_names) = names;
-        checker.registry.drop_impls_since(&impls, checker.module);
-        checker.forget_pending(constraints);
+        // What the input was warned about before it failed is still true of it
+        let warnings = mem::take(&mut checker.warnings);
+        (*checker, *env) = before;
+        checker.warnings = warnings;
     }
     checked.map_err(|error| with_import_hint(error, loader))
 }
@@ -456,7 +459,17 @@ fn check_decl(
                 let existing_ty = checker.instantiate(&existing, decl.span);
                 unify::unify_with_subst(&value_ty, &existing_ty, &mut checker.subst, decl.span)?;
             }
-            let (pattern_ir, _) = checker.infer_pattern(pattern, &value_ty, env)?;
+            let (pattern_ir, bindings) = checker.infer_pattern(pattern, &value_ty, env)?;
+            checker.check_irrefutable(&pattern_ir, MissingIn::Let)?;
+            // A name with a signature has to have that type, whichever part of the pattern binds it. The one name
+            // of a plain `let` was held to its signature above
+            let signed = bindings.iter().filter(|_| !matches!(pattern.node, Pattern::Var(_)));
+            for (name, binding) in signed {
+                if let Some(existing) = env.get(name).cloned() {
+                    let existing_ty = checker.instantiate(&existing, decl.span);
+                    unify::unify_with_subst(&binding.scheme.ty, &existing_ty, &mut checker.subst, decl.span)?;
+                }
+            }
 
             checker.resolve_field_obligations()?;
 
@@ -482,9 +495,22 @@ fn check_decl(
                     return Err(TypeError::ambiguous_constraint(attached[0].clone(), decl.span));
                 }
                 checker.constraints = deferred;
-                // TODO(gtr): we check the pattern but never bind its names. using one is an undefined variable, or
-                // worse, silently picks up an older definition with the same name
-                ir::LetBinder::Pattern(pattern_ir)
+                // The names a pattern binds are definitions like any other, but not generalised: each has the one
+                // type its part of the value has
+                let mut defs = Vec::with_capacity(bindings.len());
+                for (name, binding) in bindings {
+                    let Target::Local(local) = binding.target else {
+                        unreachable!("a pattern binds `{name}` to a local");
+                    };
+                    let id = checker.value_def(&name);
+                    let scheme = Scheme::mono(checker.finalize(&binding.scheme.ty));
+                    env.insert(name, Target::Def(id), scheme.clone());
+                    defs.push(ir::PatternDef { local, def: id, scheme });
+                }
+                ir::LetBinder::Pattern {
+                    pattern: pattern_ir,
+                    defs,
+                }
             };
             Ok(Some(ir::Item::Let(ir::LetDef {
                 binder,
@@ -962,6 +988,7 @@ fn check_method(
         return Err(TypeError::no_impl_found(&resolved.trait_name, ty.normalize(), c_span));
     }
 
+    let covered = check_clause_coverage(checker, &clauses[0].name, &checked);
     for clause in &mut checked {
         clause.zonk(&checker.subst);
     }
@@ -982,6 +1009,7 @@ fn check_method(
     checker.subst = prev_subst;
     checker.constraints = prev_constraints;
     checker.assumed_constraints.truncate(prior_assumed_len);
+    covered?;
     Ok(ir::Method {
         name: name.into(),
         ty,
@@ -1064,6 +1092,27 @@ fn check_clause(
         span: fn_decl.span,
     };
     Ok((clause, fn_ty))
+}
+
+fn check_clause_coverage(checker: &mut TypeChecker, name: &Ident, clauses: &[ir::Clause]) -> TypeResult<()> {
+    let rows: Vec<patterns::Row> = clauses
+        .iter()
+        .map(|clause| patterns::Row {
+            patterns: &clause.params,
+            guard: clause.guard.as_ref(),
+        })
+        .collect();
+    for Unreachable { row, covered_by } in patterns::unreachable_rows(&rows, &checker.registry) {
+        checker.warnings.push(TypeWarning::UnreachableClause {
+            name: name.name.clone(),
+            span: clauses[row].span,
+            covered_by: covered_by.map(|earlier| clauses[earlier].span),
+        });
+    }
+    let position = MissingIn::Clauses {
+        name: name.name.clone(),
+    };
+    patterns::check_coverage(&rows, position, name.span, checker)
 }
 
 fn clause_arity(clauses: &[&FnDecl]) -> TypeResult<usize> {
@@ -1379,6 +1428,7 @@ fn check_fn(checker: &mut TypeChecker, clauses: &[&FnDecl], env: &TypeEnv) -> Ty
         unify::unify_with_subst(&clause_ty, &fn_ty, &mut checker.subst, clause.name.span)?;
         checked.push(clause_ir);
     }
+    check_clause_coverage(checker, &first.name, &checked)?;
     Ok(ir::Function {
         def: id,
         scheme: Scheme::mono(fn_ty),

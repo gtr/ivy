@@ -1,0 +1,16 @@
+--- stdout
+--- stderr
+ivy::types::non_exhaustive
+
+  × this `let` pattern doesn't fit every value: it has no case for `[]`
+   ╭─[ivy/tests/run/refutable_let.ivy:2:9]
+ 1 │ fn firstOf(items: [Int]): Int => do {
+ 2 │     let [first, ..] = items;
+   ·         ─────┬─────
+   ·              ╰── not matched by this: `[]`
+ 3 │     first
+   ╰────
+  help: a `let` has one pattern, which has to fit whatever the value is. use
+        `match` to say what happens for each case
+
+--- exit 1

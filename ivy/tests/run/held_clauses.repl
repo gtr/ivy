@@ -1,0 +1,30 @@
+fn factorial(0) => 1;
+fn factorial(number) => number * factorial(number - 1);
+factorial(5);
+fn first([head, ..]) => head;
+1 + 1;
+first([1]);
+fn label(number) => "text";
+2 + 2;
+fn label(Some(value)) => value;
+label(3);
+fn sign(number) if number > 0 => 1;
+fn sign(number) if number < 0 => 0 - 1;
+fn sign(number) => "zero";
+fn sign(number) => 0;
+sign(0 - 4);
+fn pick(Some(value)) => value;
+fn pick(None) => 0; pick(Some(7));
+fn even(0) => True;
+fn even(number) => odd(number - 1);
+fn odd(0) => False;
+:{
+fn even(0) => True;
+fn even(number) => odd(number - 1);
+fn odd(0) => False;
+fn odd(number) => even(number - 1);
+:}
+even(10);
+fn dup(True) => 1;
+fn dup(True) => 2;
+3 + 3;

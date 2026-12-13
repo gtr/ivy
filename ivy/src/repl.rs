@@ -15,10 +15,10 @@ use rustyline::{Context, Editor, Helper};
 use ivy_eval::{Interpreter, Value};
 use ivy_parse::{ModuleLoader, ParseError};
 use ivy_syntax::{collect_pattern_idents, Decl, Program};
-use ivy_types::{Binding, TypeChecker, TypeEnv};
+use ivy_types::{Binding, MissingIn, TypeChecker, TypeEnv, TypeError};
 use ivy_utils::Builtin;
 
-use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings};
+use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings, Sources};
 use crate::driver::{file_dir, load_prelude, BLUE, GREEN, RESET};
 
 #[derive(Clone, Copy)]
@@ -110,6 +110,13 @@ fn print_repl_help() {
     println!("Lines between :{{ and :}} run as one input, for example: a function's clauses.");
 }
 
+fn first_function(program: &Program) -> Option<&str> {
+    match &program.declarations.first()?.node {
+        ivy_syntax::Decl::Fn(fn_decl) => Some(fn_decl.name.name.as_str()),
+        _ => None,
+    }
+}
+
 fn clause_group(program: &Program) -> Option<String> {
     let mut names = program.declarations.iter().map(|decl| match &decl.node {
         ivy_syntax::Decl::Fn(fn_decl) => Some(fn_decl.name.name.as_str()),
@@ -173,11 +180,43 @@ fn print_greeting() {
     );
 }
 
+enum Outcome {
+    Ran,
+    /// The error has been shown
+    Failed,
+    /// Nothing has been shown yet
+    Rejected(Rejected),
+}
+
+struct Rejected {
+    error: Box<TypeError>,
+    input: String,
+}
+
+/// The clauses the last input left: a function it defined, which the next input may extend, or clauses held back,
+/// defining nothing until they cover every case
+struct Group {
+    name: String,
+    source: String,
+    held: Option<Rejected>,
+}
+
+impl Group {
+    /// Held clauses that end defined nothing: say what was missing
+    fn end(self) {
+        if let Some(Rejected { error, input }) = self.held {
+            print_type_error(*error, &self.source, &input);
+        }
+    }
+}
+
 struct ReplState {
     interp: Interpreter,
     loader: ModuleLoader,
     type_checker: TypeChecker,
     type_env: TypeEnv,
+    sources: Sources,
+    inputs: u32,
 }
 
 impl ReplState {
@@ -187,35 +226,46 @@ impl ReplState {
             loader: ModuleLoader::new(ivy_utils::get_default_search_paths()),
             type_checker: TypeChecker::new(),
             type_env: TypeEnv::with_builtins(),
+            sources: Sources::default(),
+            inputs: 0,
         };
         if !no_prelude {
-            load_prelude(&mut state.type_checker, &mut state.type_env, &mut state.loader);
+            state.sources.prelude = load_prelude(&mut state.type_checker, &mut state.type_env, &mut state.loader);
         }
         state
     }
 
-    fn typecheck_and_evaluate(&mut self, program: &Program, source: &str, name: &str) -> bool {
+    fn typecheck_and_evaluate(&mut self, program: &Program, source: &str, file: Option<&str>) -> Outcome {
+        self.inputs += 1;
+        let input = self.inputs;
+        let name = file.map_or_else(|| format!("<repl:{input}>"), String::from);
         match ivy_types::check_program_with_env(program, &mut self.type_checker, &mut self.type_env, &mut self.loader) {
             Ok(module) => {
-                print_warnings(program, &self.type_checker, &self.type_env, source, name);
-                match self.interp.run(&self.type_checker, &module) {
+                print_warnings(&self.type_checker, source, &name);
+                self.sources.add_input(input, &name, source);
+                match self.interp.run(&self.type_checker, &module, input) {
                     Ok(value) => {
                         if !matches!(value, Value::Unit) {
                             println!("{:?}", value);
                         }
-                        true
+                        Outcome::Ran
                     }
                     Err(e) => {
-                        print_eval_error(e, source, name, &self.loader);
-                        false
+                        print_eval_error(e, input, &self.sources, &self.type_checker, &self.loader);
+                        Outcome::Failed
                     }
                 }
             }
-            Err(e) => {
-                print_type_error(e, source, name);
-                false
-            }
+            Err(error) => Outcome::Rejected(Rejected {
+                error: Box::new(error),
+                input: name,
+            }),
         }
+    }
+
+    fn show_rejected(&self, rejected: Rejected, source: &str) {
+        print_warnings(&self.type_checker, source, &rejected.input);
+        print_type_error(*rejected.error, source, &rejected.input);
     }
 
     fn load_file(&mut self, path: &str) {
@@ -230,13 +280,15 @@ impl ReplState {
             self.loader.prepend_search_path(dir);
         }
         match ivy_parse::parse(&source) {
-            Ok(program) => {
-                if self.typecheck_and_evaluate(&program, &source, path) {
+            Ok(program) => match self.typecheck_and_evaluate(&program, &source, Some(path)) {
+                Outcome::Ran => {
                     let count = definition_names(&program).len();
                     let plural = if count == 1 { "" } else { "s" };
                     println!("Loaded {}{}{} ({} definition{})", GREEN, path, RESET, count, plural);
                 }
-            }
+                Outcome::Failed => {}
+                Outcome::Rejected(rejected) => self.show_rejected(rejected, &source),
+            },
             Err(e) => print_parse_error(e, &source, path),
         }
     }
@@ -357,7 +409,7 @@ pub(crate) fn repl(no_prelude: bool) {
     let mut continuation = false;
     let mut block: Option<String> = None;
     let mut last_loaded: Option<String> = None;
-    let mut clauses: Option<(String, String)> = None;
+    let mut clauses: Option<Group> = None;
 
     loop {
         if let Some(helper) = rl.helper_mut() {
@@ -419,7 +471,9 @@ pub(crate) fn repl(no_prelude: bool) {
 
                         Some(Command::Load) => match arg {
                             Some(path) => {
-                                clauses = None;
+                                if let Some(previous) = clauses.take() {
+                                    previous.end();
+                                }
                                 last_loaded = Some(path.to_string());
                                 state.load_file(path);
                             }
@@ -428,7 +482,9 @@ pub(crate) fn repl(no_prelude: bool) {
 
                         Some(Command::Reload) => match last_loaded.clone() {
                             Some(path) => {
-                                clauses = None;
+                                if let Some(previous) = clauses.take() {
+                                    previous.end();
+                                }
                                 state = ReplState::new(no_prelude);
                                 state.load_file(&path);
                             }
@@ -537,17 +593,71 @@ pub(crate) fn repl(no_prelude: bool) {
                         input_buffer.clear();
 
                         // An input that only adds clauses to the function the previous input defined extends it (as
-                        // adjacent lines in a file would)
+                        // adjacent lines in a file would). held clauses are also extended by an input that starts
+                        // with a clause of theirs and goes on to something else
                         let group = clause_group(&program);
-                        let (program, source) = match (&clauses, &group) {
-                            (Some((previous, previous_source)), Some(name)) if previous == name => {
-                                let combined = format!("{previous_source}\n{source}");
+                        let continues = |previous: &Group| match previous.held {
+                            Some(_) => first_function(&program) == Some(previous.name.as_str()),
+                            None => group.as_deref() == Some(previous.name.as_str()),
+                        };
+                        let extended = match clauses.take() {
+                            Some(previous) if continues(&previous) => Some(previous),
+                            Some(previous) => {
+                                previous.end();
+                                None
+                            }
+                            None => None,
+                        };
+                        let (program, source) = match &extended {
+                            Some(previous) => {
+                                let combined = format!("{}\n{source}", previous.source);
                                 (ivy_parse::parse(&combined).unwrap_or(program), combined)
                             }
-                            _ => (program, source),
+                            None => (program, source),
                         };
-                        let ok = state.typecheck_and_evaluate(&program, &source, "<repl>");
-                        clauses = group.filter(|_| ok).map(|name| (name, source));
+                        clauses = match (state.typecheck_and_evaluate(&program, &source, None), group) {
+                            (Outcome::Ran, Some(name)) => Some(Group {
+                                name,
+                                source,
+                                held: None,
+                            }),
+                            (Outcome::Ran, None) | (Outcome::Failed, _) => None,
+                            (Outcome::Rejected(rejected), group) => match (&*rejected.error, group) {
+                                (
+                                    TypeError::NonExhaustive {
+                                        position: MissingIn::Clauses { name: function },
+                                        ..
+                                    },
+                                    Some(name),
+                                ) if *function == name => {
+                                    println!("{}: waiting for its other clauses", rejected.error);
+                                    Some(Group {
+                                        name,
+                                        source,
+                                        held: Some(rejected),
+                                    })
+                                }
+                                (error, _) => {
+                                    // A clause may name a function that is entered after it
+                                    let block_hint = match error {
+                                        TypeError::UndefinedVariable { .. } => {
+                                            ". functions that call each other go in together, between :{ and :}"
+                                        }
+                                        _ => "",
+                                    };
+                                    state.show_rejected(rejected, &source);
+                                    // Clauses already held stay: only what failed to extend them is dropped
+                                    let kept = extended.filter(|previous| previous.held.is_some());
+                                    if let Some(previous) = &kept {
+                                        println!(
+                                            "`{}` is still waiting for its other clauses{block_hint}",
+                                            previous.name
+                                        );
+                                    }
+                                    kept
+                                }
+                            },
+                        };
                     }
                     Err(e) => {
                         if is_incomplete_input(&input_buffer, &e) {

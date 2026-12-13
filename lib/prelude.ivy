@@ -238,7 +238,7 @@ fn isSome(Some(_)): Bool => True;
 fn isNone(opt) => not isSome(opt);
 
 fn unwrap(Some(x)) => x;
--- Note: unwrap(None) is a runtime error
+fn unwrap(None) => panic("unwrap called on None");
 
 fn unwrapOr(None, default) => default;
 fn unwrapOr(Some(x), _) => x;
@@ -259,10 +259,10 @@ fn isOk(Err(_)): Bool => False;
 fn isErr(r) => not isOk(r);
 
 fn unwrapOk(Ok(x)) => x;
--- Note: unwrapOk(Err(_)) is a runtime error
+fn unwrapOk(Err(_)) => panic("unwrapOk called on Err");
 
 fn unwrapErr(Err(e)) => e;
--- Note: unwrapErr(Ok(_)) is a runtime error
+fn unwrapErr(Ok(_)) => panic("unwrapErr called on Ok");
 
 fn mapOk(f: T -> U, Ok(x)): Result<U, E> => Ok(f(x));
 fn mapOk(f: T -> U, Err(e)): Result<U, E> => Err(e);

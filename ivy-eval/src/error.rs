@@ -1,8 +1,24 @@
+use ivy_types::ModuleId;
 use ivy_utils::Span;
 use miette::Diagnostic;
 use thiserror::Error;
 
 pub type EvalResult<T> = Result<T, EvalError>;
+
+/// Where a piece of code was written: what a span in it is an offset into
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// An imported module or the prelude
+    Module(ModuleId),
+    /// What the interpreter was handed to run, counted from 0: a file, or one input of a REPL session
+    Input(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallSite {
+    pub origin: Origin,
+    pub span: Span,
+}
 
 /// What a checked program can still fail with, then `IllTyped` for what the checker should have ruled out
 #[derive(Error, Debug, Diagnostic)]
@@ -23,10 +39,28 @@ pub enum EvalError {
         span: Span,
     },
 
+    #[error("panic: {message}")]
+    #[diagnostic(code(ivy::eval::panic))]
+    Panic {
+        message: String,
+        #[label("panicked here")]
+        span: Span,
+    },
+
+    #[error("not written yet: {message}")]
+    #[diagnostic(code(ivy::eval::todo), help("this code path ends in a `todo`; write it to go on"))]
+    Todo {
+        message: String,
+        #[label("this `todo` was reached")]
+        span: Span,
+    },
+
+    // TODO(gtr): a trait whose own type isn't its methods' first parameter is dispatched on the first argument. a
+    // method then gets values of another type and lands here, from a file too
     #[error("Pattern match failed: no matching clause")]
     #[diagnostic(
         code(ivy::eval::match_failed),
-        help("consider adding a wildcard arm `_ => ...` to handle unmatched values")
+        help("the checker saw these patterns cover every case, and this value still matched none. two known gaps do that: a value made before its type was redeclared, and a method of a trait whose own type isn't its first parameter")
     )]
     MatchFailed {
         #[label("no pattern matched this value")]
@@ -49,16 +83,22 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("error while running module {module}: {inner}")]
-    #[diagnostic(code(ivy::eval::module_run_error))]
-    InModule { module: String, inner: Box<EvalError> },
+    /// An error from code written somewhere other than the input being run: `inner`'s span is in `origin`'s text
+    #[error("{inner}")]
+    #[diagnostic(code(ivy::eval::raised_elsewhere))]
+    RaisedIn {
+        origin: Origin,
+        inner: Box<EvalError>,
+        /// The outermost call that led into other code; none for a module that failed while it was loading
+        called_from: Option<CallSite>,
+    },
 
     #[error("`{name}` isn't available: module `{module}` failed while loading")]
     #[diagnostic(code(ivy::eval::module_failed))]
     ModuleFailed {
         name: String,
         module: String,
-        #[label("`{module}` stopped before it defined this")]
+        #[label("`{module}` stopped before this was defined")]
         span: Span,
     },
 

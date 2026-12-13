@@ -1,0 +1,15 @@
+--- stdout
+before
+--- stderr
+ivy::eval::todo
+
+  × not written yet: describe a number
+   ╭─[ivy/tests/run/todo.ivy:1:37]
+ 1 │ fn describe(number: Int): String => todo("describe a number");
+   ·                                     ────────────┬────────────
+   ·                                                 ╰── this `todo` was reached
+ 2 │ 
+   ╰────
+  help: this code path ends in a `todo`; write it to go on
+
+--- exit 1

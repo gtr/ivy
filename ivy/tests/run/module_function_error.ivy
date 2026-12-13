@@ -1,0 +1,5 @@
+import Ratio;
+
+println(show(Ratio.divide(10, 2)));
+println(show(Ratio.divide(10, 0)));
+println("not reached");

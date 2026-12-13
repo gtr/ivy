@@ -67,7 +67,7 @@ impl FieldPattern {
 pub fn collect_pattern_idents<'a>(pattern: &'a Pattern, idents: &mut Vec<&'a Ident>) {
     match pattern {
         Pattern::Var(ident) => idents.push(ident),
-        Pattern::Tuple { elements } | Pattern::List { elements } => {
+        Pattern::Tuple { elements } | Pattern::List { elements } | Pattern::Constructor { args: elements, .. } => {
             for pat in elements {
                 collect_pattern_idents(&pat.node, idents);
             }
@@ -85,6 +85,6 @@ pub fn collect_pattern_idents<'a>(pattern: &'a Pattern, idents: &mut Vec<&'a Ide
             }
         }
         Pattern::Or { left, .. } => collect_pattern_idents(&left.node, idents),
-        Pattern::Wildcard | Pattern::Lit(_) | Pattern::Constructor { .. } => {}
+        Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

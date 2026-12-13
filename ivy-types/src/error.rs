@@ -24,6 +24,19 @@ pub enum TypeWarning {
         covered_by: Option<Span>,
     },
 
+    #[error("unreachable pattern in `match`")]
+    #[diagnostic(
+        code(ivy::types::unreachable_pattern),
+        severity(Warning),
+        help("the arms above already match every value this one does: it never runs")
+    )]
+    UnreachableArm {
+        #[label(primary, "this arm can never match")]
+        span: Span,
+        #[label("already covered here")]
+        covered_by: Option<Span>,
+    },
+
     #[error("shadowed name: {name}")]
     #[diagnostic(code(ivy::types::shadowed_name), severity(Warning))]
     ShadowedName {
@@ -32,6 +45,159 @@ pub enum TypeWarning {
         #[label("shadows {provider}'s {name}")]
         span: Span,
     },
+}
+
+/// The patterns that leave a case unmatched
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingIn {
+    Match,
+    /// The clauses of the function or method `name`
+    Clauses {
+        name: String,
+    },
+    Let,
+    Parameter,
+}
+
+/// What arms or clauses leave unmatched
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Missing {
+    /// Nothing narrower than "any value" describes it: no arm or clause takes whatever the others don't
+    Anything,
+    Cases {
+        shown: Vec<String>,
+        rest: Rest,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    None,
+    More,
+}
+
+/// Why the cases are missing: no pattern takes them, or the only ones that do have a guard, which can be false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Patterns,
+    Guards,
+}
+
+impl Missing {
+    /// The cases one after another, each between two `quote`s; `_` for anything and `...` for more
+    fn list(&self, quote: &str) -> String {
+        match self {
+            Missing::Anything => format!("{quote}_{quote}"),
+            Missing::Cases { shown, rest } => {
+                let mut cases: Vec<String> = shown.iter().map(|case| format!("{quote}{case}{quote}")).collect();
+                if let Rest::More = rest {
+                    cases.push("...".to_string());
+                }
+                cases.join(", ")
+            }
+        }
+    }
+}
+
+impl MissingIn {
+    fn message(&self, missing: &Missing, cause: Cause) -> String {
+        match (self, missing, cause) {
+            (MissingIn::Match, Missing::Anything, _) => "non-exhaustive patterns: some values match no arm".to_string(),
+            (MissingIn::Match, Missing::Cases { shown: _, rest: _ }, _) => {
+                format!("non-exhaustive patterns, missing: {}", missing.list(""))
+            }
+            (MissingIn::Clauses { name }, Missing::Anything, Cause::Guards) => {
+                format!("`{name}` needs a last clause without a guard")
+            }
+            (MissingIn::Clauses { name }, Missing::Anything, Cause::Patterns) => {
+                format!("`{name}` needs a clause that takes any value")
+            }
+            (MissingIn::Let, Missing::Anything, _) => "this `let` pattern doesn't fit every value".to_string(),
+            (MissingIn::Let, Missing::Cases { shown: _, rest: _ }, _) => {
+                format!(
+                    "this `let` pattern doesn't fit every value: it has no case for {}",
+                    missing.list("`")
+                )
+            }
+            (MissingIn::Parameter, Missing::Anything, _) => {
+                "this parameter's pattern doesn't fit every value".to_string()
+            }
+            (MissingIn::Parameter, Missing::Cases { shown: _, rest: _ }, _) => {
+                format!(
+                    "this parameter's pattern doesn't fit every value: it has no case for {}",
+                    missing.list("`")
+                )
+            }
+            (MissingIn::Clauses { name }, Missing::Cases { shown, rest }, _) => {
+                let cases = match (shown.len(), rest) {
+                    (1, Rest::None) => "a case",
+                    _ => "cases",
+                };
+                format!("`{name}` is missing {cases} for {}", missing.list("`"))
+            }
+        }
+    }
+
+    fn label(&self, missing: &Missing) -> String {
+        match (self, missing) {
+            (MissingIn::Match, Missing::Anything) => "not every value of this is matched".to_string(),
+            (MissingIn::Match, Missing::Cases { shown: _, rest: _ }) => {
+                format!("this value can be {}", missing.list(""))
+            }
+            (MissingIn::Clauses { name: _ }, Missing::Anything) => "its clauses don't take every value".to_string(),
+            (MissingIn::Let | MissingIn::Parameter, Missing::Anything) => "other values don't match this".to_string(),
+            (MissingIn::Let | MissingIn::Parameter, Missing::Cases { shown: _, rest: _ }) => {
+                format!("not matched by this: {}", missing.list("`"))
+            }
+            (MissingIn::Clauses { name: _ }, Missing::Cases { shown: _, rest: _ }) => {
+                format!("no clause takes {}", missing.list("`"))
+            }
+        }
+    }
+
+    fn help(&self, missing: &Missing, cause: Cause) -> String {
+        match (self, cause) {
+            (MissingIn::Match, Cause::Patterns) => match missing {
+                Missing::Anything => "end with an arm that takes anything: a name, or `_`".to_string(),
+                Missing::Cases { shown: _, rest: _ } => {
+                    format!("add arms for: {}, or use `_` to catch all", missing.list(""))
+                }
+            },
+            (MissingIn::Match, Cause::Guards) => match missing {
+                Missing::Anything => {
+                    "a guard can be false, and then the next arm is tried: end with an arm that has no guard"
+                        .to_string()
+                }
+                Missing::Cases { shown: _, rest: _ } => format!(
+                    "add arms for: {}, or use `_` to catch all (an arm with a guard doesn't count)",
+                    missing.list("")
+                ),
+            },
+            (MissingIn::Let, _) => {
+                "a `let` has one pattern, which has to fit whatever the value is. use `match` to say what happens for \
+                 each case"
+                    .to_string()
+            }
+            (MissingIn::Parameter, _) => {
+                "a lambda has one clause, and its parameters have to fit whatever it is given. take the value whole \
+                 and use `match` in the body"
+                    .to_string()
+            }
+            (MissingIn::Clauses { name: _ }, Cause::Guards) => {
+                "a guard can be false, and then the next clause is tried: end with a clause that has no guard"
+                    .to_string()
+            }
+            (MissingIn::Clauses { name: _ }, Cause::Patterns) => match missing {
+                Missing::Anything => "end with a clause whose patterns are names or `_`. if the values it would take \
+                                      should never happen, say so: call `panic` there"
+                    .to_string(),
+                Missing::Cases { shown: _, rest: _ } => {
+                    "add a clause for each. if a case should never happen, say so: end with a clause that calls `panic`"
+                        .to_string()
+                }
+            },
+        }
+    }
 }
 
 /// Where a name a module uses without defining it comes from
@@ -265,16 +431,36 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("non-exhaustive patterns, missing: {}", missing.join(", "))]
+    #[error("a `match` needs at least one arm")]
     #[diagnostic(
-        code(ivy::types::non_exhaustive),
-        help("add arms for: {}, or use `_` to catch all{guarded}", missing.join(", "))
+        code(ivy::types::empty_match),
+        help("add an arm for each case, or `| _ => ...` to match every value")
     )]
+    EmptyMatch {
+        #[label("no arm handles this value")]
+        span: Span,
+    },
+
+    #[error("field `{field}` is matched twice")]
+    #[diagnostic(
+        code(ivy::types::duplicate_field_pattern),
+        help("a record pattern names each field once; put both conditions in one pattern, or drop one")
+    )]
+    DuplicateFieldPattern {
+        field: String,
+        #[label(primary, "`{field}` is matched again here")]
+        span: Span,
+        #[label("first matched here")]
+        earlier_span: Span,
+    },
+
+    #[error("{}", position.message(missing, *cause))]
+    #[diagnostic(code(ivy::types::non_exhaustive), help("{}", position.help(missing, *cause)))]
     NonExhaustive {
-        missing: Vec<String>,
-        /// Empty, or a note that arms with guards don't count
-        guarded: &'static str,
-        #[label("this value can be {}", missing.join(", "))]
+        missing: Missing,
+        position: MissingIn,
+        cause: Cause,
+        #[label("{}", position.label(missing))]
         span: Span,
     },
 
@@ -539,6 +725,8 @@ impl TypeError {
             | TypeError::PatternMismatch { span, .. }
             | TypeError::OrPatternBindingMismatch { span, .. }
             | TypeError::NonExhaustive { span, .. }
+            | TypeError::EmptyMatch { span }
+            | TypeError::DuplicateFieldPattern { span, .. }
             | TypeError::DuplicateDefinition { span, .. }
             | TypeError::DuplicateType { span, .. }
             | TypeError::DuplicateValue { span, .. }

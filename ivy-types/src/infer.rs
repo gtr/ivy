@@ -7,9 +7,9 @@
 //!
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
 use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
-use crate::error::{Provider, TypeError, TypeResult, TypeWarning};
+use crate::error::{MissingIn, Provider, TypeError, TypeResult, TypeWarning};
 use crate::ir;
-use crate::patterns::{exhaustiveness, ConstructorScope};
+use crate::patterns::{self, Unreachable};
 use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
 use crate::subst::Subst;
 use crate::suggest::did_you_mean;
@@ -25,6 +25,7 @@ use ivy_syntax::{
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
+use std::slice;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Definition {
@@ -101,6 +102,7 @@ pub(crate) struct CheckedParams {
     pub(crate) rest: Option<Type>,
 }
 
+#[derive(Clone)]
 struct FieldObligation {
     obj: Type,
     field: String,
@@ -108,12 +110,13 @@ struct FieldObligation {
     span: Span,
 }
 
+#[derive(Clone)]
 pub struct TypeChecker {
     gen: TypeVarGen,
     pub subst: Subst,
     pub registry: TypeRegistry,
     pub module: ModuleId,
-    pub(crate) prelude_module: Option<ModuleId>,
+    pub prelude_module: Option<ModuleId>,
     pub loaded_modules: HashSet<String>,
     /// Each module is checked once, so every importer sees the same type IDs
     pub(crate) checked_modules: HashMap<String, ModuleExports>,
@@ -636,6 +639,14 @@ impl TypeChecker {
         self.check(value, expected, env)
     }
 
+    pub(crate) fn check_irrefutable(&self, pattern: &ir::Pattern, position: MissingIn) -> TypeResult<()> {
+        let alone = patterns::Row {
+            patterns: slice::from_ref(pattern),
+            guard: None,
+        };
+        patterns::check_coverage(&[alone], position, pattern.span, self)
+    }
+
     /// A `let` binds its names only as a statement of a `do` block; the caller decides where they reach
     fn infer_let(
         &mut self,
@@ -648,6 +659,7 @@ impl TypeChecker {
         let value_ir = self.check_annotated(value, ty_ann, env)?;
 
         let (pattern_ir, bindings) = self.infer_pattern(pattern, &value_ir.ty, env)?;
+        self.check_irrefutable(&pattern_ir, MissingIn::Let)?;
         let stmt = ir::Stmt::Let {
             pattern: pattern_ir,
             mutability: ir::Mutability::of_let(is_mut),
@@ -708,6 +720,9 @@ impl TypeChecker {
     ) -> TypeResult<(ir::ExprKind, Type)> {
         let scrutinee_ir = self.infer(scrutinee, env)?;
         let scrutinee_ty = scrutinee_ir.ty.clone();
+        if arms.is_empty() {
+            return Err(TypeError::EmptyMatch { span: scrutinee.span });
+        }
 
         let mut result_ty = expected.map(|expected| (expected.ty.clone(), expected.because));
         let mut arm_irs = Vec::with_capacity(arms.len());
@@ -729,35 +744,20 @@ impl TypeChecker {
             };
             arm_irs.push(ir::Arm { pattern, guard, body });
         }
-        if arms.is_empty() {
-            let kind = ir::ExprKind::Match {
-                scrutinee: Box::new(scrutinee_ir),
-                arms: arm_irs,
-            };
-            return Ok((kind, self.gen.fresh_type()));
-        }
-        let patterns: Vec<&Pattern> = arms
+        let rows: Vec<patterns::Row> = arm_irs
             .iter()
-            .filter(|arm| arm.guard.is_none())
-            .map(|arm| &arm.pattern.node)
+            .map(|arm| patterns::Row {
+                patterns: slice::from_ref(&arm.pattern),
+                guard: arm.guard.as_ref(),
+            })
             .collect();
-        let resolved_ty = self.subst.apply(&scrutinee_ty);
-        let scope = ConstructorScope {
-            registry: &self.registry,
-            env,
-        };
-        exhaustiveness::check_exhaustiveness(&resolved_ty, &patterns, scope, scrutinee.span).map_err(|error| {
-            match error {
-                TypeError::NonExhaustive { missing, span, .. } if arms.iter().any(|arm| arm.guard.is_some()) => {
-                    TypeError::NonExhaustive {
-                        missing,
-                        guarded: " (an arm with a guard doesn't count)",
-                        span,
-                    }
-                }
-                error => error,
-            }
-        })?;
+        patterns::check_coverage(&rows, MissingIn::Match, scrutinee.span, self)?;
+        for Unreachable { row, covered_by } in patterns::unreachable_rows(&rows, &self.registry) {
+            self.warnings.push(TypeWarning::UnreachableArm {
+                span: arm_irs[row].pattern.span,
+                covered_by: covered_by.map(|earlier| arm_irs[earlier].pattern.span),
+            });
+        }
 
         let ty = match result_ty {
             Some((ty, _)) => ty,
@@ -788,6 +788,9 @@ impl TypeChecker {
             env,
         )?;
 
+        for pattern in &params.patterns {
+            self.check_irrefutable(pattern, MissingIn::Parameter)?;
+        }
         let body_env = env.extend(params.bindings);
         let body_ir = match return_ty {
             Some(ann) => {
@@ -957,12 +960,6 @@ impl TypeChecker {
             },
             ty => Err(TypeError::not_a_record(&ty, span)),
         }
-    }
-
-    pub(crate) fn forget_pending(&mut self, constraints: Vec<(TraitConstraint, Span)>) {
-        self.constraints = constraints;
-        self.assumed_constraints.clear();
-        self.field_obligations.clear();
     }
 
     pub fn resolve_field_obligations(&mut self) -> TypeResult<()> {
@@ -1214,6 +1211,16 @@ impl TypeChecker {
                     ));
                 };
                 let ctor_ty = self.instantiate(&scheme, span);
+                let declared = self.registry.constructor(ctor);
+                let (owner, arity) = (declared.owner, declared.arity);
+                // TODO(gtr): the name outlives the constructor when the repl redeclares its type without it. it
+                // should go out of scope then, for expressions too
+                if !self.registry.constructors_of(owner).contains(&ctor) {
+                    return Err(TypeError::undefined_constructor(&name.name.name, name.name.span, None));
+                }
+                if args.len() != arity {
+                    return Err(TypeError::arity_mismatch(&name.to_string(), arity, args.len(), span));
+                }
 
                 // The constructor should be a function type (for constructors with args)
                 // or a plain type (for nullary constructors like None)
@@ -1261,7 +1268,14 @@ impl TypeChecker {
                 unify_with_subst(&head_ty, &expected, &mut self.subst, span).map_err(doesnt_match)?;
 
                 let mut patterns = Vec::with_capacity(fields.len());
-                for field in fields {
+                for (i, field) in fields.iter().enumerate() {
+                    if let Some(earlier) = fields[..i].iter().find(|earlier| earlier.name.name == field.name.name) {
+                        return Err(TypeError::DuplicateFieldPattern {
+                            field: field.name.name.clone(),
+                            span: field.span,
+                            earlier_span: earlier.span,
+                        });
+                    }
                     let declared =
                         info.fields.iter().find(|f| f.name == field.name.name).ok_or_else(|| {
                             TypeError::undefined_field(&name.to_string(), &field.name.name, field.span)
@@ -1761,7 +1775,7 @@ mod tests {
         assert!(matches!(error, TypeError::NonExhaustive { .. }));
         assert_eq!(
             miette::Diagnostic::help(&error).map(|help| help.to_string()),
-            Some("add arms for: _, or use `_` to catch all (an arm with a guard doesn't count)".to_string())
+            Some("a guard can be false, and then the next arm is tried: end with an arm that has no guard".to_string())
         );
     }
 
@@ -1896,11 +1910,120 @@ mod tests {
         let pair = "let addPair = fn ((left, right)) => left + right;\nlet total: Int = addPair((1, 2));";
         assert!(check_program(pair).is_ok());
         let wrapped =
-            "type Box = Full(Int) | Empty;\nlet open = fn (Full(content)) => content;\nlet count: Int = open(Full(1));";
+            "type Box = Full(Int);\nlet open = fn (Full(content)) => content;\nlet count: Int = open(Full(1));";
         assert!(check_program(wrapped).is_ok());
         let not_a_pair = "let addPair = fn ((left, right)) => left + right;\nlet total = addPair(5);";
         let error = check_program(not_a_pair).expect_err("5 is not a pair");
         assert!(matches!(error, TypeError::Mismatch { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_pattern_standing_alone_must_fit_every_value() {
+        let types = "type Option<a> = None | Some(a);\ntype Box = Full(Int);\ntype Point = { x: Int, y: Int };\n";
+        let rejected = [
+            (
+                "let Some(inner) = Some(1);",
+                MissingIn::Let,
+                "this `let` pattern doesn't fit every value: it has no case for `None`",
+            ),
+            (
+                "fn firstOf(items: [Int]): Int => do { let [first, ..] = items; first };",
+                MissingIn::Let,
+                "this `let` pattern doesn't fit every value: it has no case for `[]`",
+            ),
+            (
+                "let (0, second) = (1, 2);",
+                MissingIn::Let,
+                "this `let` pattern doesn't fit every value",
+            ),
+            (
+                "let Point { x = 0, y } = Point { x = 1, y = 2 };",
+                MissingIn::Let,
+                "this `let` pattern doesn't fit every value",
+            ),
+            (
+                "let open = fn (Some(content)) => content + 1;",
+                MissingIn::Parameter,
+                "this parameter's pattern doesn't fit every value: it has no case for `None`",
+            ),
+            (
+                "let add = fn ((left, right), True) => left + right;",
+                MissingIn::Parameter,
+                "this parameter's pattern doesn't fit every value: it has no case for `False`",
+            ),
+        ];
+        for (source, expected, message) in rejected {
+            let error = check_program(&format!("{types}{source}")).expect_err("the pattern can fail");
+            assert!(
+                matches!(&error, TypeError::NonExhaustive { position, .. } if *position == expected),
+                "{source}: {error:?}"
+            );
+            assert_eq!(error.to_string(), message, "{source}");
+        }
+        let accepted = [
+            "let (first, (second, _)) = (1, (2, 3));",
+            "let Full(content) = Full(1);",
+            "let Point { x, y = _ } = Point { x = 1, y = 2 };",
+            "let whole = Some(1);",
+            "fn sum(pair: (Int, Int)): Int => do { let (left, right) = pair; left + right };",
+            "let open = fn (Full(content), (left, _), ()) => content + left;",
+        ];
+        for source in accepted {
+            let result = check_program(&format!("{types}{source}"));
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_top_level_pattern_let_defines_its_names() {
+        let accepted = [
+            "let (first, second) = (1, \"one\");\nlet total: Int = first + 1;\nlet text: String = second;",
+            "let total: Int = first + 1;\nlet (first, second) = (1, 2);",
+            "type Box = Full(Int);\nlet Full(content) = Full(1);\nlet more: Int = content + 1;",
+            "type Point = { x: Int, y: Int };\nlet Point { x, y = height } = Point { x = 1, y = 2 };\nlet area: Int = x * height;",
+            "fn double(number: Int): Int => number * 2;\nlet (twice, same) = (double, fn (value) => value);\n\
+             let four: Int = twice(same(2));",
+        ];
+        for source in accepted {
+            let result = check_program(source);
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+        type Rejects = fn(&TypeError) -> bool;
+        let rejected: [(&str, Rejects); 7] = [
+            (
+                "let (first, second) = (1, \"one\");\nlet total: Int = second;",
+                |error| matches!(error, TypeError::Mismatch { .. }),
+            ),
+            (
+                "let (same, other) = (fn (value) => value, 1);\nlet pair = (same(1), same(\"text\"));",
+                |error| matches!(error, TypeError::Mismatch { .. }),
+            ),
+            ("let (first, second) = (1, 2);\nlet first = 3;", |error| {
+                matches!(error, TypeError::DuplicateValue { .. })
+            }),
+            ("let (first, second) = (first, 2);", |error| {
+                matches!(error, TypeError::UndefinedVariable { .. })
+            }),
+            ("let first :: String;\nlet (first, second) = (1, 2);", |error| {
+                matches!(error, TypeError::Mismatch { .. })
+            }),
+            (
+                "let first :: String;\n\
+                 fn shout() => first ++ \"!\";\n\
+                 let (first, second) = (1, size());\n\
+                 fn size() => do { let unused = shout; 2 };",
+                |error| matches!(error, TypeError::Mismatch { .. }),
+            ),
+            ("let (add, zero) = (fn (left, right) => left + right, 0);", |error| {
+                matches!(error, TypeError::AmbiguousConstraint { .. })
+            }),
+        ];
+        for (source, rejects) in rejected {
+            let error = check_program(source).expect_err(source);
+            assert!(rejects(&error), "{source}: {error:?}");
+        }
+        let signed = "let first :: Int;\nlet (first, second) = (1, 2);\nlet more: Int = first + second;";
+        assert!(check_program(signed).is_ok());
     }
 
     #[test]
@@ -2884,6 +3007,114 @@ mod tests {
                 .map_err(|error| (error.to_string(), error.help().map(|help| help.to_string())));
             assert_eq!(result, expected, "{code}");
         }
+    }
+
+    #[test]
+    fn a_rejected_input_changes_nothing() {
+        // Each session ends with an input that only checks if an earlier, rejected one left something behind
+        let sessions: &[&[(&str, bool)]] = &[
+            &[
+                (
+                    "trait Describe<a> { fn describe(value: a): String; fn loud(value: a): String if 1 > 2 => \"!\"; }",
+                    false,
+                ),
+                ("impl Describe for Int { fn describe(number) => \"number\"; }", false),
+            ],
+            &[
+                ("type Colour = Red | Green; let broken: Int = \"text\";", false),
+                ("let colour = Red;", false),
+                ("let colour: Colour = Colour;", false),
+            ],
+            &[
+                (
+                    "type Point = { x: Int }; impl Show for Point { fn show(point) => 5; }",
+                    false,
+                ),
+                ("let point = Point { x = 1 };", false),
+            ],
+            &[("let first = 1; let second: Int = \"text\";", false), ("first;", false)],
+        ];
+        for inputs in sessions {
+            let sources: Vec<&str> = inputs.iter().map(|(source, _)| *source).collect();
+            let (_, results) = check_inputs_with_modules("rejected-input-state", &[], &sources);
+            let checked: Vec<bool> = results.iter().map(Result::is_ok).collect();
+            let expected: Vec<bool> = inputs.iter().map(|(_, checks)| *checks).collect();
+            assert_eq!(checked, expected, "{sources:?}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_cannot_name_a_constructor_its_type_dropped() {
+        for arms in [
+            "| Green => 0 | Red => 1 | Blue => 2",
+            "| Red => 1 | Blue => 2 | Green => 0",
+        ] {
+            let (mut checker, mut env, mut loader) = with_prelude();
+            let inputs = [
+                "type Color = Red | Green;".to_string(),
+                "type Color = Blue | Red;".to_string(),
+                format!("fn name(color: Color): Int => match color with {arms} end;"),
+            ];
+            let results = inputs.map(|input| {
+                let program = ivy_parse::parse(&input).expect("parse failed");
+                crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
+            });
+            assert!(
+                matches!(&results, [Ok(()), Ok(()), Err(TypeError::UndefinedConstructor { name, .. })] if name == "Green"),
+                "{arms}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_constructor_pattern_takes_exactly_its_arguments() {
+        let cases = [
+            ("| Pair => 1 | Nothing => 0", 0),
+            ("| Pair(left) => 1 | Nothing => 0", 1),
+            ("| Pair => 1", 0),
+            ("| Pair(left, right, extra) => 1 | Nothing => 0", 3),
+        ];
+        for (arms, given) in cases {
+            let source =
+                format!("type Pair = | Pair(Int, Int) | Nothing;\nfn probe(value) => match value with {arms} end;");
+            let error = check_program(&source).expect_err("the argument count is wrong");
+            assert!(
+                matches!(error, TypeError::ArityMismatch { expected: 2, found, .. } if found == given),
+                "{arms}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_pattern_names_a_field_once() {
+        let source = "type Switch = { on: Bool, level: Int };\n\
+                      fn probe(switch: Switch): Int => match switch with\n\
+                      | Switch { on = True, level = 0, on = False } => 1\n\
+                      | _ => 2\n\
+                      end;";
+        let error = check_program(source).expect_err("`on` is matched twice");
+        let TypeError::DuplicateFieldPattern {
+            field,
+            span,
+            earlier_span,
+        } = error
+        else {
+            panic!("expected a duplicate field, got {error:?}");
+        };
+        assert_eq!(field, "on");
+        assert_eq!(
+            (
+                &source[earlier_span.start..earlier_span.end],
+                &source[span.start..span.end]
+            ),
+            ("on = True", "on = False")
+        );
+    }
+
+    #[test]
+    fn a_match_without_arms_is_rejected_as_such() {
+        let error = check_program("fn probe(value: Int): Int => match value with end;").expect_err("no arms");
+        assert!(matches!(error, TypeError::EmptyMatch { .. }), "{error:?}");
     }
 
     #[test]

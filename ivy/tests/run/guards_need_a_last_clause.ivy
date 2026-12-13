@@ -1,0 +1,4 @@
+fn classify(temperature) if temperature > 30 => "hot";
+fn classify(temperature) if temperature <= 30 => "not hot";
+
+println(classify(40));

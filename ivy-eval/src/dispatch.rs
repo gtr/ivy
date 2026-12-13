@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::builtins::EQUAL;
-use crate::error::{EvalError, EvalResult};
+use crate::error::{EvalError, EvalResult, Origin};
 use crate::eval::Evaluator;
 use crate::value::{Function, Value};
 use ivy_types::ir::{ImplDef, Method, TraitDef};
@@ -72,7 +72,7 @@ impl DispatchKey {
 }
 
 impl TraitMethods {
-    pub(crate) fn install_impl(&mut self, impl_def: &ImplDef) {
+    pub(crate) fn install_impl(&mut self, impl_def: &ImplDef, origin: Origin) {
         let ImplDef {
             trait_id,
             head,
@@ -80,13 +80,14 @@ impl TraitMethods {
             span: _,
         } = impl_def;
         if let Some(key) = DispatchKey::of_type(head) {
-            self.impls.insert((*trait_id, key), method_values(methods).collect());
+            self.impls
+                .insert((*trait_id, key), method_values(methods, origin).collect());
         }
     }
 
-    pub(crate) fn install_defaults(&mut self, trait_def: &TraitDef) {
+    pub(crate) fn install_defaults(&mut self, trait_def: &TraitDef, origin: Origin) {
         let TraitDef { trait_id, defaults } = trait_def;
-        for (name, value) in method_values(defaults) {
+        for (name, value) in method_values(defaults, origin) {
             self.defaults.insert((*trait_id, name), value);
         }
     }
@@ -101,14 +102,14 @@ impl TraitMethods {
     }
 }
 
-fn method_values(methods: &[Method]) -> impl Iterator<Item = (Arc<str>, Value)> + '_ {
+fn method_values(methods: &[Method], origin: Origin) -> impl Iterator<Item = (Arc<str>, Value)> + '_ {
     methods.iter().map(
-        |Method {
-             name,
-             ty: _,
-             arity,
-             clauses,
-         }| (name.clone(), Function::value(name.clone(), *arity, clauses)),
+        move |Method {
+                  name,
+                  ty: _,
+                  arity,
+                  clauses,
+              }| (name.clone(), Function::value(name.clone(), *arity, clauses, origin)),
     )
 }
 

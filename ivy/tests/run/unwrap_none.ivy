@@ -1,0 +1,5 @@
+fn firstOf(items: [Int]): Int => unwrap(head(items));
+
+println(show(firstOf([4, 5])));
+println(show(firstOf([])));
+println("not reached");

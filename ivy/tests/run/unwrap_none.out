@@ -1,0 +1,17 @@
+--- stdout
+4
+--- stderr
+ivy::eval::panic
+
+  × panic: unwrap called on None
+     ╭─[lib/prelude.ivy:241:20]
+ 240 │ fn unwrap(Some(x)) => x;
+ 241 │ fn unwrap(None) => panic("unwrap called on None");
+     ·                    ───────────────┬──────────────
+     ·                                   ╰── panicked here
+ 242 │ 
+     ╰────
+
+  called from ivy/tests/run/unwrap_none.ivy:1:34
+
+--- exit 1

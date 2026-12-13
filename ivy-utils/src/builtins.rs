@@ -42,6 +42,8 @@ builtins! {
     Print [ "print" ] arity 1: "a -> ()";
     Println [ "println" ] arity 1: "a -> ()";
     Show [ SHOW_METHOD, SHOW_ALIAS ] arity 1: "a -> String";
+    Panic [ "panic" ] arity 1: "String -> a";
+    Todo [ "todo" ] arity 1: "String -> a";
     ReadLine [ "__readLine" ] arity 0: "String";
     ReadInt [ "__readInt" ] arity 1: "String -> Int";
 

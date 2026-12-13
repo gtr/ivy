@@ -18,3 +18,4 @@ miette.workspace = true
 
 [dev-dependencies]
 similar-asserts.workspace = true
+proptest.workspace = true

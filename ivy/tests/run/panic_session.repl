@@ -1,0 +1,9 @@
+fn half(number: Int): Int => if number % 2 == 0 then number / 2 else panic("half of an odd number");
+half(4);
+half(3);
+1 + 1;
+let nothing: Option<Int> = None;
+unwrap(nothing);
+let later: Int = todo("pick a number");
+later;
+2 + 2;

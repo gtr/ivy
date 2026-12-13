@@ -1,0 +1,5 @@
+module Ratio;
+
+pub fn divide(total: Int, count: Int): Int => total / count;
+
+pub fn divider(count: Int) => fn (total) => total / count;

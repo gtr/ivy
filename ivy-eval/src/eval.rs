@@ -1,35 +1,33 @@
 use std::collections::HashMap;
+use std::iter;
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::builtins::{self, PreludeCtors};
 use crate::dispatch::TraitMethods;
-use crate::error::{EvalError, EvalResult};
+use crate::error::{CallSite, EvalError, EvalResult, Origin};
 use crate::eval_ops::literal_to_value;
 use crate::frame::{Frame, Slot};
 use crate::pattern::match_pattern;
 use crate::value::{vec_to_list, Closure, CtorInfo, Function, RecordShape, Value};
-use ivy_types::ir::{Arm, Clause, Expr, ExprKind, Item, LetBinder, LetDef, Module, Mutability, Stmt};
+use ivy_types::ir::{Arm, Clause, Expr, ExprKind, Item, LetBinder, LetDef, Module, Mutability, PatternDef, Stmt};
 use ivy_types::registry::TypeId;
 use ivy_types::{CtorId, DefId, ModuleId, Target, TypeChecker, TypeRegistry};
 use ivy_utils::{Builtin, Span};
 
-/// A tree-walking interpreter that runs the checker's typed IR.
-///
 /// A module's functions, impls and trait defaults are installed before any of its `let`s runs: a `let` can call
 /// any of them, wherever it is written. The `let`s then run in the order the checker gives its items.
 #[derive(Default)]
 pub struct Interpreter {
     globals: Globals,
     traits: TraitMethods,
-    /// Imported modules and the prelude, each run once; a module not here hasn't run yet
     modules: HashMap<ModuleId, ModuleState>,
 }
 
 enum ModuleState {
     Ran,
-    Failed,
+    Failed { cause: ModuleId },
 }
 
 #[derive(Default)]
@@ -81,34 +79,66 @@ impl Interpreter {
         Self::default()
     }
 
-    /// Run `module`, after every module the checker has checked that hasn't run yet; the value is the last item's
-    pub fn run(&mut self, checker: &TypeChecker, module: &Module) -> EvalResult<Value> {
-        let mut evaluator = Evaluator::new(self, checker);
+    pub fn run(&mut self, checker: &TypeChecker, module: &Module, input: u32) -> EvalResult<Value> {
+        let input = Origin::Input(input);
+        let mut evaluator = Evaluator::new(self, checker, input);
         // TODO(gtr): a module imported by an input the checker rejects stays in `checker.modules`, and runs here
         // before the next input that passes. its prints show up there. a rejected input should take its imports back
-        for imported in &checker.modules {
+        let mut modules = checker.modules.iter();
+        while let Some(imported) = modules.next() {
             if evaluator.interpreter.modules.contains_key(&imported.id) {
                 continue;
             }
+            let module_origin = Origin::Module(imported.id);
+            evaluator.origin = module_origin;
             if let Err(error) = evaluator.run_module(imported) {
                 // TODO(gtr): a module that failed is never run again. its names stay half-defined until :reset. an
                 // input should take effect whole or not at all
-                evaluator.interpreter.modules.insert(imported.id, ModuleState::Failed);
-                return Err(match checker.registry.module_name(imported.id) {
-                    Some(module) => EvalError::InModule {
-                        module: module.to_string(),
-                        inner: Box::new(error),
+                // Left unmarked, the modules after it would run ahead of the next input and a failure there would be
+                // reported as that input's
+                for unreached in iter::once(imported).chain(modules) {
+                    evaluator
+                        .interpreter
+                        .modules
+                        .entry(unreached.id)
+                        .or_insert(ModuleState::Failed { cause: imported.id });
+                }
+                return Err(match error {
+                    EvalError::RaisedIn {
+                        origin,
+                        inner,
+                        called_from: _,
+                    } if origin == module_origin => EvalError::RaisedIn {
+                        origin,
+                        inner,
+                        called_from: None,
                     },
-                    None => error,
+                    EvalError::RaisedIn {
+                        origin: _,
+                        inner: _,
+                        called_from: _,
+                    } => error,
+                    inner => EvalError::RaisedIn {
+                        origin: module_origin,
+                        inner: Box::new(inner),
+                        called_from: None,
+                    },
                 });
             }
             evaluator.interpreter.modules.insert(imported.id, ModuleState::Ran);
         }
-        evaluator.run_module(module)
+        evaluator.origin = input;
+        evaluator.run_module(module).map_err(|error| match error {
+            EvalError::RaisedIn {
+                origin,
+                inner,
+                called_from: _,
+            } if origin == input => *inner,
+            error => error,
+        })
     }
 }
 
-/// One run: the interpreter's state and the registry the run's IR refers to
 pub(crate) struct Evaluator<'r> {
     interpreter: &'r mut Interpreter,
     pub(crate) registry: &'r TypeRegistry,
@@ -119,10 +149,13 @@ pub(crate) struct Evaluator<'r> {
     frame: Frame,
     // Shared by the frame of every function call, which would otherwise allocate an empty one
     no_captures: Rc<[Slot]>,
+    /// The code being run was written in `origin`; the run itself started from `input`
+    origin: Origin,
+    input: Origin,
 }
 
 impl<'r> Evaluator<'r> {
-    fn new(interpreter: &'r mut Interpreter, checker: &'r TypeChecker) -> Self {
+    fn new(interpreter: &'r mut Interpreter, checker: &'r TypeChecker, input: Origin) -> Self {
         let mut evaluator = Evaluator {
             interpreter,
             registry: &checker.registry,
@@ -131,6 +164,8 @@ impl<'r> Evaluator<'r> {
             records: HashMap::new(),
             frame: Frame::default(),
             no_captures: Rc::new([]),
+            origin: input,
+            input,
         };
         if let Some(env) = &checker.prelude {
             evaluator.prelude = PreludeCtors::find(|name| env.constructor(name).map(|id| evaluator.ctor_info(id)));
@@ -180,13 +215,13 @@ impl<'r> Evaluator<'r> {
             match item {
                 Item::Fn(function) => {
                     let name = self.registry.def(function.def).name.clone();
-                    let value = Function::value(name, function.arity, &function.clauses);
+                    let value = Function::value(name, function.arity, &function.clauses, self.origin);
                     self.interpreter
                         .globals
                         .define(function.def, value, Mutability::Immutable);
                 }
-                Item::Impl(impl_def) => self.interpreter.traits.install_impl(impl_def),
-                Item::Trait(trait_def) => self.interpreter.traits.install_defaults(trait_def),
+                Item::Impl(impl_def) => self.interpreter.traits.install_impl(impl_def, self.origin),
+                Item::Trait(trait_def) => self.interpreter.traits.install_defaults(trait_def, self.origin),
                 Item::Let(_) => {}
             }
         }
@@ -212,9 +247,17 @@ impl<'r> Evaluator<'r> {
         let value = self.eval(value)?;
         match binder {
             LetBinder::Def(def, _) => self.interpreter.globals.define(*def, value.clone(), *mutability),
-            LetBinder::Pattern(pattern) => {
+            LetBinder::Pattern { pattern, defs } => {
                 if !match_pattern(pattern, &value, *mutability, &mut self.frame) {
                     return Err(EvalError::MatchFailed { span: pattern.span });
+                }
+                for PatternDef { local, def, scheme: _ } in defs {
+                    let bound = self.frame.get(*local).ok_or_else(|| EvalError::IllTyped {
+                        expected: "a value for each name the pattern binds".to_string(),
+                        found: "none".to_string(),
+                        span: pattern.span,
+                    })?;
+                    self.interpreter.globals.define(*def, bound.clone(), *mutability);
                 }
             }
         }
@@ -320,6 +363,7 @@ impl<'r> Evaluator<'r> {
             ExprKind::Lambda(lambda) => Value::Closure(Rc::new(Closure {
                 lambda: lambda.clone(),
                 captured: self.frame.captures(),
+                origin: self.origin,
             })),
 
             ExprKind::Field { object, field } => {
@@ -387,15 +431,17 @@ impl<'r> Evaluator<'r> {
             Target::Def(def) => match self.interpreter.globals.get(*def) {
                 Some(global) => Ok(global.value.clone()),
                 None => {
-                    let module = self.registry.def(*def).module;
-                    let failed = matches!(self.interpreter.modules.get(&module), Some(ModuleState::Failed));
-                    Err(match self.registry.module_name(module) {
-                        Some(module) if failed => EvalError::ModuleFailed {
+                    let cause = match self.interpreter.modules.get(&self.registry.def(*def).module) {
+                        Some(ModuleState::Failed { cause }) => self.registry.module_name(*cause),
+                        Some(ModuleState::Ran) | None => None,
+                    };
+                    Err(match cause {
+                        Some(module) => EvalError::ModuleFailed {
                             name: name.to_string(),
                             module: module.to_string(),
                             span,
                         },
-                        Some(_) | None => EvalError::UndefinedVariable {
+                        None => EvalError::UndefinedVariable {
                             name: name.to_string(),
                             span,
                         },
@@ -464,7 +510,6 @@ impl<'r> Evaluator<'r> {
         }
     }
 
-    /// The body of the first arm whose pattern and guard match, with the arm's locals bound
     fn select_arm<'e>(&mut self, scrutinee: &Expr, arms: &'e [Arm]) -> EvalResult<Option<&'e Expr>> {
         let value = self.eval(scrutinee)?;
         for Arm { pattern, guard, body } in arms {
@@ -509,6 +554,13 @@ impl<'r> Evaluator<'r> {
     }
 
     pub(crate) fn apply(&mut self, mut callee: Value, mut args: Vec<Value>, mut span: Span) -> EvalResult<Value> {
+        // The call an error from other code is reported as called from: the last of this chain of tail calls written
+        // in the run's input, or else the last written in the code that made the first
+        let mut entry = CallSite {
+            origin: self.origin,
+            span,
+        };
+        let mut site = self.origin;
         loop {
             if let Value::PartialApp {
                 callee: inner,
@@ -530,7 +582,12 @@ impl<'r> Evaluator<'r> {
                 };
                 match self.interpreter.traits.lookup_method(*trait_id, name, receiver) {
                     Some(method) => callee = method,
-                    None => return self.structural_tuple_method(*trait_id, name, &args, span),
+                    None => {
+                        let caller = self.enter(site);
+                        let mut result = self.structural_tuple_method(*trait_id, name, &args, span);
+                        self.leave(caller, entry, &mut result);
+                        return result;
+                    }
                 }
             }
 
@@ -551,11 +608,14 @@ impl<'r> Evaluator<'r> {
                 | Value::Variant { ctor: _, fields: _ }
                 | Value::PartialApp { callee: _, args: _ }
                 | Value::TraitMethod { trait_id: _, name: _ } => {
-                    return Err(EvalError::IllTyped {
+                    let caller = self.enter(site);
+                    let mut not_a_function = Err(EvalError::IllTyped {
                         expected: "a function".to_string(),
                         found: callee.type_name(),
                         span,
                     });
+                    self.leave(caller, entry, &mut not_a_function);
+                    return not_a_function;
                 }
             };
             if args.len() < arity {
@@ -566,11 +626,29 @@ impl<'r> Evaluator<'r> {
             }
 
             let extra_args = (args.len() > arity).then(|| args.split_off(arity));
-            let reduction = self.call(callable, args, span)?;
+            let tail_site = match callable {
+                Callable::Closure(closure) => closure.origin,
+                Callable::Function(function) => function.origin,
+                Callable::Builtin(_) | Callable::Constructor(_) => site,
+            };
+            let caller = self.enter(site);
+            // Spelled out: `and_then` with `ok_or` here costs about 2% of the depth a recursion can reach
+            let mut result = match self.call(callable, args, span) {
+                Ok(Some(reduction)) => Ok(reduction),
+                Ok(None) => Err(EvalError::MatchFailed { span }),
+                Err(error) => Err(error),
+            };
+            self.leave(caller, entry, &mut result);
+            let reduction = result?;
             if let Some(extra_args) = extra_args {
                 callee = match reduction {
                     Reduction::Value(value) => value,
-                    Reduction::TailCall { callee, args, span } => self.apply(callee, args, span)?,
+                    Reduction::TailCall { callee, args, span } => {
+                        let caller = self.enter(tail_site);
+                        let mut result = self.apply(callee, args, span);
+                        self.leave(caller, entry, &mut result);
+                        result?
+                    }
                 };
                 args = extra_args;
                 continue;
@@ -586,43 +664,90 @@ impl<'r> Evaluator<'r> {
                     callee = next;
                     args = next_args;
                     span = next_span;
+                    site = tail_site;
+                    if site == self.input || (site == self.origin && entry.origin != self.input) {
+                        entry = CallSite { origin: site, span };
+                    }
                 }
             }
         }
     }
 
-    fn call(&mut self, callable: Callable, args: Vec<Value>, span: Span) -> EvalResult<Reduction> {
+    fn enter(&mut self, origin: Origin) -> Origin {
+        mem::replace(&mut self.origin, origin)
+    }
+
+    /// The error is marked in place and out of line: by value, or inlined into `apply` and `call`, every ivy call
+    /// takes more stack
+    fn leave<T>(&mut self, caller: Origin, here: CallSite, result: &mut EvalResult<T>) {
+        #[cold]
+        #[inline(never)]
+        fn raised_in(error: &mut EvalError, left: Origin, here: CallSite, input: Origin) {
+            if let EvalError::RaisedIn {
+                origin: _,
+                inner: _,
+                called_from,
+            } = error
+            {
+                *called_from = called_from.filter(|site| site.origin == input).or(Some(here));
+                return;
+            }
+            // Stands in for the error only while it moves into the box
+            let inner = mem::replace(error, EvalError::MatchFailed { span: here.span });
+            *error = EvalError::RaisedIn {
+                origin: left,
+                inner: Box::new(inner),
+                called_from: Some(here),
+            };
+        }
+        let left = mem::replace(&mut self.origin, caller);
+        if left != here.origin {
+            if let Err(error) = result {
+                raised_in(error, left, here, self.input);
+            }
+        }
+    }
+
+    /// `None` if the arguments match no clause of a function, or not the parameters of a closure
+    fn call(&mut self, callable: Callable, args: Vec<Value>, span: Span) -> EvalResult<Option<Reduction>> {
         match callable {
             Callable::Closure(closure) => {
                 let saved = mem::replace(&mut self.frame, Frame::new(closure.captured.clone()));
-                let result = self.run_closure(closure, &args, span);
+                let caller = self.enter(closure.origin);
+                let mut result = self.run_closure(closure, &args);
                 self.frame = saved;
+                self.leave(caller, CallSite { origin: caller, span }, &mut result);
                 result
             }
             Callable::Function(function) => {
                 let saved = mem::replace(&mut self.frame, Frame::new(self.no_captures.clone()));
-                let result = self.run_function(function, &args, span);
+                let caller = self.enter(function.origin);
+                let mut result = self.run_function(function, &args);
                 self.frame = saved;
+                self.leave(caller, CallSite { origin: caller, span }, &mut result);
                 result
             }
-            Callable::Builtin(builtin) => builtins::call(builtin, &args, &self.prelude).map(Reduction::Value),
-            Callable::Constructor(ctor) => Ok(Reduction::Value(Value::Variant {
+            Callable::Builtin(builtin) => {
+                let value = builtins::call(builtin, &args, span, &self.prelude)?;
+                Ok(Some(Reduction::Value(value)))
+            }
+            Callable::Constructor(ctor) => Ok(Some(Reduction::Value(Value::Variant {
                 ctor: ctor.clone(),
                 fields: args,
-            })),
+            }))),
         }
     }
 
-    fn run_closure(&mut self, closure: &Closure, args: &[Value], span: Span) -> EvalResult<Reduction> {
+    fn run_closure(&mut self, closure: &Closure, args: &[Value]) -> EvalResult<Option<Reduction>> {
         for (param, arg) in closure.lambda.params.iter().zip(args) {
             if !match_pattern(param, arg, Mutability::Immutable, &mut self.frame) {
-                return Err(EvalError::MatchFailed { span });
+                return Ok(None);
             }
         }
-        self.eval_tail(&closure.lambda.body)
+        self.eval_tail(&closure.lambda.body).map(Some)
     }
 
-    fn run_function(&mut self, function: &Function, args: &[Value], span: Span) -> EvalResult<Reduction> {
+    fn run_function(&mut self, function: &Function, args: &[Value]) -> EvalResult<Option<Reduction>> {
         for Clause {
             params,
             guard,
@@ -636,9 +761,9 @@ impl<'r> Evaluator<'r> {
                 .zip(args)
                 .all(|(param, arg)| match_pattern(param, arg, Mutability::Immutable, &mut self.frame));
             if matched && self.guard_holds(guard.as_ref())? {
-                return self.eval_tail(body);
+                return self.eval_tail(body).map(Some);
             }
         }
-        Err(EvalError::MatchFailed { span })
+        Ok(None)
     }
 }

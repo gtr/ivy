@@ -1,9 +1,10 @@
+use std::collections::HashMap;
+
 use miette::{Diagnostic, NamedSource, Report};
 
-use ivy_eval::EvalError;
+use ivy_eval::{CallSite, EvalError, Origin};
 use ivy_parse::{ModuleLoader, ParseError};
-use ivy_syntax::Program;
-use ivy_types::{unreachable_clause_warnings, TypeChecker, TypeEnv, TypeError};
+use ivy_types::{TypeChecker, TypeError};
 
 fn report<E: Diagnostic + Send + Sync + 'static>(diagnostic: E, source: &str, filename: &str) {
     let report = Report::new(diagnostic).with_source_code(NamedSource::new(filename, source.to_string()));
@@ -14,23 +15,85 @@ pub(crate) fn print_parse_error(error: ParseError, source: &str, filename: &str)
     report(error, source, filename);
 }
 
-/// A module's run error is rendered against the module's own file, which the loader read
-pub(crate) fn print_eval_error(error: EvalError, source: &str, filename: &str, loader: &ModuleLoader) {
-    if let EvalError::InModule { module, inner } = error {
-        match loader.get(&module) {
-            Some(parsed) => report(*inner, &parsed.source, &parsed.path.display().to_string()),
-            None => eprintln!("{:?}", Report::new(EvalError::InModule { module, inner })),
-        }
-        return;
-    }
-    report(error, source, filename);
+/// The text of what has run: a run-time error is drawn where its code was written, which may be another file than
+/// the one being run
+#[derive(Default)]
+pub(crate) struct Sources {
+    pub(crate) prelude: Option<SourceFile>,
+    inputs: HashMap<u32, SourceFile>,
 }
 
-pub(crate) fn print_warnings(program: &Program, checker: &TypeChecker, env: &TypeEnv, source: &str, filename: &str) {
-    for warning in checker.warnings.iter().cloned() {
-        report(warning, source, filename);
+pub(crate) struct SourceFile {
+    pub(crate) name: String,
+    pub(crate) text: String,
+}
+
+impl Sources {
+    /// Keep the text of the input the interpreter is about to be handed as number `input`
+    pub(crate) fn add_input(&mut self, input: u32, filename: &str, source: &str) {
+        let file = SourceFile {
+            name: filename.to_string(),
+            text: source.to_string(),
+        };
+        self.inputs.insert(input, file);
     }
-    for warning in unreachable_clause_warnings(&program.declarations, &checker.registry, env) {
+
+    /// The file name and text `origin` was read from
+    fn find<'s>(
+        &'s self,
+        origin: Origin,
+        checker: &TypeChecker,
+        loader: &'s ModuleLoader,
+    ) -> Option<(String, &'s str)> {
+        let kept = |file: &'s SourceFile| (file.name.clone(), file.text.as_str());
+        match origin {
+            Origin::Input(input) => self.inputs.get(&input).map(kept),
+            Origin::Module(module) if Some(module) == checker.prelude_module => self.prelude.as_ref().map(kept),
+            Origin::Module(module) => {
+                let parsed = loader.get(checker.registry.module_name(module)?)?;
+                Some((parsed.path.display().to_string(), parsed.source.as_str()))
+            }
+        }
+    }
+}
+
+/// Draw `error`, raised while input number `input` ran, against the text its code was written in, then say which
+/// call led there if that code isn't the input's own
+pub(crate) fn print_eval_error(
+    error: EvalError,
+    input: u32,
+    sources: &Sources,
+    checker: &TypeChecker,
+    loader: &ModuleLoader,
+) {
+    let (origin, inner, called_from) = match error {
+        EvalError::RaisedIn {
+            origin,
+            inner,
+            called_from,
+        } => (origin, inner, called_from),
+        error => (Origin::Input(input), Box::new(error), None),
+    };
+    match sources.find(origin, checker, loader) {
+        Some((filename, source)) => report(*inner, source, &filename),
+        // Drawn against any other text, the labels would point at the wrong code
+        None => eprintln!("{:?}", Report::new(*inner)),
+    }
+    let Some(CallSite { origin, span }) = called_from else {
+        return;
+    };
+    let before = sources
+        .find(origin, checker, loader)
+        .and_then(|(filename, source)| Some((filename, source.get(..span.start)?)));
+    if let Some((filename, before)) = before {
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+        eprintln!("  called from {filename}:{line}:{column}\n");
+    }
+}
+
+pub(crate) fn print_warnings(checker: &TypeChecker, source: &str, filename: &str) {
+    for warning in checker.warnings.iter().cloned() {
         report(warning, source, filename);
     }
 }

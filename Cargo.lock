@@ -447,6 +447,7 @@ dependencies = [
  "ivy-syntax",
  "ivy-utils",
  "miette",
+ "proptest",
  "similar-asserts",
  "thiserror",
 ]

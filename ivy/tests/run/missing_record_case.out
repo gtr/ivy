@@ -1,0 +1,15 @@
+--- stdout
+--- stderr
+ivy::types::non_exhaustive
+
+  × non-exhaustive patterns, missing: Switch { on = True, level = _ }
+   ╭─[ivy/tests/run/missing_record_case.ivy:3:30]
+ 2 │ 
+ 3 │ fn describe(switch) => match switch with
+   ·                              ───┬──
+   ·                                 ╰── this value can be Switch { on = True, level = _ }
+ 4 │     | Switch { on = True, level = 0 } => "idle"
+   ╰────
+  help: add arms for: Switch { on = True, level = _ }, or use `_` to catch all
+
+--- exit 1

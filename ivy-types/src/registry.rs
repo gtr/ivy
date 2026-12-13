@@ -258,21 +258,6 @@ impl TypeRegistry {
         self.impls[info.trait_id.0 as usize].push(info);
     }
 
-    pub fn impl_counts(&self) -> Vec<usize> {
-        self.impls.iter().map(Vec::len).collect()
-    }
-
-    pub fn drop_impls_since(&mut self, counts: &[usize], module: ModuleId) {
-        for (id, impls) in self.impls.iter_mut().enumerate() {
-            let earlier = counts.get(id).copied().unwrap_or(0);
-            let mut index = 0;
-            impls.retain(|info| {
-                index += 1;
-                index <= earlier || info.module != module
-            });
-        }
-    }
-
     pub fn impls_of(&self, id: TraitId) -> &[ImplInfo] {
         &self.impls[id.0 as usize]
     }

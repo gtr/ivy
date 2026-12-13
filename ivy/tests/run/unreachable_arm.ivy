@@ -1,0 +1,12 @@
+type Point = { x: Int, y: Int };
+
+fn describe(point) => match point with
+    | Point { x = 0, y = 0 } => "origin"
+    | Point { x = 0 } => "on the vertical axis"
+    | Point { y = 0, x = 0 } => "never"
+    | _ => "elsewhere"
+end;
+
+println(describe(Point { x = 0, y = 0 }));
+println(describe(Point { x = 0, y = 2 }));
+println(describe(Point { x = 1, y = 2 }));

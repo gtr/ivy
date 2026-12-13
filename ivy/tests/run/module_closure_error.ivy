@@ -1,0 +1,7 @@
+import Ratio;
+
+let halve = Ratio.divider(2);
+let broken = Ratio.divider(0);
+println(show(halve(10)));
+println(show(broken(10)));
+println("not reached");

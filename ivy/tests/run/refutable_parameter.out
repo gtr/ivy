@@ -1,0 +1,16 @@
+--- stdout
+--- stderr
+ivy::types::non_exhaustive
+
+  × this parameter's pattern doesn't fit every value: it has no case for
+  │ `None`
+   ╭─[ivy/tests/run/refutable_parameter.ivy:1:16]
+ 1 │ let open = fn (Some(content)) => content + 1;
+   ·                ──────┬──────
+   ·                      ╰── not matched by this: `None`
+ 2 │ 
+   ╰────
+  help: a lambda has one clause, and its parameters have to fit whatever it is
+        given. take the value whole and use `match` in the body
+
+--- exit 1

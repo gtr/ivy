@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings};
+use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings, SourceFile, Sources};
 use ivy_eval::Interpreter;
 use ivy_syntax::hints;
 
@@ -26,10 +26,11 @@ fn check_file(path: &str, source: &str, no_prelude: bool) {
 
             match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
                 Ok(_) => {
-                    print_warnings(&program, &type_checker, &type_env, source, path);
+                    print_warnings(&type_checker, source, path);
                     println!("{}OK{}: {} type checks successfully", GREEN, RESET, path);
                 }
                 Err(e) => {
+                    print_warnings(&type_checker, source, path);
                     print_type_error(e, source, path);
                     process::exit(1);
                 }
@@ -65,22 +66,26 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
                 let mut loader = ivy_parse::ModuleLoader::new(search_paths);
                 let mut type_checker = ivy_types::TypeChecker::new();
                 let mut type_env = ivy_types::TypeEnv::with_builtins();
+                let mut sources = Sources::default();
                 if !no_prelude {
-                    load_prelude(&mut type_checker, &mut type_env, &mut loader);
+                    sources.prelude = load_prelude(&mut type_checker, &mut type_env, &mut loader);
                 }
 
                 match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
                     Ok(module) => {
-                        print_warnings(&program, &type_checker, &type_env, &source, path);
-                        match Interpreter::new().run(&type_checker, &module) {
+                        print_warnings(&type_checker, &source, path);
+                        let input = 0;
+                        sources.add_input(input, path, &source);
+                        match Interpreter::new().run(&type_checker, &module, input) {
                             Ok(_) => {}
                             Err(e) => {
-                                print_eval_error(e, &source, path, &loader);
+                                print_eval_error(e, input, &sources, &type_checker, &loader);
                                 process::exit(1);
                             }
                         }
                     }
                     Err(e) => {
+                        print_warnings(&type_checker, &source, path);
                         print_type_error(e, &source, path);
                         process::exit(1);
                     }
@@ -143,12 +148,12 @@ pub(crate) fn file_dir(path: &str) -> Option<PathBuf> {
     fs::canonicalize(Path::new(path).parent()?).ok()
 }
 
-/// Check the prelude; the interpreter runs it from the checker's modules
+/// Check the prelude; the interpreter runs it from the checker's modules. Returns its file name and text
 pub(crate) fn load_prelude(
     type_checker: &mut ivy_types::TypeChecker,
     type_env: &mut ivy_types::TypeEnv,
     loader: &mut ivy_parse::ModuleLoader,
-) {
+) -> Option<SourceFile> {
     let prelude_paths = [
         env::current_dir().ok().map(|d| d.join(PRELUDE_FILE)),
         env::current_exe()
@@ -160,12 +165,12 @@ pub(crate) fn load_prelude(
     ];
     let Some(path) = prelude_paths.into_iter().flatten().find(|path| path.exists()) else {
         eprintln!("{}", hints::missing_prelude(PRELUDE_FILE));
-        return;
+        return None;
     };
     let filename = path.display().to_string();
     let Ok(source) = fs::read_to_string(&path) else {
         eprintln!("warning: couldn't read the prelude at {filename}");
-        return;
+        return None;
     };
     match ivy_parse::parse(&source) {
         Ok(program) => {
@@ -175,4 +180,8 @@ pub(crate) fn load_prelude(
         }
         Err(error) => print_parse_error(error, &source, &filename),
     }
+    Some(SourceFile {
+        name: filename,
+        text: source,
+    })
 }

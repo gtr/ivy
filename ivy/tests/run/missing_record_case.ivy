@@ -1,0 +1,8 @@
+type Switch = { on: Bool, level: Int };
+
+fn describe(switch) => match switch with
+    | Switch { on = True, level = 0 } => "idle"
+    | Switch { on = False } => "off"
+end;
+
+println(describe(Switch { on = True, level = 3 }));

@@ -133,7 +133,7 @@ mod value_tests {
 
 #[cfg(test)]
 mod interpreter_tests {
-    use crate::{EvalError, Interpreter, Value};
+    use crate::{CallSite, EvalError, Interpreter, Origin, Value};
     use ivy_parse::ModuleLoader;
     use ivy_types::{check_prelude, check_program_with_env, TypeChecker, TypeEnv};
     use std::path::PathBuf;
@@ -151,6 +151,7 @@ mod interpreter_tests {
         env: TypeEnv,
         loader: ModuleLoader,
         interpreter: Interpreter,
+        inputs: u32,
     }
 
     impl Repl {
@@ -160,6 +161,7 @@ mod interpreter_tests {
                 env: TypeEnv::with_builtins(),
                 loader: ModuleLoader::new(search_paths),
                 interpreter: Interpreter::new(),
+                inputs: 0,
             }
         }
 
@@ -174,12 +176,27 @@ mod interpreter_tests {
             let program = ivy_parse::parse(code).unwrap();
             let module = check_program_with_env(&program, &mut self.checker, &mut self.env, &mut self.loader)
                 .map_err(|_| Failure::Check)?;
-            self.interpreter.run(&self.checker, &module).map_err(Failure::Run)
+            self.inputs += 1;
+            self.interpreter
+                .run(&self.checker, &module, self.inputs - 1)
+                .map_err(Failure::Run)
         }
     }
 
     fn run(code: &str) -> Result<Value, Failure> {
         Repl::with_prelude(vec![]).run(code)
+    }
+
+    /// The error itself, wherever its code was written
+    fn anywhere(result: Result<Value, Failure>) -> Result<Value, Failure> {
+        match result {
+            Err(Failure::Run(EvalError::RaisedIn {
+                origin: _,
+                inner,
+                called_from: _,
+            })) => Err(Failure::Run(*inner)),
+            other => other,
+        }
     }
 
     fn run_without_prelude(code: &str) -> Result<Value, Failure> {
@@ -709,6 +726,42 @@ mod interpreter_tests {
     }
 
     #[test]
+    fn test_panic_and_todo_stop_with_their_message() {
+        let panics = [
+            ("panic(\"no such case\");", "no such case"),
+            (
+                "let nothing: Option<Int> = None; unwrap(nothing);",
+                "unwrap called on None",
+            ),
+            (
+                "let failed: Result<Int, String> = Err(\"late\"); unwrapOk(failed);",
+                "unwrapOk called on Err",
+            ),
+            (
+                "let fine: Result<Int, String> = Ok(1); unwrapErr(fine);",
+                "unwrapErr called on Ok",
+            ),
+            (
+                "import Random; let nothing: [Int] = []; Random.choice(nothing);",
+                "choice called on an empty list",
+            ),
+        ];
+        for (code, expected) in panics {
+            let result = anywhere(Repl::with_prelude(vec!["../lib".into()]).run(code));
+            assert!(
+                matches!(&result, Err(Failure::Run(EvalError::Panic { message, .. })) if message == expected),
+                "{code}: {result:?}"
+            );
+        }
+        let unwritten = run("fn area(side: Int): Int => todo(\"area of a square\"); area(2);");
+        assert!(
+            matches!(&unwritten, Err(Failure::Run(EvalError::Todo { message, .. })) if message == "area of a square"),
+            "{unwritten:?}"
+        );
+        assert!(matches!(run("unwrap(Some(3)) + unwrapOk(Ok(4));"), Ok(Value::Int(7))));
+    }
+
+    #[test]
     fn test_division_by_zero() {
         assert!(matches!(
             run("1 / 0;"),
@@ -717,17 +770,30 @@ mod interpreter_tests {
     }
 
     #[test]
-    fn test_no_clause_or_pattern_matches() {
-        for code in [
-            "fn onlyZero(0) => \"zero\"; onlyZero(1);",
-            "(fn (Some(value)) => value)(None);",
-            "fn first(list) => do { let [head, ..] = list; head }; first([]);",
-            "let Some(value) = None;",
+    fn test_a_value_of_a_redeclared_type_matches_no_pattern() {
+        let setup = [
+            "type Wrap = Wrap(Int) | Empty;",
+            "let empty = Empty;",
+            "type Wrap = Wrap(Int);",
+            "fn inside(Wrap(inner)) => inner;",
+        ];
+        for stale in [
+            "match empty with | Wrap(inner) => inner end;",
+            "inside(empty);",
+            "(fn (Wrap(inner)) => inner)(empty);",
+            "do { let Wrap(inner) = empty; inner };",
+            "let Wrap(inner) = empty;",
         ] {
+            let mut repl = Repl::with_prelude(vec![]);
+            for input in setup {
+                assert!(repl.run(input).is_ok(), "{input}");
+            }
+            let result = repl.run(stale);
             assert!(
-                matches!(run(code), Err(Failure::Run(EvalError::MatchFailed { .. }))),
-                "{code}"
+                matches!(result, Err(Failure::Run(EvalError::MatchFailed { .. }))),
+                "{stale}: {result:?}"
             );
+            assert!(matches!(repl.run("inside(Wrap(3));"), Ok(Value::Int(3))));
         }
     }
 
@@ -993,12 +1059,130 @@ mod interpreter_tests {
                 "module Faulty;\npub let fine = \"fine\";\npub let broken = 1 / 0;\n",
             )],
         );
-        let result = Repl::with_prelude(vec![dir.0.clone()]).run("import Faulty;\nFaulty.fine;");
-        let Err(Failure::Run(EvalError::InModule { module, inner })) = &result else {
+        let mut repl = Repl::with_prelude(vec![dir.0.clone()]);
+        let result = repl.run("import Faulty;\nFaulty.fine;");
+        let Err(Failure::Run(EvalError::RaisedIn {
+            origin: Origin::Module(module),
+            inner,
+            called_from: None,
+        })) = &result
+        else {
             panic!("{result:?}");
         };
-        assert_eq!(module, "Faulty");
+        assert_eq!(
+            repl.checker.registry.module_name(*module).map(|name| &**name),
+            Some("Faulty")
+        );
         assert!(matches!(**inner, EvalError::DivisionByZero { .. }), "{inner:?}");
+    }
+
+    #[test]
+    fn test_an_error_says_where_its_code_was_written_and_which_call_led_there() {
+        let dir = ModuleDir::new(
+            "origins",
+            &[(
+                "ratio.ivy",
+                "module Ratio;\n\
+                     pub fn divide(total: Int, count: Int): Int => total / count;\n\
+                     pub fn divider(count: Int) => fn (total) => total / count;\n\
+                     pub fn firstOf(items: [Int]): Int => unwrap(head(items));\n\
+                     pub type Boxed = Boxed(Int);\n\
+                     impl Eq for Boxed { fn eq(Boxed(first), Boxed(second)) => first / 0 == second; }\n\
+                     pub fn equalPairs(first, second) => eq((first, 1), (second, 1));\n",
+            )],
+        );
+        // The inputs of one session; the last one fails. `raised` is where, and the text of the call that led there
+        type Raised<'s> = Option<(&'s str, &'s str)>;
+        let cases: &[(&[&str], Raised)] = &[
+            (
+                &["let nothing: Option<Int> = None; unwrap(nothing);"],
+                Some(("Prelude", "unwrap(nothing)")),
+            ),
+            (
+                &["import Ratio; Ratio.divide(1, 0);"],
+                Some(("Ratio", "Ratio.divide(1, 0)")),
+            ),
+            (
+                &["import Ratio; let split = Ratio.divider(0);", "1 + split(10);"],
+                Some(("Ratio", "split(10)")),
+            ),
+            (
+                &["import Ratio; let empty: [Int] = []; Ratio.firstOf(empty);"],
+                Some(("Prelude", "Ratio.firstOf(empty)")),
+            ),
+            (
+                &["fn half(number: Int): Int => panic(\"odd\");", "half(3);"],
+                Some(("input 0", "half(3)")),
+            ),
+            (
+                &["fn first(items: [Int]): Int => unwrap(head(items)); let empty: [Int] = []; first(empty);"],
+                Some(("Prelude", "unwrap(head(items))")),
+            ),
+            (
+                &["import Ratio; Ratio.equalPairs(Ratio.Boxed(1), Ratio.Boxed(2));"],
+                Some(("Ratio", "Ratio.equalPairs(Ratio.Boxed(1), Ratio.Boxed(2))")),
+            ),
+            (
+                &["let items = [Some(1), None]; map(fn (item) => unwrap(item), items);"],
+                Some(("Prelude", "unwrap(item)")),
+            ),
+            (
+                &["let items = [Some(1), None]; map(unwrap, items);"],
+                Some(("Prelude", "map(unwrap, items)")),
+            ),
+            (&["fn tenth(item: Int): Int => 10 / item; map(tenth, [1, 0]);"], None),
+            (&["fn tenth(item: Int): Int => 10 / item; tenth(0);"], None),
+        ];
+        for (inputs, raised) in cases {
+            let mut repl = Repl::with_prelude(vec![dir.0.clone()]);
+            let results: Vec<_> = inputs.iter().map(|input| repl.run(input)).collect();
+            let found = match results.last() {
+                Some(Err(Failure::Run(EvalError::RaisedIn {
+                    origin,
+                    inner: _,
+                    called_from: Some(CallSite { origin: caller, span }),
+                }))) => {
+                    let Origin::Input(caller) = *caller else {
+                        panic!("{inputs:?}: called from {caller:?}");
+                    };
+                    let origin = match *origin {
+                        Origin::Module(module) => repl.checker.registry.module_name(module).map(ToString::to_string),
+                        Origin::Input(input) => Some(format!("input {input}")),
+                    };
+                    Some((
+                        origin.unwrap_or_default(),
+                        &inputs[caller as usize][span.start..span.end],
+                    ))
+                }
+                Some(Err(Failure::Run(EvalError::DivisionByZero { .. }))) => None,
+                other => panic!("{inputs:?}: {other:?}"),
+            };
+            let found = found.as_ref().map(|(origin, call)| (origin.as_str(), *call));
+            assert_eq!(found, *raised, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_module_failing_in_its_own_code_names_no_call() {
+        let dir = ModuleDir::new(
+            "own-top-level",
+            &[(
+                "tenths.ivy",
+                "module Tenths;\npub let broken = map(fn (item) => 10 / item, [1, 0]);\n",
+            )],
+        );
+        let result = Repl::with_prelude(vec![dir.0.clone()]).run("import Tenths;");
+        assert!(
+            matches!(
+                &result,
+                Err(Failure::Run(EvalError::RaisedIn {
+                    origin: Origin::Module(_),
+                    inner,
+                    called_from: None,
+                })) if matches!(**inner, EvalError::DivisionByZero { .. })
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1014,13 +1198,13 @@ mod interpreter_tests {
         let mut repl = Repl::with_prelude(vec![dir.0.clone()]);
         assert!(matches!(
             repl.run("import Faulty;"),
-            Err(Failure::Run(EvalError::InModule { .. }))
+            Err(Failure::Run(EvalError::RaisedIn { .. }))
         ));
         assert!(matches!(repl.run("1 + 1;"), Ok(Value::Int(2))));
         assert!(matches!(repl.run("import Faulty;\n2 + 2;"), Ok(Value::Int(4))));
         assert_eq!(repl.run("Faulty.fine;").unwrap().to_string(), "fine");
         for (code, unset) in [("Faulty.after;", "Faulty.after"), ("Faulty.readAfter();", "after")] {
-            let result = repl.run(code);
+            let result = anywhere(repl.run(code));
             assert!(
                 matches!(
                     &result,
@@ -1028,6 +1212,52 @@ mod interpreter_tests {
                         if name == unset && module == "Faulty"
                 ),
                 "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_failed_import_leaves_nothing_to_run_in_a_later_input() {
+        let dir = ModuleDir::new(
+            "unreached",
+            &[
+                (
+                    "faulty.ivy",
+                    "module Faulty;\npub let fine = 1;\npub let broken = 1 / 0;\n",
+                ),
+                (
+                    "importer.ivy",
+                    "module Importer;\nimport Faulty;\npub let early = Faulty.fine;\npub let late = Faulty.broken;\n",
+                ),
+                ("bystander.ivy", "module Bystander;\npub let ready = 1;\n"),
+            ],
+        );
+        let mut repl = Repl::with_prelude(vec![dir.0.clone()]);
+        let result = repl.run("import Importer;\nimport Bystander;");
+        assert!(
+            matches!(
+                &result,
+                Err(Failure::Run(EvalError::RaisedIn { inner, .. }))
+                    if matches!(**inner, EvalError::DivisionByZero { .. })
+            ),
+            "{result:?}"
+        );
+        assert!(matches!(repl.run("1 + 1;"), Ok(Value::Int(2))));
+        assert_eq!(repl.run("import Faulty;\nFaulty.fine;").unwrap().to_string(), "1");
+        for code in [
+            "Faulty.broken;",
+            "Importer.early;",
+            "Importer.late;",
+            "Bystander.ready;",
+        ] {
+            let result = repl.run(code);
+            assert!(
+                matches!(
+                    &result,
+                    Err(Failure::Run(EvalError::ModuleFailed { name, module, .. }))
+                        if name == code.trim_end_matches(';') && module == "Faulty"
+                ),
+                "{code}: {result:?}"
             );
         }
     }

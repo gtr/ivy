@@ -26,10 +26,10 @@ ivy::eval::division_by_zero
 ivy::eval::module_failed
 
   × `Faulty.after` isn't available: module `Faulty` failed while loading
-   ╭─[<repl>:1:1]
+   ╭─[<repl:3>:1:1]
  1 │ Faulty.after;
    · ──────┬─────
-   ·       ╰── `Faulty` stopped before it defined this
+   ·       ╰── `Faulty` stopped before this was defined
    ╰────
 
 --- exit 0

@@ -1,0 +1,7 @@
+fn label(number) => "text";
+fn label(Some(value)) => value; let other = 3;
+label(Some(1)) + 1;
+label(Some(1));
+fn pick(Some(value)) => value; fn other(0) => 1;
+pick(Some(1));
+:env

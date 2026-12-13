@@ -74,7 +74,15 @@ impl Mutability {
 #[derive(Debug, Clone)]
 pub enum LetBinder {
     Def(DefId, Scheme),
-    Pattern(Pattern),
+    Pattern { pattern: Pattern, defs: Vec<PatternDef> },
+}
+
+/// A name a top-level `let` pattern binds: the evaluator copies the value of `local` to the definition `def`
+#[derive(Debug, Clone)]
+pub struct PatternDef {
+    pub local: LocalId,
+    pub def: DefId,
+    pub scheme: Scheme,
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +220,17 @@ impl Module {
                 }) => {
                     match binder {
                         LetBinder::Def(_, scheme) => *scheme = subst.apply_scheme(scheme),
-                        LetBinder::Pattern(pattern) => pattern.zonk(subst),
+                        LetBinder::Pattern { pattern, defs } => {
+                            pattern.zonk(subst);
+                            for PatternDef {
+                                local: _,
+                                def: _,
+                                scheme,
+                            } in defs
+                            {
+                                *scheme = subst.apply_scheme(scheme);
+                            }
+                        }
                     }
                     value.zonk(subst);
                 }
@@ -389,10 +407,12 @@ impl Pattern {
 /// Prints IR as text. Types appear only on definitions, parameters and bindings, and each item numbers its locals
 /// (`name#n`) and type variables afresh.
 ///
-/// Definitions, constructors and types of a module other than the user's own and the prelude print as `Module.name`
+/// Definitions, constructors and types of a module other than the one being checked and the prelude print as
+/// `Module.name`
 #[derive(Debug)]
 pub struct Printer<'r> {
     registry: &'r TypeRegistry,
+    own: ModuleId,
     prelude: Option<ModuleId>,
     out: String,
     numbering: Numbering,
@@ -410,6 +430,7 @@ impl<'r> Printer<'r> {
     pub fn new(checker: &'r TypeChecker) -> Self {
         Printer {
             registry: &checker.registry,
+            own: checker.module,
             prelude: checker.prelude_module,
             out: String::new(),
             numbering: Numbering::default(),
@@ -460,12 +481,16 @@ impl<'r> Printer<'r> {
                         self.scheme(scheme);
                         self.out.push_str(" = ");
                     }
-                    LetBinder::Pattern(Pattern {
-                        kind: PatternKind::Wildcard,
-                        ty: _,
-                        span: _,
-                    }) => {}
-                    LetBinder::Pattern(pattern) => {
+                    LetBinder::Pattern {
+                        pattern:
+                            Pattern {
+                                kind: PatternKind::Wildcard,
+                                ty: _,
+                                span: _,
+                            },
+                        defs: _,
+                    } => {}
+                    LetBinder::Pattern { pattern, defs: _ } => {
                         self.out.push_str(keyword);
                         self.pattern(pattern);
                         self.out.push_str(" = ");
@@ -738,7 +763,7 @@ impl<'r> Printer<'r> {
         self.out.push(')');
     }
 
-    fn patterns(&mut self, patterns: &[Pattern]) {
+    pub(crate) fn patterns(&mut self, patterns: &[Pattern]) {
         for (i, pattern) in patterns.iter().enumerate() {
             if i > 0 {
                 self.out.push_str(", ");
@@ -873,7 +898,6 @@ impl<'r> Printer<'r> {
         self.qualified(self.registry.type_def(ctor.owner).module, &ctor.name);
     }
 
-    /// `name`, qualified when `module` is neither the user's own nor the prelude
     fn qualified(&mut self, module: ModuleId, name: &str) {
         match self.foreign(module) {
             Some(module_name) => _ = write!(self.out, "{module_name}.{name}"),
@@ -881,10 +905,11 @@ impl<'r> Printer<'r> {
         }
     }
 
-    /// The name of `module` when it is neither the user's own nor the prelude
+    /// The name of `module` when it is neither the one being checked nor the prelude
     fn foreign(&self, module: ModuleId) -> Option<&'r Arc<str>> {
         let registry: &'r TypeRegistry = self.registry;
-        registry.module_name(module).filter(|_| Some(module) != self.prelude)
+        let named = registry.module_name(module);
+        named.filter(|_| module != self.own && Some(module) != self.prelude)
     }
 
     fn newline(&mut self, indent: usize) {
@@ -928,12 +953,14 @@ mod tests {
     fn or_pattern_sides_share_locals_by_name() {
         let source = "type Shape = Rectangle(Int, Int) | Circle(Int) | Square(Int);\n\
                       fn swapped(Rectangle(first, second) | Rectangle(second, first)) => first;\n\
+                      fn swapped(_) => 0;\n\
                       fn sideLength(Rectangle(side, _) | (Circle(side) | Square(side))) => side;";
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
                 "fn swapped: Shape -> Int",
                 "  (Rectangle(first#0: Int, second#1: Int) | Rectangle(second#1: Int, first#0: Int)) => first#0",
+                "  (_) => 0",
                 "fn sideLength: Shape -> Int",
                 "  (Rectangle(side#0: Int, _) | Circle(side#0: Int) | Square(side#0: Int)) => side#0",
             ]
@@ -942,26 +969,33 @@ mod tests {
 
     #[test]
     fn tuple_list_and_literal_patterns() {
-        let source = "fn describe((count, label), [first, second], _, 0, 1.0) => label;";
+        let source = "fn describe((count, label), [first, second], _, 0, 1.0) => label;\n\
+                      fn describe((_, label), _, _, _, _) => label;";
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
                 "fn describe: forall a b c d. (a, b) -> [c] -> d -> Int -> Float -> b",
                 "  ((count#0: a, label#1: b), [first#2: c, second#3: c], _, 0, 1.0) => label#1",
+                "  ((_, label#4: b), _, _, _, _) => label#4",
             ]
         );
     }
 
     #[test]
     fn list_rest_patterns_print_as_one_list() {
-        let source = "fn afterSecond([first, second, ..rest]) => rest;\nfn isLong([_, _, ..]) => True;";
+        let source = "fn afterSecond([first, second, ..rest]) => rest;\n\
+                      fn afterSecond(short) => short;\n\
+                      fn isLong([_, _, ..]) => True;\n\
+                      fn isLong(_) => False;";
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
                 "fn afterSecond: forall a. [a] -> [a]",
                 "  ([first#0: a, second#1: a, ..rest#2: [a]]) => rest#2",
+                "  (short#3: [a]) => short#3",
                 "fn isLong: forall a. [a] -> Bool",
                 "  ([_, _, ..]) => True",
+                "  (_) => False",
             ]
         );
     }
@@ -989,12 +1023,14 @@ mod tests {
                       import Geometry;\n\
                       import Geometry as Geo;\n\
                       fn compare(Geometry.Circle(radius), Circle(size)) => radius + size + Geo.unit();\n\
+                      fn compare(_, _) => 0;\n\
                       fn origin(Geometry.Point { x, y = _ }) => Geometry.Point { x = x, y = 0 };";
         similar_asserts::assert_eq!(
             printed("", &[("Geometry", geometry)], source),
             [
                 "fn compare: Geometry.Shape -> Shape -> Int",
                 "  (Geometry.Circle(radius#0: Int), Circle(size#1: Int)) => (radius#0 + size#1) + Geometry.unit()",
+                "  (_, _) => 0",
                 "fn origin: Geometry.Point -> Geometry.Point",
                 "  (Geometry.Point { x = x#0: Int, y = _ }) => Geometry.Point { x = x#0, y = 0 }",
             ]
@@ -1363,13 +1399,15 @@ mod tests {
     fn top_level_lets_and_lambda_patterns() {
         let source = "let (first, second) = (1, \"one\");\n\
                       let mut total = 0;\n\
-                      let addPair = fn ((left, right)) => left + right;";
+                      let addPair = fn ((left, right)) => left + right;\n\
+                      let more = first + total;";
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
                 "let (first#0: Int, second#1: String) = (1, \"one\")",
                 "let mut total: Int = 0",
                 "let addPair: forall a. Num<a> => (a, a) -> a = fn ((left#0: a, right#1: a)) => left#0 + right#1",
+                "let more: Int = first + total",
             ]
         );
     }
@@ -1420,6 +1458,7 @@ mod tests {
                       fn double(number) => number * 2;\n\
                       impl Describe for Int { fn describe(number) => label(double(number)); }\n\
                       fn area(Circle(radius)) => double(radius) + Geometry.unit();\n\
+                      fn area(Dot) => 0;\n\
                       let grow = fn (size) => size + Geo.unit();\n\
                       println(describe(grow(area(Circle(3)))));";
         let (checker, module) = checked("", &[("Geometry", geometry)], source);

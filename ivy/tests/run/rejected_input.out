@@ -1,0 +1,113 @@
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+"text"
+Defined symbols:
+  Equal         :: Ordering
+  Err           :: a -> Result<b, a>
+  Greater       :: Ordering
+  Less          :: Ordering
+  None          :: Option<a>
+  Ok            :: a -> Result<a, b>
+  Some          :: a -> Option<a>
+  all           :: (a -> Bool) -> [a] -> Bool
+  any           :: (a -> Bool) -> [a] -> Bool
+  charToInt     :: Char -> Int
+  charToString  :: Char -> String
+  compare       :: a -> a -> Ordering where Ord<a>
+  compose       :: (a -> b) -> (c -> a) -> c -> b
+  concat        :: [a] -> [a] -> [a]
+  const         :: a -> b -> a
+  digitToInt    :: Char -> Int
+  drop          :: Int -> [a] -> [a]
+  eq            :: a -> a -> Bool where Eq<a>
+  filter        :: (a -> Bool) -> [a] -> [a]
+  flatMapOption :: (a -> Option<b>) -> Option<a> -> Option<b>
+  flip          :: (a -> b -> c) -> b -> a -> c
+  foldl         :: (a -> b -> a) -> a -> [b] -> a
+  foldr         :: (a -> b -> b) -> b -> [a] -> b
+  ge            :: a -> a -> Bool where Ord<a>
+  gt            :: a -> a -> Bool where Ord<a>
+  head          :: [a] -> Option<a>
+  id            :: a -> a
+  intToChar     :: Int -> Char
+  isAlpha       :: Char -> Bool
+  isDigit       :: Char -> Bool
+  isEmpty       :: [a] -> Bool
+  isErr         :: Result<a, b> -> Bool
+  isNone        :: Option<a> -> Bool
+  isOk          :: Result<a, b> -> Bool
+  isSome        :: Option<a> -> Bool
+  isWhitespace  :: Char -> Bool
+  label         :: a -> String
+  le            :: a -> a -> Bool where Ord<a>
+  length        :: [a] -> Int
+  lt            :: a -> a -> Bool where Ord<a>
+  map           :: (a -> b) -> [a] -> [b]
+  mapErr        :: (a -> b) -> Result<c, a> -> Result<c, b>
+  mapOk         :: (a -> b) -> Result<a, c> -> Result<b, c>
+  mapOption     :: (a -> b) -> Option<a> -> Option<b>
+  max           :: a -> a -> a where Ord<a>
+  min           :: a -> a -> a where Ord<a>
+  neq           :: a -> a -> Bool where Eq<a>
+  pipe          :: a -> (a -> b) -> b
+  reverse       :: [a] -> [a]
+  showElems     :: [a] -> String where Show<a>
+  tail          :: [a] -> Option<[a]>
+  take          :: Int -> [a] -> [a]
+  takeInto      :: Int -> [a] -> [a] -> [a]
+  unwrap        :: Option<a> -> a
+  unwrapErr     :: Result<a, b> -> b
+  unwrapOk      :: Result<a, b> -> a
+  unwrapOr      :: Option<a> -> a -> a
+--- stderr
+ivy::types::non_exhaustive
+
+  × `label` is missing a case for `None`
+   ╭─[<repl:2>:1:4]
+ 1 │ fn label(Some(value)) => value; let other = 3;
+   ·    ──┬──
+   ·      ╰── no clause takes `None`
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+ivy::types::mismatch
+
+  × type mismatch: expected String, found Int
+   ╭─[<repl:3>:1:1]
+ 1 │ label(Some(1)) + 1;
+   · ─────────┬────────
+   ·          ╰── this has type Int
+   ╰────
+
+ivy::types::non_exhaustive
+
+  × `pick` is missing a case for `None`
+   ╭─[<repl:5>:1:4]
+ 1 │ fn pick(Some(value)) => value; fn other(0) => 1;
+   ·    ──┬─
+   ·      ╰── no clause takes `None`
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+ivy::types::undefined_variable
+
+  × undefined variable: pick
+   ╭─[<repl:6>:1:1]
+ 1 │ pick(Some(1));
+   · ──┬─
+   ·   ╰── 'pick' not found
+   ╰────
+  help: is `pick` defined in scope? check imports and spelling
+
+--- exit 0
