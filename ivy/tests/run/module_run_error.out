@@ -1,0 +1,14 @@
+--- stdout
+--- stderr
+ivy::eval::division_by_zero
+
+  × Division by zero
+   ╭─[ivy/tests/run/faulty.ivy:4:18]
+ 3 │ pub let fine = 1;
+ 4 │ pub let broken = 1 / (fine - 1);
+   ·                  ───────┬──────
+   ·                         ╰── division by zero
+ 5 │ pub let after = 3;
+   ╰────
+
+--- exit 1

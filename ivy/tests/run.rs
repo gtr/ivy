@@ -36,6 +36,8 @@ fn programs_print_their_expected_output() {
     // the REPL saves its history under $HOME
     let home = env::temp_dir().join(format!("ivy-run-test-{}", process::id()));
     fs::create_dir_all(&home).unwrap();
+    // an imported module's diagnostics name its file by absolute path
+    let checkout = format!("{}/", fs::canonicalize(root).unwrap().display());
     let bless = env::var_os("IVY_BLESS").is_some();
     let (mut expected_all, mut actual_all) = (String::new(), String::new());
     for program in &programs {
@@ -68,7 +70,8 @@ fn programs_print_their_expected_output() {
                 .status
                 .code()
                 .map_or_else(|| "by signal".to_string(), |code| code.to_string()),
-        );
+        )
+        .replace(&checkout, "");
 
         let expected_path = fixtures.join(program.file_stem().unwrap()).with_extension("out");
         if bless {

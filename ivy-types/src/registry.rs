@@ -111,8 +111,7 @@ pub struct TypeRegistry {
     ctors: Vec<CtorDef>,
     defs: Vec<DefInfo>,
     traits: Vec<TraitInfo>,
-    // TODO(gtr): a trait is found by its name alone. If two modules declare `Show`, the second replaces the first.
-    // This can't be keyed by module until the evaluator stops looking impls up by trait name too. Oops.
+    // TODO(gtr): a trait is found by its name alone. If two modules declare `Show`, the second replaces the first
     trait_ids: HashMap<String, TraitId>,
     /// Indexed by `TraitId`, in the order they were registered
     impls: Vec<Vec<ImplInfo>>,
@@ -165,12 +164,25 @@ impl TypeRegistry {
     pub fn define_sum(&mut self, id: TypeId, variants: &[VariantInfo]) -> Vec<CtorId> {
         let mut ids = Vec::with_capacity(variants.len());
         for variant in variants {
-            self.ctors.push(CtorDef {
-                name: variant.name.as_str().into(),
-                owner: id,
-                arity: variant.arity,
-            });
-            ids.push(CtorId(self.ctors.len() as u32 - 1));
+            let earlier = self
+                .ctors
+                .iter()
+                .position(|ctor| ctor.owner == id && *ctor.name == *variant.name);
+            let index = match earlier {
+                Some(index) => {
+                    self.ctors[index].arity = variant.arity;
+                    index
+                }
+                None => {
+                    self.ctors.push(CtorDef {
+                        name: variant.name.as_str().into(),
+                        owner: id,
+                        arity: variant.arity,
+                    });
+                    self.ctors.len() - 1
+                }
+            };
+            ids.push(CtorId(index as u32));
         }
         self.types[id.0 as usize].kind = TypeKind::Sum(ids.clone());
         ids
@@ -299,5 +311,28 @@ mod tests {
         assert_eq!(names, ["Red", "Green", "Blue"]);
         let red = registry.constructor(registry.constructors_of(color)[0]);
         assert_eq!((red.owner, red.arity), (color, 0));
+    }
+
+    #[test]
+    fn test_redeclared_sum_keeps_the_ids_of_the_constructors_it_keeps() {
+        let mut registry = TypeRegistry::new();
+        let module = registry.add_module(None);
+        let color = registry.declare_type("Color", module, 0);
+        let variants = |names: &[&str]| -> Vec<VariantInfo> {
+            names
+                .iter()
+                .map(|name| VariantInfo {
+                    name: name.to_string(),
+                    arity: 0,
+                })
+                .collect()
+        };
+        let first = registry.define_sum(color, &variants(&["Red", "Green"]));
+        registry.redeclare_type(color, 0);
+        let second = registry.define_sum(color, &variants(&["Blue", "Red"]));
+
+        assert_eq!(second[1], first[0]);
+        assert!(!first.contains(&second[0]));
+        assert_eq!(registry.constructors_of(color), second);
     }
 }

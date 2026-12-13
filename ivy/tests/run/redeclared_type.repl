@@ -1,0 +1,8 @@
+type Color = Red | Green;
+let favourite = Red;
+fn isRed(Red) => True; fn isRed(_) => False;
+type Color = Blue | Red;
+isRed(Red);
+isRed(favourite);
+favourite == Red;
+isRed(Blue);

@@ -1,0 +1,5 @@
+module Faulty;
+
+pub let fine = 1;
+pub let broken = 1 / (fine - 1);
+pub let after = 3;

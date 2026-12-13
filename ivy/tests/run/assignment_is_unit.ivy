@@ -1,0 +1,11 @@
+let mut visits = 0;
+let result = (visits = 10);
+let settled: () = do {
+    let doubled = visits * 2
+};
+
+println(settled);
+println(result);
+match result with
+    | () => println("assignment gives unit")
+end;

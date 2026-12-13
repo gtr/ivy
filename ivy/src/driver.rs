@@ -3,58 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use miette::{Diagnostic, NamedSource, Report};
-
-use ivy_eval::{EvalError, Interpreter};
-use ivy_parse::ParseError;
-use ivy_syntax::{hints, Program};
-use ivy_types::{unreachable_clause_warnings, TypeChecker, TypeEnv, TypeError};
+use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings};
+use ivy_eval::Interpreter;
+use ivy_syntax::hints;
 
 pub(crate) const GREEN: &str = "\x1b[32m";
 pub(crate) const BLUE: &str = "\x1b[36m";
 pub(crate) const RESET: &str = "\x1b[0m";
 
 const PRELUDE_FILE: &str = "lib/prelude.ivy";
-
-fn report<E: Diagnostic + Send + Sync + 'static>(diagnostic: E, source: &str, filename: &str) {
-    let report = Report::new(diagnostic).with_source_code(NamedSource::new(filename, source.to_string()));
-    eprintln!("{report:?}");
-}
-
-pub(crate) fn print_parse_error(error: ParseError, source: &str, filename: &str) {
-    report(error, source, filename);
-}
-
-pub(crate) fn print_eval_error(error: EvalError, source: &str, filename: &str) {
-    report(error, source, filename);
-}
-
-pub(crate) fn print_warnings(program: &Program, checker: &TypeChecker, env: &TypeEnv, source: &str, filename: &str) {
-    for warning in checker.warnings.iter().cloned() {
-        report(warning, source, filename);
-    }
-    for warning in unreachable_clause_warnings(&program.declarations, &checker.registry, env) {
-        report(warning, source, filename);
-    }
-}
-
-pub(crate) fn print_type_error(error: TypeError, source: &str, filename: &str) {
-    // For module type errors, render against the module's own source.
-    if let TypeError::ModuleTypeError {
-        file_path,
-        module_source,
-        inner,
-        ..
-    } = &error
-    {
-        let inner = inner.as_ref().clone();
-        let file_path = file_path.clone();
-        let module_source = module_source.clone();
-        print_type_error(inner, &module_source, &file_path);
-        return;
-    }
-    report(error, source, filename);
-}
 
 fn check_file(path: &str, source: &str, no_prelude: bool) {
     match ivy_parse::parse(source) {
@@ -63,9 +20,8 @@ fn check_file(path: &str, source: &str, no_prelude: bool) {
             let mut loader = ivy_parse::ModuleLoader::new(search_paths);
             let mut type_checker = ivy_types::TypeChecker::new();
             let mut type_env = ivy_types::TypeEnv::with_builtins();
-            let mut interp = Interpreter::with_builtins();
             if !no_prelude {
-                load_prelude(&mut interp, &mut type_checker, &mut type_env, &mut loader);
+                load_prelude(&mut type_checker, &mut type_env, &mut loader);
             }
 
             match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
@@ -109,18 +65,17 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
                 let mut loader = ivy_parse::ModuleLoader::new(search_paths);
                 let mut type_checker = ivy_types::TypeChecker::new();
                 let mut type_env = ivy_types::TypeEnv::with_builtins();
-                let mut interp = Interpreter::with_builtins();
                 if !no_prelude {
-                    load_prelude(&mut interp, &mut type_checker, &mut type_env, &mut loader);
+                    load_prelude(&mut type_checker, &mut type_env, &mut loader);
                 }
 
                 match ivy_types::check_program_with_env(&program, &mut type_checker, &mut type_env, &mut loader) {
-                    Ok(_) => {
+                    Ok(module) => {
                         print_warnings(&program, &type_checker, &type_env, &source, path);
-                        match interp.eval_program_with_loader(&program, &mut loader) {
+                        match Interpreter::new().run(&type_checker, &module) {
                             Ok(_) => {}
                             Err(e) => {
-                                print_eval_error(e, &source, path);
+                                print_eval_error(e, &source, path, &loader);
                                 process::exit(1);
                             }
                         }
@@ -188,9 +143,8 @@ pub(crate) fn file_dir(path: &str) -> Option<PathBuf> {
     fs::canonicalize(Path::new(path).parent()?).ok()
 }
 
-/// Load the prelude into both the type checker and evaluator (parsed once).
+/// Check the prelude; the interpreter runs it from the checker's modules
 pub(crate) fn load_prelude(
-    interp: &mut Interpreter,
     type_checker: &mut ivy_types::TypeChecker,
     type_env: &mut ivy_types::TypeEnv,
     loader: &mut ivy_parse::ModuleLoader,
@@ -218,7 +172,6 @@ pub(crate) fn load_prelude(
             if let Err(error) = ivy_types::check_prelude(&program, type_checker, type_env, loader) {
                 print_type_error(error, &source, &filename);
             }
-            interp.load_prelude(&program);
         }
         Err(error) => print_parse_error(error, &source, &filename),
     }

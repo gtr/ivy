@@ -3,34 +3,28 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use ivy_syntax::{BinOp, Expr, Literal, Span, Spanned, UnaryOp};
+use ivy_types::ir::Expr;
+use ivy_utils::{BinOp, Literal, Span, UnaryOp};
 
 use crate::error::{EvalError, EvalResult};
-use crate::eval::Interpreter;
-use crate::pattern::match_pattern;
+use crate::eval::Evaluator;
 use crate::value::{ListValue, Value};
 
-impl Interpreter {
+impl Evaluator<'_> {
     /// Evaluate binary operation.
-    pub(crate) fn eval_binary(
-        &mut self,
-        left: &Spanned<Expr>,
-        op: BinOp,
-        right: &Spanned<Expr>,
-        span: Span,
-    ) -> EvalResult<Value> {
+    pub(crate) fn eval_binary(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> EvalResult<Value> {
         // Short-circuit for and/or
         match op {
             BinOp::And => {
-                let l = self.eval_expr(left)?;
+                let l = self.eval(left)?;
                 match l {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {
-                        let r = self.eval_expr(right)?;
+                        let r = self.eval(right)?;
                         match r {
                             Value::Bool(b) => return Ok(Value::Bool(b)),
                             _ => {
-                                return Err(EvalError::TypeError {
+                                return Err(EvalError::IllTyped {
                                     expected: "Bool".to_string(),
                                     found: r.type_name(),
                                     span: right.span,
@@ -39,7 +33,7 @@ impl Interpreter {
                         }
                     }
                     _ => {
-                        return Err(EvalError::TypeError {
+                        return Err(EvalError::IllTyped {
                             expected: "Bool".to_string(),
                             found: l.type_name(),
                             span: left.span,
@@ -48,15 +42,15 @@ impl Interpreter {
                 }
             }
             BinOp::Or => {
-                let l = self.eval_expr(left)?;
+                let l = self.eval(left)?;
                 match l {
                     Value::Bool(true) => return Ok(Value::Bool(true)),
                     Value::Bool(false) => {
-                        let r = self.eval_expr(right)?;
+                        let r = self.eval(right)?;
                         match r {
                             Value::Bool(b) => return Ok(Value::Bool(b)),
                             _ => {
-                                return Err(EvalError::TypeError {
+                                return Err(EvalError::IllTyped {
                                     expected: "Bool".to_string(),
                                     found: r.type_name(),
                                     span: right.span,
@@ -65,7 +59,7 @@ impl Interpreter {
                         }
                     }
                     _ => {
-                        return Err(EvalError::TypeError {
+                        return Err(EvalError::IllTyped {
                             expected: "Bool".to_string(),
                             found: l.type_name(),
                             span: left.span,
@@ -76,14 +70,14 @@ impl Interpreter {
             _ => {}
         }
 
-        let l = self.eval_expr(left)?;
-        let r = self.eval_expr(right)?;
+        let l = self.eval(left)?;
+        let r = self.eval(right)?;
 
         match op {
             BinOp::Add => match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int or Float".to_string(),
                     found: l.type_name(),
                     span,
@@ -92,7 +86,7 @@ impl Interpreter {
             BinOp::Sub => match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int or Float".to_string(),
                     found: l.type_name(),
                     span,
@@ -101,7 +95,7 @@ impl Interpreter {
             BinOp::Mul => match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int or Float".to_string(),
                     found: l.type_name(),
                     span,
@@ -116,7 +110,7 @@ impl Interpreter {
                     }
                 }
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int or Float".to_string(),
                     found: l.type_name(),
                     span,
@@ -130,7 +124,7 @@ impl Interpreter {
                         Ok(Value::Int(a % b))
                     }
                 }
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int".to_string(),
                     found: l.type_name(),
                     span,
@@ -144,7 +138,7 @@ impl Interpreter {
             BinOp::Ge => compare_values(&l, &r, |ord| ord != Ordering::Less, span),
             BinOp::Cons => match r {
                 Value::List(list) => Ok(Value::List(Rc::new(ListValue::Cons(l, list)))),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "List".to_string(),
                     found: r.type_name(),
                     span,
@@ -153,7 +147,7 @@ impl Interpreter {
             BinOp::Concat => match (&l, &r) {
                 (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{}{}", a, b))),
                 (Value::List(a), Value::List(b)) => Ok(concat_lists(a, b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "String or List".to_string(),
                     found: l.type_name(),
                     span,
@@ -164,13 +158,13 @@ impl Interpreter {
     }
 
     /// Evaluate unary operation.
-    pub(crate) fn eval_unary(&mut self, op: UnaryOp, operand: &Spanned<Expr>, span: Span) -> EvalResult<Value> {
-        let val = self.eval_expr(operand)?;
+    pub(crate) fn eval_unary(&mut self, op: UnaryOp, operand: &Expr, span: Span) -> EvalResult<Value> {
+        let val = self.eval(operand)?;
         match op {
             UnaryOp::Neg => match val {
                 Value::Int(n) => Ok(Value::Int(-n)),
                 Value::Float(n) => Ok(Value::Float(-n)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Int or Float".to_string(),
                     found: val.type_name(),
                     span,
@@ -178,7 +172,7 @@ impl Interpreter {
             },
             UnaryOp::Not => match val {
                 Value::Bool(b) => Ok(Value::Bool(!b)),
-                _ => Err(EvalError::TypeError {
+                _ => Err(EvalError::IllTyped {
                     expected: "Bool".to_string(),
                     found: val.type_name(),
                     span,
@@ -187,49 +181,17 @@ impl Interpreter {
         }
     }
 
-    /// Evaluate assignment.
-    pub(crate) fn eval_assign(&mut self, target: &Spanned<Expr>, value: &Spanned<Expr>) -> EvalResult<Value> {
-        let val = self.eval_expr(value)?;
-        match &target.node {
-            Expr::Var(ident) => {
-                self.env.assign(&ident.name, val.clone(), target.span)?;
-                Ok(val)
-            }
-            _ => Err(EvalError::TypeError {
-                expected: "variable".to_string(),
-                found: "expression".to_string(),
-                span: target.span,
-            }),
-        }
-    }
-
-    /// Bind a pattern to a value.
-    pub(crate) fn bind_pattern(
-        &mut self,
-        pattern: &ivy_syntax::Pattern,
-        value: &Value,
-        is_mut: bool,
-        span: Span,
-    ) -> EvalResult<()> {
-        match match_pattern(pattern, value) {
-            Some(bindings) => {
-                for (name, val) in bindings {
-                    self.env.define(&name, val, is_mut);
-                }
-                Ok(())
-            }
-            None => Err(EvalError::MatchFailed { span }),
-        }
-    }
-
     /// Access a field on a value.
     pub(crate) fn access_field(&self, obj: &Value, field: &str, span: Span) -> EvalResult<Value> {
         match obj {
-            Value::Record { type_name, fields } => fields.get(field).cloned().ok_or_else(|| EvalError::UnknownField {
-                type_name: type_name.clone(),
-                field: field.to_string(),
-                span,
-            }),
+            Value::Record { shape, values } => match shape.position(field) {
+                Some(index) => Ok(values[index].clone()),
+                None => Err(EvalError::IllTyped {
+                    expected: format!("a record with a field `{field}`"),
+                    found: obj.type_name(),
+                    span,
+                }),
+            },
             Value::Tuple(elements) => {
                 if let Ok(idx) = field.parse::<usize>() {
                     elements.get(idx).cloned().ok_or(EvalError::IndexOutOfBounds {
@@ -238,32 +200,15 @@ impl Interpreter {
                         span,
                     })
                 } else {
-                    Err(EvalError::UnknownField {
-                        type_name: "Tuple".to_string(),
-                        field: field.to_string(),
+                    Err(EvalError::IllTyped {
+                        expected: format!("a record with a field `{field}`"),
+                        found: obj.type_name(),
                         span,
                     })
                 }
             }
-            Value::Module { name } => {
-                if let Some(module_exports) = self.modules.get(name) {
-                    module_exports
-                        .get(field)
-                        .cloned()
-                        .ok_or_else(|| EvalError::PrivateItem {
-                            name: field.to_string(),
-                            module: name.clone(),
-                            span,
-                        })
-                } else {
-                    Err(EvalError::UndefinedModule {
-                        name: name.clone(),
-                        span,
-                    })
-                }
-            }
-            _ => Err(EvalError::TypeError {
-                expected: "record, tuple, or module".to_string(),
+            _ => Err(EvalError::IllTyped {
+                expected: "record or tuple".to_string(),
                 found: obj.type_name(),
                 span,
             }),
@@ -310,7 +255,7 @@ impl Interpreter {
                         span,
                     })
             }
-            _ => Err(EvalError::TypeError {
+            _ => Err(EvalError::IllTyped {
                 expected: "indexable type with Int index".to_string(),
                 found: format!("{} with {}", obj.type_name(), index.type_name()),
                 span,
@@ -345,17 +290,19 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         }
         (Value::List(xs), Value::List(ys)) => lists_equal(xs, ys),
         (
-            Value::Constructor {
-                variant: v1,
-                fields: f1,
-                ..
+            Value::Variant {
+                ctor: first,
+                fields: first_fields,
             },
-            Value::Constructor {
-                variant: v2,
-                fields: f2,
-                ..
+            Value::Variant {
+                ctor: second,
+                fields: second_fields,
             },
-        ) => v1 == v2 && f1.len() == f2.len() && f1.iter().zip(f2.iter()).all(|(x, y)| values_equal(x, y)),
+        ) => {
+            first.id == second.id
+                && first_fields.len() == second_fields.len()
+                && first_fields.iter().zip(second_fields).all(|(x, y)| values_equal(x, y))
+        }
         _ => false,
     }
 }
@@ -380,7 +327,7 @@ where
         (Value::String(x), Value::String(y)) => x.cmp(y),
         (Value::Char(x), Value::Char(y)) => x.cmp(y),
         _ => {
-            return Err(EvalError::TypeError {
+            return Err(EvalError::IllTyped {
                 expected: "comparable types".to_string(),
                 found: format!("{} and {}", a.type_name(), b.type_name()),
                 span,

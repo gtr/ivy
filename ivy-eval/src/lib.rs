@@ -1,18 +1,18 @@
 //! Ivy Eval
 //!
-//! Tree-walking interpreter for Ivy.
+//! Tree-walking interpreter that runs the typed IR the checker produces.
 
 mod builtins;
-mod env;
+mod dispatch;
 mod error;
 mod eval;
 mod eval_ops;
+mod frame;
 mod pattern;
 #[cfg(test)]
 mod tests;
 mod value;
 
-pub use env::Env;
 pub use error::{EvalError, EvalResult};
 pub use eval::Interpreter;
 pub use value::Value;

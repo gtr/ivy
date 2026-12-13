@@ -1,0 +1,8 @@
+import Geometry as plot;
+
+type Plot = { area: Float, owner: String };
+
+let size: Float = plot.area;
+let plot = Plot { area = 12.5, owner = "Ada" };
+
+println(size);

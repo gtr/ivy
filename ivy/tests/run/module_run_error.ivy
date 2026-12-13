@@ -1,0 +1,4 @@
+import Faulty;
+
+println("not reached");
+println(Faulty.fine);

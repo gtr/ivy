@@ -15,11 +15,11 @@ use rustyline::{Context, Editor, Helper};
 use ivy_eval::{Interpreter, Value};
 use ivy_parse::{ModuleLoader, ParseError};
 use ivy_syntax::{collect_pattern_idents, Decl, Program};
-use ivy_types::{TypeChecker, TypeEnv};
+use ivy_types::{Binding, TypeChecker, TypeEnv};
+use ivy_utils::Builtin;
 
-use crate::driver::{
-    file_dir, load_prelude, print_eval_error, print_parse_error, print_type_error, print_warnings, BLUE, GREEN, RESET,
-};
+use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings};
+use crate::driver::{file_dir, load_prelude, BLUE, GREEN, RESET};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -183,27 +183,22 @@ struct ReplState {
 impl ReplState {
     fn new(no_prelude: bool) -> Self {
         let mut state = ReplState {
-            interp: Interpreter::with_builtins(),
+            interp: Interpreter::new(),
             loader: ModuleLoader::new(ivy_utils::get_default_search_paths()),
             type_checker: TypeChecker::new(),
             type_env: TypeEnv::with_builtins(),
         };
         if !no_prelude {
-            load_prelude(
-                &mut state.interp,
-                &mut state.type_checker,
-                &mut state.type_env,
-                &mut state.loader,
-            );
+            load_prelude(&mut state.type_checker, &mut state.type_env, &mut state.loader);
         }
         state
     }
 
     fn typecheck_and_evaluate(&mut self, program: &Program, source: &str, name: &str) -> bool {
         match ivy_types::check_program_with_env(program, &mut self.type_checker, &mut self.type_env, &mut self.loader) {
-            Ok(_) => {
+            Ok(module) => {
                 print_warnings(program, &self.type_checker, &self.type_env, source, name);
-                match self.interp.eval_program_with_loader(program, &mut self.loader) {
+                match self.interp.run(&self.type_checker, &module) {
                     Ok(value) => {
                         if !matches!(value, Value::Unit) {
                             println!("{:?}", value);
@@ -211,7 +206,7 @@ impl ReplState {
                         true
                     }
                     Err(e) => {
-                        print_eval_error(e, source, name);
+                        print_eval_error(e, source, name, &self.loader);
                         false
                     }
                 }
@@ -268,18 +263,26 @@ fn definition_names(program: &Program) -> HashSet<String> {
     names
 }
 
-fn completion_names(interp: &Interpreter, type_env: &ivy_types::TypeEnv) -> Vec<String> {
+fn completion_names(type_env: &TypeEnv) -> Vec<String> {
     let mut names: Vec<String> = type_env
         .binding_names()
         .filter(|n| !n.starts_with("__"))
         .map(str::to_string)
         .collect();
-    for (module, exports) in interp.list_module_exports() {
-        for export in exports {
-            names.push(format!("{}.{}", module, export));
-        }
-    }
+    names.extend(module_exports(type_env).map(|(name, _)| name));
     names
+}
+
+fn module_exports(type_env: &TypeEnv) -> impl Iterator<Item = (String, &Binding)> {
+    type_env
+        .modules()
+        .filter(|(module, _)| type_env.binding(module).is_none())
+        .flat_map(|(module, exports)| {
+            exports
+                .values
+                .iter()
+                .map(move |(export, binding)| (format!("{module}.{export}"), binding))
+        })
 }
 
 fn scheme_string(scheme: &ivy_types::Scheme) -> String {
@@ -297,21 +300,18 @@ fn scheme_string(scheme: &ivy_types::Scheme) -> String {
     rendered
 }
 
-fn print_env(interp: &Interpreter, type_env: &ivy_types::TypeEnv) {
-    let mut rows: Vec<(String, String)> = Vec::new();
-    for name in interp.list_bindings().into_iter().filter(|n| !n.starts_with("__")) {
-        if let Some(scheme) = type_env.get(&name) {
-            rows.push((name, scheme_string(scheme)));
-        }
-    }
-    for (module, exports) in interp.list_module_exports() {
-        for export in exports {
-            let ty = type_env
-                .get_module_export(&module, &export)
-                .map_or_else(|| "?".to_string(), |binding| scheme_string(&binding.scheme));
-            rows.push((format!("{}.{}", module, export), ty));
-        }
-    }
+fn print_env(type_env: &TypeEnv) {
+    let builtin_names: HashSet<&str> = Builtin::ALL
+        .iter()
+        .flat_map(|builtin| builtin.names())
+        .copied()
+        .collect();
+    let mut rows: Vec<(String, String)> = type_env
+        .binding_names()
+        .filter(|name| !name.starts_with("__") && !builtin_names.contains(name))
+        .filter_map(|name| Some((name.to_string(), scheme_string(type_env.get(name)?))))
+        .collect();
+    rows.extend(module_exports(type_env).map(|(name, binding)| (name, scheme_string(&binding.scheme))));
     rows.sort();
 
     if rows.is_empty() {
@@ -361,7 +361,7 @@ pub(crate) fn repl(no_prelude: bool) {
 
     loop {
         if let Some(helper) = rl.helper_mut() {
-            helper.set_names(completion_names(&state.interp, &state.type_env));
+            helper.set_names(completion_names(&state.type_env));
         }
 
         let prompt = if continuation || block.is_some() {
@@ -435,7 +435,7 @@ pub(crate) fn repl(no_prelude: bool) {
                             None => eprintln!("Nothing to reload yet, use :load <file> first."),
                         },
 
-                        Some(Command::Env) => print_env(&state.interp, &state.type_env),
+                        Some(Command::Env) => print_env(&state.type_env),
 
                         Some(Command::Type) => {
                             if let Some(expr_str) = arg {

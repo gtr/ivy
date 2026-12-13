@@ -1,0 +1,4 @@
+:load ivy/tests/run/module_run_error.ivy
+1 + 1;
+Faulty.after;
+Faulty.fine;

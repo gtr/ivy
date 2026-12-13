@@ -24,6 +24,7 @@ use ivy_syntax::{
 };
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Definition {
@@ -649,7 +650,7 @@ impl TypeChecker {
         let (pattern_ir, bindings) = self.infer_pattern(pattern, &value_ir.ty, env)?;
         let stmt = ir::Stmt::Let {
             pattern: pattern_ir,
-            is_mut,
+            mutability: ir::Mutability::of_let(is_mut),
             value: value_ir,
         };
         Ok((stmt, bindings))
@@ -808,10 +809,10 @@ impl TypeChecker {
             result = Type::fun(param_ty, result);
         }
 
-        let kind = ir::ExprKind::Lambda {
+        let kind = ir::ExprKind::Lambda(Rc::new(ir::Lambda {
             params: params.patterns,
-            body: Box::new(body_ir),
-        };
+            body: body_ir,
+        }));
         Ok((kind, result))
     }
 
@@ -1150,7 +1151,7 @@ impl TypeChecker {
 
             Pattern::List { elements } => {
                 // TODO: this is left over from the old `[head :: tail]` syntax. It makes `[[first, ..rest]]` match `[1, 2]`
-                // instead of `[[1, 2]]`, and the evaluator does the same. Remove it here and there at the same time
+                // instead of `[[1, 2]]`
                 if let [cons @ Spanned {
                     node: Pattern::Cons { .. },
                     ..
@@ -2535,6 +2536,34 @@ mod tests {
             let program = ivy_parse::parse(code).expect("parse failed");
             let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
             assert_eq!(result.map(|_| checker.warnings.len()).ok(), warnings, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_a_name_has_one_top_level_definition() {
+        let duplicate = |code: &str| match check_with_prelude(code) {
+            Err(TypeError::DuplicateValue {
+                name,
+                span,
+                earlier_span,
+            }) => Some((name, earlier_span.start, span.start)),
+            _ => None,
+        };
+        let total = |earlier, again| Some(("total".to_string(), earlier, again));
+        assert_eq!(duplicate("let total = 1;\nlet total = total + 1;"), total(4, 19));
+        assert_eq!(duplicate("let total = 1;\nfn total() => 2;"), total(4, 18));
+        assert_eq!(duplicate("fn total() => 2;\nlet total = 1;"), total(3, 21));
+        assert_eq!(duplicate("let (total, rest) = (1, 2);\nlet total = 3;"), total(5, 32));
+
+        let clauses = "fn total(0) => 0;\nlet base = 1;\nfn total(number) => number + base;";
+        assert!(check_with_prelude(clauses).is_ok());
+        assert!(check_with_prelude("fn pick() => do { let total = 1; let total = total + 1; total };").is_ok());
+
+        let (mut checker, mut env, mut loader) = with_prelude();
+        for input in ["let total = 1;", "let total = 2;", "fn total() => 3;"] {
+            let program = ivy_parse::parse(input).expect("parse failed");
+            let checked = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
+            assert!(checked.is_ok(), "{input}");
         }
     }
 

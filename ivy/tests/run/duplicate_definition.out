@@ -1,0 +1,19 @@
+--- stdout
+--- stderr
+ivy::types::duplicate_definition
+
+  × duplicate definition: total
+   ╭─[ivy/tests/run/duplicate_definition.ivy:3:5]
+ 1 │ let total = 1;
+   ·     ──┬──
+   ·       ╰── first defined here
+ 2 │ println(total);
+ 3 │ let total = total + 1;
+   ·     ──┬──
+   ·       ╰── `total` is defined again here
+ 4 │ println(total);
+   ╰────
+  help: a name has one top-level definition. give this one a new name, or
+        rebind `total` with a local `let` inside a `do`
+
+--- exit 1

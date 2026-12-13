@@ -1,1053 +1,644 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::mem;
 use std::rc::Rc;
-use std::{env, fs, mem};
+use std::sync::Arc;
 
-use crate::builtins::implementation;
-use crate::env::Env;
+use crate::builtins::{self, PreludeCtors};
+use crate::dispatch::TraitMethods;
 use crate::error::{EvalError, EvalResult};
 use crate::eval_ops::literal_to_value;
+use crate::frame::{Frame, Slot};
 use crate::pattern::match_pattern;
-use crate::value::{vec_to_list, Closure, DispatchTag, FnClause, MultiClauseFn, RecursionMode, Value};
-use ivy_parse::ModuleLoader;
-use ivy_syntax::decl::{FnDecl, ImportKind, TraitItem};
-use ivy_syntax::types::TypeExpr;
-use ivy_syntax::{
-    Builtin, Decl, Expr, FnBody, Program, Span, Spanned, TypeBody, EQ_METHOD, EQ_TRAIT, ORD_METHOD, ORD_TRAIT,
-    SHOW_ALIAS, SHOW_METHOD, SHOW_TRAIT,
-};
+use crate::value::{vec_to_list, Closure, CtorInfo, Function, RecordShape, Value};
+use ivy_types::ir::{Arm, Clause, Expr, ExprKind, Item, LetBinder, LetDef, Module, Mutability, Stmt};
+use ivy_types::registry::TypeId;
+use ivy_types::{CtorId, DefId, ModuleId, Target, TypeChecker, TypeRegistry};
+use ivy_utils::{Builtin, Span};
 
-const ORDERING_EQUAL: &str = "Equal";
-
-const ORDERING_TYPE: &str = "Ordering";
-
-/// A trait's or impl's methods by name, with the scope in which they were defined
-type ScopedMethods = (Env, HashMap<String, Vec<FnClause>>);
-
-/// A tree-walking interpreter that runs a parsed program directly on the AST.
+/// A tree-walking interpreter that runs the checker's typed IR.
 ///
-/// A program runs in two passes.
-///
-/// 1. Imports: each module is parsed by the loader, run once in a fresh copy of the prelude's scope and its public
-///    names are kept in `modules`. The declarations then run in source order, with every clause of a `fn` gathered at
-///    its first clause. A later clause still belongs to the same function.
-///
-/// 2. Names are looked up by string in `env`: one global table plus a stack of local scopes. A closure forks the
-///    environment, sharing the global table and copying the locals. Because the global table is shared, a function sees
-///    globals defined after it. `Env::detached` copies the global table instead, which is what keeps the prelude, user
-///    code and each module from rewriting one another's names.
-///
-/// Trait calls are dispatched at run time on the first argument's type tag through `trait_impls` and then
-/// `trait_defaults`. A call in tail position comes back as a `Reduction::TailCall` that `apply` runs in a loop.
-///
-/// TODO(gtr): when we switch to typed IR, names become IDs instead of string lookups, detached goes away, and trait
-/// dispatch moves to dictionaries.
+/// A module's functions, impls and trait defaults are installed before any of its `let`s runs: a `let` can call
+/// any of them, wherever it is written. The `let`s then run in the order the checker gives its items.
+#[derive(Default)]
 pub struct Interpreter {
-    pub(crate) env: Env,
-    pub(crate) modules: HashMap<String, HashMap<String, Value>>,
-    loaded_modules: HashSet<String>,
-    /// Trait method implementations keyed by `(trait_name, type_tag)`
-    pub(crate) trait_impls: HashMap<(String, String), ScopedMethods>,
-    /// Trait default impls keyed by `trait_name`
-    pub(crate) trait_defaults: HashMap<String, ScopedMethods>,
-    /// The global scope after the prelude loaded; modules start from a copy and nothing writes to it.
-    /// A later definition can't change what the prelude's own functions call.
-    prelude: Env,
+    globals: Globals,
+    traits: TraitMethods,
+    /// Imported modules and the prelude, each run once; a module not here hasn't run yet
+    modules: HashMap<ModuleId, ModuleState>,
 }
 
+enum ModuleState {
+    Ran,
+    Failed,
+}
+
+#[derive(Default)]
+struct Globals(Vec<Option<Global>>);
+
+struct Global {
+    value: Value,
+    mutability: Mutability,
+}
+
+impl Globals {
+    fn get(&self, def: DefId) -> Option<&Global> {
+        self.0.get(def.0 as usize)?.as_ref()
+    }
+
+    fn get_mut(&mut self, def: DefId) -> Option<&mut Global> {
+        self.0.get_mut(def.0 as usize)?.as_mut()
+    }
+
+    fn define(&mut self, def: DefId, value: Value, mutability: Mutability) {
+        let index = def.0 as usize;
+        if self.0.len() <= index {
+            self.0.resize_with(index + 1, || None);
+        }
+        self.0[index] = Some(Global { value, mutability });
+    }
+}
+
+/// A call in tail position is handed back to `apply`, which runs it in a loop instead of growing the stack
 enum Reduction {
     Value(Value),
-    TailCall { func: Value, args: Vec<Value>, span: Span },
+    TailCall {
+        callee: Value,
+        args: Vec<Value>,
+        span: Span,
+    },
 }
 
-impl Default for Interpreter {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Clone, Copy)]
+enum Callable<'v> {
+    Closure(&'v Closure),
+    Function(&'v Function),
+    Builtin(Builtin),
+    Constructor(&'v Rc<CtorInfo>),
 }
 
 impl Interpreter {
     pub fn new() -> Self {
-        let mut interp = Self::with_builtins();
+        Self::default()
+    }
 
-        let prelude_paths = [
-            env::current_dir().ok().map(|d| d.join("lib/prelude.ivy")),
-            env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("lib/prelude.ivy"))),
-            env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().and_then(|d| d.parent().map(|d| d.join("lib/prelude.ivy")))),
-        ];
+    /// Run `module`, after every module the checker has checked that hasn't run yet; the value is the last item's
+    pub fn run(&mut self, checker: &TypeChecker, module: &Module) -> EvalResult<Value> {
+        let mut evaluator = Evaluator::new(self, checker);
+        // TODO(gtr): a module imported by an input the checker rejects stays in `checker.modules`, and runs here
+        // before the next input that passes. its prints show up there. a rejected input should take its imports back
+        for imported in &checker.modules {
+            if evaluator.interpreter.modules.contains_key(&imported.id) {
+                continue;
+            }
+            if let Err(error) = evaluator.run_module(imported) {
+                // TODO(gtr): a module that failed is never run again. its names stay half-defined until :reset. an
+                // input should take effect whole or not at all
+                evaluator.interpreter.modules.insert(imported.id, ModuleState::Failed);
+                return Err(match checker.registry.module_name(imported.id) {
+                    Some(module) => EvalError::InModule {
+                        module: module.to_string(),
+                        inner: Box::new(error),
+                    },
+                    None => error,
+                });
+            }
+            evaluator.interpreter.modules.insert(imported.id, ModuleState::Ran);
+        }
+        evaluator.run_module(module)
+    }
+}
 
-        for path in prelude_paths.into_iter().flatten() {
-            if path.exists() {
-                if let Ok(source) = fs::read_to_string(&path) {
-                    if let Ok(program) = ivy_parse::parse(&source) {
-                        interp.load_prelude(&program);
-                    }
+/// One run: the interpreter's state and the registry the run's IR refers to
+pub(crate) struct Evaluator<'r> {
+    interpreter: &'r mut Interpreter,
+    pub(crate) registry: &'r TypeRegistry,
+    prelude: PreludeCtors,
+    // Built again for every run: a later input can redeclare a type, changing a constructor's arity or a record's fields
+    ctors: HashMap<CtorId, Rc<CtorInfo>>,
+    records: HashMap<TypeId, Rc<RecordShape>>,
+    frame: Frame,
+    // Shared by the frame of every function call, which would otherwise allocate an empty one
+    no_captures: Rc<[Slot]>,
+}
+
+impl<'r> Evaluator<'r> {
+    fn new(interpreter: &'r mut Interpreter, checker: &'r TypeChecker) -> Self {
+        let mut evaluator = Evaluator {
+            interpreter,
+            registry: &checker.registry,
+            prelude: PreludeCtors::default(),
+            ctors: HashMap::new(),
+            records: HashMap::new(),
+            frame: Frame::default(),
+            no_captures: Rc::new([]),
+        };
+        if let Some(env) = &checker.prelude {
+            evaluator.prelude = PreludeCtors::find(|name| env.constructor(name).map(|id| evaluator.ctor_info(id)));
+        }
+        evaluator
+    }
+
+    fn ctor_info(&mut self, id: CtorId) -> Rc<CtorInfo> {
+        let registry = self.registry;
+        self.ctors
+            .entry(id)
+            .or_insert_with(|| {
+                let ctor = registry.constructor(id);
+                Rc::new(CtorInfo {
+                    id,
+                    name: ctor.name.clone(),
+                    arity: ctor.arity,
+                    owner: ctor.owner,
+                    owner_name: registry.type_def(ctor.owner).name.clone(),
+                })
+            })
+            .clone()
+    }
+
+    fn record_shape(&mut self, type_id: TypeId, span: Span) -> EvalResult<Rc<RecordShape>> {
+        if let Some(shape) = self.records.get(&type_id) {
+            return Ok(shape.clone());
+        }
+        let type_name = self.registry.type_def(type_id).name.clone();
+        let record = self.registry.get_record(type_id).ok_or_else(|| EvalError::IllTyped {
+            expected: "a record type".to_string(),
+            found: type_name.to_string(),
+            span,
+        })?;
+        let shape = Rc::new(RecordShape {
+            type_id,
+            field_names: record.fields.iter().map(|field| field.name.as_str().into()).collect(),
+            type_name,
+        });
+        self.records.insert(type_id, shape.clone());
+        Ok(shape)
+    }
+
+    fn run_module(&mut self, module: &Module) -> EvalResult<Value> {
+        let Module { id: _, items } = module;
+        for item in items {
+            match item {
+                Item::Fn(function) => {
+                    let name = self.registry.def(function.def).name.clone();
+                    let value = Function::value(name, function.arity, &function.clauses);
+                    self.interpreter
+                        .globals
+                        .define(function.def, value, Mutability::Immutable);
                 }
-                break;
+                Item::Impl(impl_def) => self.interpreter.traits.install_impl(impl_def),
+                Item::Trait(trait_def) => self.interpreter.traits.install_defaults(trait_def),
+                Item::Let(_) => {}
             }
         }
-
-        interp
+        let mut last = Value::Unit;
+        for item in items {
+            last = match item {
+                Item::Let(definition) => self.run_let(definition)?,
+                Item::Fn(_) | Item::Impl(_) | Item::Trait(_) => Value::Unit,
+            };
+            // Nothing after an item can name its locals, and every later lambda would capture them
+            self.frame.truncate(0);
+        }
+        Ok(last)
     }
 
-    pub fn with_builtins() -> Self {
-        let env = Env::new();
-        register_builtins(&env);
-        Interpreter {
-            prelude: env.detached(),
-            env,
-            modules: HashMap::new(),
-            loaded_modules: HashSet::new(),
-            trait_impls: HashMap::new(),
-            trait_defaults: HashMap::new(),
+    fn run_let(&mut self, definition: &LetDef) -> EvalResult<Value> {
+        let LetDef {
+            binder,
+            mutability,
+            value,
+            span: _,
+        } = definition;
+        let value = self.eval(value)?;
+        match binder {
+            LetBinder::Def(def, _) => self.interpreter.globals.define(*def, value.clone(), *mutability),
+            LetBinder::Pattern(pattern) => {
+                if !match_pattern(pattern, &value, *mutability, &mut self.frame) {
+                    return Err(EvalError::MatchFailed { span: pattern.span });
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn eval(&mut self, expr: &Expr) -> EvalResult<Value> {
+        let Expr { kind, ty: _, span } = expr;
+        match kind {
+            // The commonest kinds skip the `Reduction` round trip, which costs 20 to 45% on the benchmarks
+            ExprKind::Lit(lit) => Ok(literal_to_value(lit)),
+            ExprKind::Var { target, name } => self.eval_var(target, name, *span),
+            ExprKind::Binary { op, left, right } => self.eval_binary(left, *op, right, *span),
+
+            ExprKind::Unary { op: _, operand: _ }
+            | ExprKind::Call { callee: _, args: _ }
+            | ExprKind::Lambda(_)
+            | ExprKind::If {
+                condition: _,
+                then_branch: _,
+                else_branch: _,
+            }
+            | ExprKind::Match { scrutinee: _, arms: _ }
+            | ExprKind::Do(_)
+            | ExprKind::Assign { target: _, value: _ }
+            | ExprKind::Field { object: _, field: _ }
+            | ExprKind::Index { object: _, index: _ }
+            | ExprKind::Tuple(_)
+            | ExprKind::List(_)
+            | ExprKind::Record { type_id: _, fields: _ }
+            | ExprKind::RecordUpdate { base: _, fields: _ } => match self.eval_tail(expr)? {
+                Reduction::Value(value) => Ok(value),
+                Reduction::TailCall { callee, args, span } => self.apply(callee, args, span),
+            },
         }
     }
 
-    pub fn load_prelude(&mut self, program: &Program) {
-        for decl in self.collect_declarations(&program.declarations) {
-            let _ = self.eval_grouped_decl(&decl);
-        }
-        self.prelude = self.env.clone();
-        self.env = self.prelude.detached();
-    }
-
-    pub fn get_loaded_module(&self, module_name: &str) -> Option<&HashMap<String, Value>> {
-        self.modules.get(module_name)
-    }
-
-    pub fn get_module(&self, name: &str) -> Option<&HashMap<String, Value>> {
-        self.modules.get(name)
-    }
-
-    pub fn list_module_exports(&self) -> Vec<(String, Vec<String>)> {
-        self.env
-            .all_bindings()
-            .into_iter()
-            .filter_map(|(binding, value)| {
-                let Value::Module { name } = value else {
-                    return None;
+    fn eval_tail(&mut self, expr: &Expr) -> EvalResult<Reduction> {
+        let Expr { kind, ty: _, span } = expr;
+        let span = *span;
+        let value = match kind {
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                return match self.eval(condition)? {
+                    Value::Bool(true) => self.eval_tail(then_branch),
+                    Value::Bool(false) => self.eval_tail(else_branch),
+                    other => Err(EvalError::IllTyped {
+                        expected: "Bool".to_string(),
+                        found: other.type_name(),
+                        span: condition.span,
+                    }),
                 };
-                let mut export_names: Vec<String> = self.modules.get(&name)?.keys().cloned().collect();
-                export_names.sort();
-                Some((binding, export_names))
-            })
-            .collect()
-    }
-
-    pub fn list_bindings(&self) -> Vec<String> {
-        self.env
-            .list_bindings()
-            .into_iter()
-            .filter(|name| {
-                !Builtin::ALL
-                    .iter()
-                    .any(|builtin| builtin.names().contains(&name.as_str()))
-            })
-            .collect()
-    }
-
-    pub fn eval_program(&mut self, program: &Program) -> EvalResult<Value> {
-        let mut loader = ModuleLoader::new(ivy_utils::get_default_search_paths());
-        self.eval_program_with_loader(program, &mut loader)
-    }
-
-    pub fn eval_program_with_loader(&mut self, program: &Program, loader: &mut ModuleLoader) -> EvalResult<Value> {
-        for decl in &program.declarations {
-            if let Decl::Import { path, kind } = &decl.node {
-                self.process_import(path, kind, decl.span, loader)?;
-            }
-        }
-        let grouped = self.collect_declarations(&program.declarations);
-        let mut last_value = Value::Unit;
-        for decl in grouped {
-            last_value = self.eval_grouped_decl(&decl)?;
-        }
-        Ok(last_value)
-    }
-
-    fn process_import(
-        &mut self,
-        path: &[ivy_syntax::Ident],
-        kind: &ImportKind,
-        span: Span,
-        loader: &mut ModuleLoader,
-    ) -> EvalResult<()> {
-        if path.is_empty() {
-            return Ok(());
-        }
-
-        let path_strings: Vec<String> = path.iter().map(|id| id.name.clone()).collect();
-        let module_name = path_strings.join(".");
-
-        if self.loaded_modules.contains(&module_name) {
-            let mut cycle: Vec<String> = self.loaded_modules.iter().cloned().collect();
-            cycle.push(module_name.clone());
-            return Err(EvalError::CircularImport {
-                module: module_name,
-                cycle,
-                span,
-            });
-        }
-
-        if !self.modules.contains_key(&module_name) {
-            self.loaded_modules.insert(module_name.clone());
-
-            let parsed = loader.load(&path_strings).map_err(|e| EvalError::ModuleError {
-                message: e.to_string(),
-                span,
-            })?;
-
-            let program = parsed.program.clone();
-            let public_names = parsed.public_names.clone();
-
-            let saved_env = mem::replace(&mut self.env, self.prelude.detached());
-
-            // Process nested imports
-            for decl in &program.declarations {
-                if let Decl::Import {
-                    path: imp_path,
-                    kind: imp_kind,
-                } = &decl.node
-                {
-                    self.process_import(imp_path, imp_kind, decl.span, loader)?;
-                }
             }
 
-            let grouped = self.collect_declarations(&program.declarations);
-            for decl in grouped {
-                let _ = self.eval_grouped_decl(&decl);
+            ExprKind::Match { scrutinee, arms } => {
+                return match self.select_arm(scrutinee, arms)? {
+                    Some(body) => self.eval_tail(body),
+                    None => Err(EvalError::MatchFailed { span }),
+                };
             }
 
-            let mut exports = HashMap::new();
-            for name in &public_names {
-                if let Some(value) = self.env.get(name) {
-                    exports.insert(name.clone(), value);
+            ExprKind::Do(stmts) => match stmts.split_last() {
+                Some((Stmt::Expr(last), init)) => {
+                    self.run_stmts(init)?;
+                    return self.eval_tail(last);
                 }
+                Some((
+                    Stmt::Let {
+                        pattern: _,
+                        mutability: _,
+                        value: _,
+                    },
+                    _,
+                ))
+                | None => {
+                    self.run_stmts(stmts)?;
+                    Value::Unit
+                }
+            },
+
+            ExprKind::Call { callee, args } => {
+                let callee = self.eval(callee)?;
+                let args = self.eval_all(args)?;
+                return Ok(Reduction::TailCall { callee, args, span });
             }
 
-            self.env = saved_env;
-            self.modules.insert(module_name.clone(), exports);
-            self.loaded_modules.remove(&module_name);
-        }
+            ExprKind::Lit(lit) => literal_to_value(lit),
 
-        if let Some(module_exports) = self.modules.get(&module_name).cloned() {
-            match kind {
-                ImportKind::Qualified => {
-                    self.env.define(
-                        &path[0].name,
-                        Value::Module {
-                            name: module_name.clone(),
-                        },
-                        false,
-                    );
+            ExprKind::Var { target, name } => self.eval_var(target, name, span)?,
+
+            ExprKind::Binary { op, left, right } => self.eval_binary(left, *op, right, span)?,
+
+            ExprKind::Unary { op, operand } => self.eval_unary(*op, operand, span)?,
+
+            ExprKind::Assign { target, value } => {
+                self.assign(target, value)?;
+                Value::Unit
+            }
+
+            ExprKind::Lambda(lambda) => Value::Closure(Rc::new(Closure {
+                lambda: lambda.clone(),
+                captured: self.frame.captures(),
+            })),
+
+            ExprKind::Field { object, field } => {
+                let object = self.eval(object)?;
+                self.access_field(&object, field, span)?
+            }
+
+            ExprKind::Index { object, index } => {
+                let object = self.eval(object)?;
+                let index = self.eval(index)?;
+                self.access_index(&object, &index, span)?
+            }
+
+            ExprKind::Tuple(elements) => Value::Tuple(self.eval_all(elements)?),
+
+            ExprKind::List(elements) => vec_to_list(self.eval_all(elements)?),
+
+            ExprKind::Record { type_id, fields } => {
+                let shape = self.record_shape(*type_id, span)?;
+                let wrong_fields = || EvalError::IllTyped {
+                    expected: format!("each field of {} once", shape.type_name),
+                    found: "other fields".to_string(),
+                    span,
+                };
+                let mut values: Vec<Option<Value>> = vec![None; shape.field_names.len()];
+                for (name, value) in fields {
+                    let index = shape.position(name).ok_or_else(wrong_fields)?;
+                    values[index] = Some(self.eval(value)?);
                 }
-                ImportKind::Alias(alias) => {
-                    self.env.define(
-                        &alias.name,
-                        Value::Module {
-                            name: module_name.clone(),
-                        },
-                        false,
-                    );
-                }
-                ImportKind::All => {
-                    for (name, value) in module_exports {
-                        self.env.define(&name, value.clone(), false);
-                    }
-                }
-                ImportKind::Items(items) => {
-                    let declarations = &loader
-                        .load(&path_strings)
-                        .map_err(|e| EvalError::ModuleError {
-                            message: e.to_string(),
+                let values = values.into_iter().collect::<Option<_>>().ok_or_else(wrong_fields)?;
+                Value::Record { shape, values }
+            }
+
+            ExprKind::RecordUpdate { base, fields } => match self.eval(base)? {
+                Value::Record { shape, mut values } => {
+                    for (name, value) in fields {
+                        let index = shape.position(name).ok_or_else(|| EvalError::IllTyped {
+                            expected: format!("a field of {}", shape.type_name),
+                            found: format!("`{name}`"),
                             span,
-                        })?
-                        .program
-                        .declarations;
-                    for item in items {
-                        // A public type has no value of its own; importing it brings its constructors
-                        let constructors = declarations.iter().find_map(|decl| match &decl.node {
-                            Decl::Type {
-                                is_pub: true,
-                                name,
-                                body,
-                                ..
-                            } if name.name == item.name => Some(match body {
-                                TypeBody::Sum(variants) => variants.iter().map(|v| v.name.name.clone()).collect(),
-                                _ => vec![],
-                            }),
-                            _ => None,
-                        });
-                        let measure = declarations.iter().any(
-                            |decl| matches!(&decl.node, Decl::Measure { is_pub: true, name } if name.name == item.name),
-                        );
-                        let value = module_exports.get(&item.name);
-                        if value.is_none() && constructors.is_none() && !measure {
-                            return Err(EvalError::PrivateItem {
-                                name: item.name.clone(),
-                                module: module_name.clone(),
-                                span: item.span,
-                            });
-                        }
-                        let names = value
-                            .map(|_| item.name.clone())
-                            .into_iter()
-                            .chain(constructors.into_iter().flatten());
-                        for name in names {
-                            if let Some(value) = module_exports.get(&name) {
-                                self.env.define(&name, value.clone(), false);
-                            }
-                        }
+                        })?;
+                        values[index] = self.eval(value)?;
                     }
+                    Value::Record { shape, values }
+                }
+                other => {
+                    return Err(EvalError::IllTyped {
+                        expected: "a record".to_string(),
+                        found: other.type_name(),
+                        span: base.span,
+                    });
+                }
+            },
+        };
+        Ok(Reduction::Value(value))
+    }
+
+    fn eval_var(&mut self, target: &Target, name: &Arc<str>, span: Span) -> EvalResult<Value> {
+        match target {
+            Target::Local(local) => self.frame.get(*local).cloned().ok_or_else(|| EvalError::IllTyped {
+                expected: format!("a local `{name}`"),
+                found: "none in this call".to_string(),
+                span,
+            }),
+            Target::Def(def) => match self.interpreter.globals.get(*def) {
+                Some(global) => Ok(global.value.clone()),
+                None => {
+                    let module = self.registry.def(*def).module;
+                    let failed = matches!(self.interpreter.modules.get(&module), Some(ModuleState::Failed));
+                    Err(match self.registry.module_name(module) {
+                        Some(module) if failed => EvalError::ModuleFailed {
+                            name: name.to_string(),
+                            module: module.to_string(),
+                            span,
+                        },
+                        Some(_) | None => EvalError::UndefinedVariable {
+                            name: name.to_string(),
+                            span,
+                        },
+                    })
+                }
+            },
+            Target::Ctor(ctor) => {
+                let ctor = self.ctor_info(*ctor);
+                if ctor.arity == 0 {
+                    Ok(Value::Variant { ctor, fields: vec![] })
+                } else {
+                    Ok(Value::Constructor(ctor))
+                }
+            }
+            Target::Method(trait_id, name) => Ok(Value::TraitMethod {
+                trait_id: *trait_id,
+                name: name.clone(),
+            }),
+            Target::Builtin(builtin) => Ok(Value::Builtin(*builtin)),
+        }
+    }
+
+    fn assign(&mut self, target: &Expr, value: &Expr) -> EvalResult<()> {
+        let value = self.eval(value)?;
+        let ExprKind::Var { target: resolved, name } = &target.kind else {
+            return Err(EvalError::IllTyped {
+                expected: "a name to assign to".to_string(),
+                found: "another expression".to_string(),
+                span: target.span,
+            });
+        };
+        let mutability = match resolved {
+            Target::Local(local) => self.frame.assign(*local, value),
+            Target::Def(def) => self.interpreter.globals.get_mut(*def).map(|global| {
+                if global.mutability == Mutability::Mutable {
+                    global.value = value;
+                }
+                global.mutability
+            }),
+            Target::Ctor(_) | Target::Method(_, _) | Target::Builtin(_) => Some(Mutability::Immutable),
+        };
+        match mutability {
+            Some(Mutability::Mutable) => Ok(()),
+            Some(Mutability::Immutable) => Err(EvalError::ImmutableAssignment {
+                name: name.to_string(),
+                span: target.span,
+            }),
+            None => Err(EvalError::UndefinedVariable {
+                name: name.to_string(),
+                span: target.span,
+            }),
+        }
+    }
+
+    fn guard_holds(&mut self, guard: Option<&Expr>) -> EvalResult<bool> {
+        let Some(guard) = guard else {
+            return Ok(true);
+        };
+        match self.eval(guard)? {
+            Value::Bool(holds) => Ok(holds),
+            other => Err(EvalError::IllTyped {
+                expected: "Bool".to_string(),
+                found: other.type_name(),
+                span: guard.span,
+            }),
+        }
+    }
+
+    /// The body of the first arm whose pattern and guard match, with the arm's locals bound
+    fn select_arm<'e>(&mut self, scrutinee: &Expr, arms: &'e [Arm]) -> EvalResult<Option<&'e Expr>> {
+        let value = self.eval(scrutinee)?;
+        for Arm { pattern, guard, body } in arms {
+            let mark = self.frame.len();
+            if !match_pattern(pattern, &value, Mutability::Immutable, &mut self.frame) {
+                continue;
+            }
+            let holds = self.guard_holds(guard.as_ref());
+            if !matches!(holds, Ok(true)) {
+                self.frame.truncate(mark);
+            }
+            if holds? {
+                return Ok(Some(body));
+            }
+        }
+        Ok(None)
+    }
+
+    fn run_stmts(&mut self, stmts: &[Stmt]) -> EvalResult<()> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let {
+                    pattern,
+                    mutability,
+                    value,
+                } => {
+                    let value = self.eval(value)?;
+                    if !match_pattern(pattern, &value, *mutability, &mut self.frame) {
+                        return Err(EvalError::MatchFailed { span: pattern.span });
+                    }
+                }
+                Stmt::Expr(expr) => {
+                    self.eval(expr)?;
                 }
             }
         }
-
         Ok(())
     }
 
-    /// Evaluate a single expression (for REPL)
-    pub fn eval_expr(&mut self, expr: &Spanned<Expr>) -> EvalResult<Value> {
-        let span = expr.span;
-        match &expr.node {
-            Expr::Lit(lit) => Ok(literal_to_value(lit)),
-
-            Expr::Var(ident) => self.env.get(&ident.name).ok_or_else(|| EvalError::UndefinedVariable {
-                name: ident.name.clone(),
-                span: ident.span,
-            }),
-
-            Expr::Binary { left, op, right } => self.eval_binary(left, op.node, right, span),
-
-            Expr::Unary { op, operand } => self.eval_unary(op.node, operand, span),
-
-            Expr::Let {
-                is_mut, pattern, value, ..
-            } => {
-                let val = self.eval_expr(value)?;
-                self.bind_pattern(&pattern.node, &val, *is_mut, pattern.span)?;
-                Ok(val)
-            }
-
-            Expr::Assign { target, value } => self.eval_assign(target, value),
-
-            Expr::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                let cond = self.eval_expr(condition)?;
-                match cond {
-                    Value::Bool(true) => self.eval_expr(then_branch),
-                    Value::Bool(false) => self.eval_expr(else_branch),
-                    _ => Err(EvalError::TypeError {
-                        expected: "Bool".to_string(),
-                        found: cond.type_name(),
-                        span: condition.span,
-                    }),
-                }
-            }
-
-            Expr::Match { scrutinee, arms } => {
-                let value = self.eval_expr(scrutinee)?;
-                for arm in arms {
-                    if let Some(bindings) = match_pattern(&arm.pattern.node, &value) {
-                        self.env.push_scope();
-                        for (name, val) in bindings {
-                            self.env.define(&name, val, false);
-                        }
-                        let passes = arm.guard.as_ref().map_or(Ok(true), |guard| {
-                            Ok(matches!(self.eval_expr(guard)?, Value::Bool(true)))
-                        });
-                        if !matches!(passes, Ok(true)) {
-                            self.env.pop_scope();
-                            passes?;
-                            continue;
-                        }
-                        let result = self.eval_expr(&arm.body);
-                        self.env.pop_scope();
-                        return result;
-                    }
-                }
-                Err(EvalError::MatchFailed { span })
-            }
-
-            Expr::Lambda { params, body, .. } => {
-                let closure = Closure {
-                    params: params.clone(),
-                    body: (**body).clone(),
-                    env: self.env.fork(),
-                    name: None,
-                };
-                Ok(Value::Closure(Rc::new(closure)))
-            }
-
-            Expr::Call { callee, args } => {
-                let func = self.eval_expr(callee)?;
-                let arg_values: Vec<Value> = args.iter().map(|a| self.eval_expr(a)).collect::<EvalResult<_>>()?;
-                self.apply(func, arg_values, span)
-            }
-
-            Expr::Field { object, field } => {
-                let obj = self.eval_expr(object)?;
-                self.access_field(&obj, &field.name, span)
-            }
-
-            Expr::Index { object, index } => {
-                let obj = self.eval_expr(object)?;
-                let idx = self.eval_expr(index)?;
-                self.access_index(&obj, &idx, span)
-            }
-
-            Expr::Try { .. } => todo!("Result chaining"),
-
-            Expr::Do { body } => {
-                self.env.push_scope();
-                let mut result = Value::Unit;
-                for expr in body {
-                    result = self.eval_expr(expr)?;
-                }
-                self.env.pop_scope();
-                Ok(result)
-            }
-
-            Expr::Tuple { elements } => {
-                let values: Vec<Value> = elements.iter().map(|e| self.eval_expr(e)).collect::<EvalResult<_>>()?;
-                Ok(Value::Tuple(values))
-            }
-
-            Expr::List { elements } => {
-                let values: Vec<Value> = elements.iter().map(|e| self.eval_expr(e)).collect::<EvalResult<_>>()?;
-                Ok(vec_to_list(values))
-            }
-
-            Expr::Record { name, fields } => {
-                let mut field_values = HashMap::new();
-                for field in fields {
-                    let val = self.eval_expr(&field.value)?;
-                    field_values.insert(field.name.name.clone(), val);
-                }
-                Ok(Value::Record {
-                    type_name: name.name.name.clone(),
-                    fields: field_values,
-                })
-            }
-
-            Expr::RecordUpdate { base, updates } => {
-                let base_val = self.eval_expr(base)?;
-                match base_val {
-                    Value::Record { type_name, mut fields } => {
-                        for update in updates {
-                            let val = self.eval_expr(&update.value)?;
-                            fields.insert(update.name.name.clone(), val);
-                        }
-                        Ok(Value::Record { type_name, fields })
-                    }
-                    _ => Err(EvalError::TypeError {
-                        expected: "record".to_string(),
-                        found: base_val.type_name(),
-                        span: base.span,
-                    }),
-                }
-            }
-
-            Expr::Paren { inner } => self.eval_expr(inner),
-        }
+    fn eval_all(&mut self, exprs: &[Expr]) -> EvalResult<Vec<Value>> {
+        exprs.iter().map(|expr| self.eval(expr)).collect()
     }
 
-    fn eval_expr_tail(&mut self, expr: &Spanned<Expr>) -> EvalResult<Reduction> {
-        let span = expr.span;
-        match &expr.node {
-            Expr::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                let cond = self.eval_expr(condition)?;
-                match cond {
-                    Value::Bool(true) => self.eval_expr_tail(then_branch),
-                    Value::Bool(false) => self.eval_expr_tail(else_branch),
-                    _ => Err(EvalError::TypeError {
-                        expected: "Bool".to_string(),
-                        found: cond.type_name(),
-                        span: condition.span,
-                    }),
-                }
-            }
-
-            Expr::Match { scrutinee, arms } => {
-                let value = self.eval_expr(scrutinee)?;
-                for arm in arms {
-                    if let Some(bindings) = match_pattern(&arm.pattern.node, &value) {
-                        self.env.push_scope();
-                        for (name, val) in bindings {
-                            self.env.define(&name, val, false);
-                        }
-                        let passes = arm.guard.as_ref().map_or(Ok(true), |guard| {
-                            Ok(matches!(self.eval_expr(guard)?, Value::Bool(true)))
-                        });
-                        if !matches!(passes, Ok(true)) {
-                            self.env.pop_scope();
-                            passes?;
-                            continue;
-                        }
-                        let result = self.eval_expr_tail(&arm.body);
-                        self.env.pop_scope();
-                        return result;
-                    }
-                }
-                Err(EvalError::MatchFailed { span })
-            }
-
-            Expr::Do { body } => {
-                self.env.push_scope();
-                let result = self.eval_do_tail(body);
-                self.env.pop_scope();
-                result
-            }
-
-            Expr::Paren { inner } => self.eval_expr_tail(inner),
-
-            Expr::Call { callee, args } => {
-                let func = self.eval_expr(callee)?;
-                let arg_values: Vec<Value> = args.iter().map(|a| self.eval_expr(a)).collect::<EvalResult<_>>()?;
-                Ok(Reduction::TailCall {
-                    func,
-                    args: arg_values,
-                    span,
-                })
-            }
-
-            _ => Ok(Reduction::Value(self.eval_expr(expr)?)),
-        }
-    }
-
-    fn eval_do_tail(&mut self, body: &[Spanned<Expr>]) -> EvalResult<Reduction> {
-        let Some((last, init)) = body.split_last() else {
-            return Ok(Reduction::Value(Value::Unit));
-        };
-        for expr in init {
-            self.eval_expr(expr)?;
-        }
-        self.eval_expr_tail(last)
-    }
-
-    fn force(&mut self, reduction: Reduction) -> EvalResult<Value> {
-        match reduction {
-            Reduction::Value(v) => Ok(v),
-            Reduction::TailCall { func, args, span } => self.apply(func, args, span),
-        }
-    }
-
-    fn register_trait(&mut self, trait_name: &str, items: &[TraitItem]) {
-        let mut defaults: HashMap<String, Vec<FnClause>> = HashMap::new();
-        for item in items {
-            let method_name = match item {
-                TraitItem::Signature { name, .. } => name.name.clone(),
-                TraitItem::DefaultImpl(fn_decl) => fn_decl.name.name.clone(),
-            };
-            let value = Value::TraitMethod {
-                trait_name: trait_name.to_string(),
-                method: method_name.clone(),
-            };
-            if method_name == SHOW_METHOD {
-                self.env.define(SHOW_ALIAS, value.clone(), false);
-            }
-            self.env.define(&method_name, value, false);
-            if let TraitItem::DefaultImpl(fn_decl) = item {
-                defaults.entry(method_name).or_default().push(FnClause {
-                    params: fn_decl.params.clone(),
-                    body: fn_decl.body.clone(),
-                });
-            }
-        }
-        self.trait_defaults
-            .insert(trait_name.to_string(), (self.env.fork(), defaults));
-    }
-
-    fn register_impl(&mut self, trait_name: &str, for_type: &TypeExpr, methods: &[Spanned<FnDecl>]) {
-        let tag = for_type.dispatch_tag();
-        let grouped = group_fn_clauses(methods.iter().map(|m| &m.node));
-        self.trait_impls
-            .insert((trait_name.to_string(), tag), (self.env.fork(), grouped));
-    }
-
-    /// Look up the impl method for a trait dispatched on `arg`'s runtime type
-    fn lookup_trait_impl(&self, trait_name: &str, method: &str, arg: &Value) -> Option<Value> {
-        let tag = arg.dispatch_tag();
-        let trait_key = trait_name.to_string();
-        let (env, clauses) = self
-            .trait_impls
-            .get(&(trait_key.clone(), tag))
-            .and_then(|(env, methods)| Some((env, methods.get(method)?)))
-            .or_else(|| {
-                let (env, defaults) = self.trait_defaults.get(&trait_key)?;
-                Some((env, defaults.get(method)?))
-            })?;
-        Some(Self::build_method_value(method, clauses, env))
-    }
-
-    fn build_method_value(method: &str, clauses: &[FnClause], env: &Env) -> Value {
-        if let [only] = clauses {
-            if let FnBody::Expr(e) = &only.body {
-                return Value::Closure(Rc::new(Closure {
-                    params: only.params.clone(),
-                    body: e.clone(),
-                    env: env.fork(),
-                    name: None,
-                }));
-            }
-        }
-        Value::MultiClause(Rc::new(MultiClauseFn {
-            name: method.to_string(),
-            clauses: clauses.to_vec(),
-            env: env.fork(),
-            recursion: RecursionMode::ThroughEnv,
-        }))
-    }
-
-    fn dispatch_method(&mut self, trait_name: &str, method: &str, args: Vec<Value>, span: Span) -> EvalResult<Value> {
-        let tm = Value::TraitMethod {
-            trait_name: trait_name.to_string(),
-            method: method.to_string(),
-        };
-        self.apply(tm, args, span)
-    }
-
-    fn apply_structural_tuple(
-        &mut self,
-        trait_name: &str,
-        method: &str,
-        args: &[Value],
-        span: Span,
-    ) -> EvalResult<Option<Value>> {
-        if !ivy_syntax::STRUCTURAL_TUPLE_TRAITS.contains(&trait_name) {
-            return Ok(None);
-        }
-        match (trait_name, method) {
-            (SHOW_TRAIT, SHOW_METHOD) => {
-                let Some(Value::Tuple(elems)) = args.first() else {
-                    return Ok(None);
-                };
-                let elems = elems.clone();
-                let mut parts = Vec::with_capacity(elems.len());
-                for e in elems {
-                    let shown = self.dispatch_method(SHOW_TRAIT, SHOW_METHOD, vec![e], span)?;
-                    parts.push(match shown {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    });
-                }
-                Ok(Some(Value::String(format!("({})", parts.join(", ")))))
-            }
-            (EQ_TRAIT, EQ_METHOD) => {
-                let (Some(Value::Tuple(xs)), Some(Value::Tuple(ys))) = (args.first(), args.get(1)) else {
-                    return Ok(None);
-                };
-                let (xs, ys) = (xs.clone(), ys.clone());
-                if xs.len() != ys.len() {
-                    return Ok(Some(Value::Bool(false)));
-                }
-                for (x, y) in xs.into_iter().zip(ys) {
-                    if matches!(
-                        self.dispatch_method(EQ_TRAIT, EQ_METHOD, vec![x, y], span)?,
-                        Value::Bool(false)
-                    ) {
-                        return Ok(Some(Value::Bool(false)));
-                    }
-                }
-                Ok(Some(Value::Bool(true)))
-            }
-            (ORD_TRAIT, ORD_METHOD) => {
-                let (Some(Value::Tuple(xs)), Some(Value::Tuple(ys))) = (args.first(), args.get(1)) else {
-                    return Ok(None);
-                };
-
-                let (xs, ys) = (xs.clone(), ys.clone());
-                for (x, y) in xs.into_iter().zip(ys) {
-                    let ord = self.dispatch_method(ORD_TRAIT, ORD_METHOD, vec![x, y], span)?;
-
-                    let is_equal = matches!(&ord, Value::Constructor { variant, .. } if variant == ORDERING_EQUAL);
-                    if !is_equal {
-                        return Ok(Some(ord));
-                    }
-                }
-                Ok(Some(Value::Constructor {
-                    type_name: ORDERING_TYPE.to_string(),
-                    variant: ORDERING_EQUAL.to_string(),
-                    fields: vec![],
-                }))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn apply(&mut self, mut func: Value, mut args: Vec<Value>, mut span: Span) -> EvalResult<Value> {
+    pub(crate) fn apply(&mut self, mut callee: Value, mut args: Vec<Value>, mut span: Span) -> EvalResult<Value> {
         loop {
-            match func {
-                Value::TraitMethod { trait_name, method } => {
-                    if args.is_empty() {
-                        return Ok(Value::PartialApp {
-                            func: Box::new(Value::TraitMethod { trait_name, method }),
-                            applied_args: args,
-                        });
-                    }
-                    match self.lookup_trait_impl(&trait_name, &method, &args[0]) {
-                        Some(dispatched) => func = dispatched,
-                        None => {
-                            return match self.apply_structural_tuple(&trait_name, &method, &args, span)? {
-                                Some(result) => Ok(result),
-                                None => Err(EvalError::TypeError {
-                                    expected: format!("a value with `impl {} for ...`", trait_name),
-                                    found: args[0].type_name(),
-                                    span,
-                                }),
-                            };
-                        }
-                    }
-                }
-
-                Value::PartialApp {
-                    func: inner_func,
-                    applied_args,
-                } => {
-                    let mut all_args = applied_args;
-                    all_args.extend(args);
-                    func = *inner_func;
-                    args = all_args;
-                }
-
-                Value::Closure(closure) => {
-                    let arity = closure.params.len();
-                    if args.len() < arity {
-                        return Ok(Value::PartialApp {
-                            func: Box::new(Value::Closure(closure)),
-                            applied_args: args,
-                        });
-                    }
-                    if args.len() > arity {
-                        let later = args.split_off(arity);
-                        let result = self.run_closure_body(&closure, &args, span)?;
-                        func = self.force(result)?;
-                        args = later;
-                        continue;
-                    }
-                    match self.run_closure_body(&closure, &args, span)? {
-                        Reduction::Value(v) => return Ok(v),
-                        Reduction::TailCall {
-                            func: f,
-                            args: a,
-                            span: s,
-                        } => {
-                            func = f;
-                            args = a;
-                            span = s;
-                        }
-                    }
-                }
-
-                Value::MultiClause(multi) => {
-                    let arity = multi.clauses.first().map(|c| c.params.len()).unwrap_or(0);
-                    if args.len() < arity {
-                        return Ok(Value::PartialApp {
-                            func: Box::new(Value::MultiClause(multi)),
-                            applied_args: args,
-                        });
-                    }
-                    if args.len() > arity {
-                        let later = args.split_off(arity);
-                        let result = self.run_multi_clause_body(&multi, &args, span)?;
-                        func = self.force(result)?;
-                        args = later;
-                        continue;
-                    }
-                    match self.run_multi_clause_body(&multi, &args, span)? {
-                        Reduction::Value(v) => return Ok(v),
-                        Reduction::TailCall {
-                            func: f,
-                            args: a,
-                            span: s,
-                        } => {
-                            func = f;
-                            args = a;
-                            span = s;
-                        }
-                    }
-                }
-
-                Value::Builtin(builtin) => {
-                    let arity = builtin.arity();
-                    if args.len() < arity {
-                        return Ok(Value::PartialApp {
-                            func: Box::new(Value::Builtin(builtin)),
-                            applied_args: args,
-                        });
-                    }
-                    if args.len() > arity {
-                        let later = args.split_off(arity);
-                        func = implementation(builtin)(&args)?;
-                        args = later;
-                        continue;
-                    }
-                    return implementation(builtin)(&args);
-                }
-
-                Value::Constructor { type_name, variant, .. } => {
-                    return Ok(Value::Constructor {
-                        type_name,
-                        variant,
-                        fields: args,
-                    });
-                }
-
-                other => {
-                    return Err(EvalError::NotCallable {
-                        value_type: other.type_name(),
-                        span,
-                    });
-                }
-            }
-        }
-    }
-
-    fn run_closure_body(&mut self, closure: &Rc<Closure>, args: &[Value], span: Span) -> EvalResult<Reduction> {
-        let saved_env = mem::replace(&mut self.env, closure.env.fork());
-        self.env.push_scope();
-
-        for (param, arg) in closure.params.iter().zip(args.iter()) {
-            match match_pattern(&param.pattern.node, arg) {
-                Some(bindings) => {
-                    for (name, val) in bindings {
-                        self.env.define(&name, val, false);
-                    }
-                }
-                None => {
-                    self.env = saved_env;
-                    return Err(EvalError::MatchFailed { span });
-                }
-            }
-        }
-        if let Some(ref name) = closure.name {
-            self.env.define(name, Value::Closure(closure.clone()), false);
-        }
-        let result = self.eval_expr_tail(&closure.body);
-        self.env = saved_env;
-        result
-    }
-
-    fn run_multi_clause_body(
-        &mut self,
-        multi: &Rc<MultiClauseFn>,
-        args: &[Value],
-        span: Span,
-    ) -> EvalResult<Reduction> {
-        'clauses: for clause in &multi.clauses {
-            if clause.params.len() != args.len() {
+            if let Value::PartialApp {
+                callee: inner,
+                args: mut earlier_args,
+            } = callee
+            {
+                earlier_args.extend(args);
+                callee = *inner;
+                args = earlier_args;
                 continue;
             }
 
-            let mut all_bindings = vec![];
-            let mut matched = true;
-
-            for (param, arg) in clause.params.iter().zip(args.iter()) {
-                match match_pattern(&param.pattern.node, arg) {
-                    Some(bindings) => all_bindings.extend(bindings),
-                    None => {
-                        matched = false;
-                        break;
-                    }
-                }
-            }
-
-            if matched {
-                let saved_env = mem::replace(&mut self.env, multi.env.fork());
-                self.env.push_scope();
-
-                for (name, val) in all_bindings {
-                    self.env.define(&name, val, false);
-                }
-
-                if multi.recursion == RecursionMode::SelfBind {
-                    self.env.define(&multi.name, Value::MultiClause(multi.clone()), false);
-                }
-
-                let result = match &clause.body {
-                    FnBody::Expr(expr) => self.eval_expr_tail(expr),
-                    FnBody::Guarded(guarded) => match self.eval_expr(&guarded.guard) {
-                        Ok(Value::Bool(true)) => self.eval_expr_tail(&guarded.body),
-                        Ok(_) => {
-                            self.env = saved_env;
-                            continue 'clauses;
-                        }
-                        Err(e) => Err(e),
-                    },
+            if let Value::TraitMethod { trait_id, name } = &callee {
+                let Some(receiver) = args.first() else {
+                    return Ok(Value::PartialApp {
+                        callee: Box::new(callee),
+                        args,
+                    });
                 };
-
-                self.env = saved_env;
-                return result;
+                match self.interpreter.traits.lookup_method(*trait_id, name, receiver) {
+                    Some(method) => callee = method,
+                    None => return self.structural_tuple_method(*trait_id, name, &args, span),
+                }
             }
-        }
 
-        Err(EvalError::MatchFailed { span })
-    }
-
-    fn collect_declarations(&self, decls: &[Spanned<Decl>]) -> Vec<GroupedDecl> {
-        let mut clauses: HashMap<&str, Vec<FnClause>> = HashMap::new();
-        for decl in decls {
-            if let Decl::Fn(fn_decl) = &decl.node {
-                clauses.entry(&fn_decl.name.name).or_default().push(FnClause {
-                    params: fn_decl.params.clone(),
-                    body: fn_decl.body.clone(),
+            let (callable, arity) = match &callee {
+                Value::Closure(closure) => (Callable::Closure(closure), closure.lambda.params.len()),
+                Value::Function(function) => (Callable::Function(function), function.arity),
+                Value::Builtin(builtin) => (Callable::Builtin(*builtin), builtin.arity()),
+                Value::Constructor(ctor) => (Callable::Constructor(ctor), ctor.arity),
+                Value::Unit
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Char(_)
+                | Value::Tuple(_)
+                | Value::List(_)
+                | Value::Record { shape: _, values: _ }
+                | Value::Variant { ctor: _, fields: _ }
+                | Value::PartialApp { callee: _, args: _ }
+                | Value::TraitMethod { trait_id: _, name: _ } => {
+                    return Err(EvalError::IllTyped {
+                        expected: "a function".to_string(),
+                        found: callee.type_name(),
+                        span,
+                    });
+                }
+            };
+            if args.len() < arity {
+                return Ok(Value::PartialApp {
+                    callee: Box::new(callee),
+                    args,
                 });
             }
-        }
-        decls
-            .iter()
-            .filter_map(|decl| match &decl.node {
-                Decl::Fn(fn_decl) => {
-                    clauses
-                        .remove(fn_decl.name.name.as_str())
-                        .map(|clauses| GroupedDecl::MultiClauseFn {
-                            name: fn_decl.name.name.clone(),
-                            clauses,
-                        })
-                }
-                _ => Some(GroupedDecl::Single(Box::new(decl.clone()))),
-            })
-            .collect()
-    }
 
-    fn eval_grouped_decl(&mut self, decl: &GroupedDecl) -> EvalResult<Value> {
-        match decl {
-            GroupedDecl::Single(d) => self.eval_declaration(d),
-            GroupedDecl::MultiClauseFn { name, clauses } => {
-                let multi = MultiClauseFn {
-                    name: name.clone(),
-                    clauses: clauses.clone(),
-                    env: self.env.fork(),
-                    recursion: RecursionMode::SelfBind,
+            let extra_args = (args.len() > arity).then(|| args.split_off(arity));
+            let reduction = self.call(callable, args, span)?;
+            if let Some(extra_args) = extra_args {
+                callee = match reduction {
+                    Reduction::Value(value) => value,
+                    Reduction::TailCall { callee, args, span } => self.apply(callee, args, span)?,
                 };
-                self.env.define(name, Value::MultiClause(Rc::new(multi)), false);
-                Ok(Value::Unit)
+                args = extra_args;
+                continue;
             }
-        }
-    }
 
-    fn eval_declaration(&mut self, decl: &Spanned<Decl>) -> EvalResult<Value> {
-        match &decl.node {
-            Decl::Module { .. } => Ok(Value::Unit),
-
-            Decl::Import { .. } => Ok(Value::Unit),
-
-            Decl::Type { name, body, .. } => {
-                match body {
-                    TypeBody::Sum(variants) => {
-                        for variant in variants {
-                            self.env.define(
-                                &variant.name.name,
-                                Value::Constructor {
-                                    type_name: name.name.clone(),
-                                    variant: variant.name.name.clone(),
-                                    fields: vec![],
-                                },
-                                false,
-                            );
-                        }
-                    }
-                    TypeBody::Record(_) => {
-                        // Record types don't need special constructor registration
-                    }
-                    TypeBody::Alias(_) => {
-                        // Type aliases are purely a type-level concern; no runtime effect
-                    }
+            match reduction {
+                Reduction::Value(value) => return Ok(value),
+                Reduction::TailCall {
+                    callee: next,
+                    args: next_args,
+                    span: next_span,
+                } => {
+                    callee = next;
+                    args = next_args;
+                    span = next_span;
                 }
-                Ok(Value::Unit)
             }
-
-            Decl::Trait { name, items, .. } => {
-                self.register_trait(&name.name, items);
-                Ok(Value::Unit)
-            }
-            Decl::Impl {
-                trait_name,
-                for_type,
-                methods,
-                ..
-            } => {
-                self.register_impl(&trait_name.name, &for_type.node, methods);
-                Ok(Value::Unit)
-            }
-
-            Decl::Let {
-                is_mut, pattern, value, ..
-            } => {
-                let val = self.eval_expr(value)?;
-                self.bind_pattern(&pattern.node, &val, *is_mut, pattern.span)?;
-                Ok(val)
-            }
-
-            Decl::Fn(fn_decl) => {
-                match &fn_decl.body {
-                    FnBody::Expr(e) => {
-                        let closure = Closure {
-                            params: fn_decl.params.clone(),
-                            body: e.clone(),
-                            env: self.env.fork(),
-                            name: Some(fn_decl.name.name.clone()),
-                        };
-                        self.env
-                            .define(&fn_decl.name.name, Value::Closure(Rc::new(closure)), false);
-                    }
-                    FnBody::Guarded(_) => {
-                        let clause = FnClause {
-                            params: fn_decl.params.clone(),
-                            body: fn_decl.body.clone(),
-                        };
-                        let multi = MultiClauseFn {
-                            name: fn_decl.name.name.clone(),
-                            clauses: vec![clause],
-                            env: self.env.fork(),
-                            recursion: RecursionMode::SelfBind,
-                        };
-                        self.env
-                            .define(&fn_decl.name.name, Value::MultiClause(Rc::new(multi)), false);
-                    }
-                }
-                Ok(Value::Unit)
-            }
-
-            // Type signatures (were) handled by the type checker, noop in runtime
-            Decl::TypeSig { .. } => Ok(Value::Unit),
-
-            Decl::Measure { .. } => Ok(Value::Unit),
         }
     }
-}
 
-enum GroupedDecl {
-    Single(Box<Spanned<Decl>>),
-    MultiClauseFn { name: String, clauses: Vec<FnClause> },
-}
-
-fn group_fn_clauses<'a>(decls: impl IntoIterator<Item = &'a FnDecl>) -> HashMap<String, Vec<FnClause>> {
-    let mut grouped: HashMap<String, Vec<FnClause>> = HashMap::new();
-    for fn_decl in decls {
-        let clause = FnClause {
-            params: fn_decl.params.clone(),
-            body: fn_decl.body.clone(),
-        };
-        grouped.entry(fn_decl.name.name.clone()).or_default().push(clause);
-    }
-    grouped
-}
-
-fn register_builtins(env: &Env) {
-    for &builtin in Builtin::ALL {
-        for name in builtin.names() {
-            env.define(name, Value::Builtin(builtin), false);
+    fn call(&mut self, callable: Callable, args: Vec<Value>, span: Span) -> EvalResult<Reduction> {
+        match callable {
+            Callable::Closure(closure) => {
+                let saved = mem::replace(&mut self.frame, Frame::new(closure.captured.clone()));
+                let result = self.run_closure(closure, &args, span);
+                self.frame = saved;
+                result
+            }
+            Callable::Function(function) => {
+                let saved = mem::replace(&mut self.frame, Frame::new(self.no_captures.clone()));
+                let result = self.run_function(function, &args, span);
+                self.frame = saved;
+                result
+            }
+            Callable::Builtin(builtin) => builtins::call(builtin, &args, &self.prelude).map(Reduction::Value),
+            Callable::Constructor(ctor) => Ok(Reduction::Value(Value::Variant {
+                ctor: ctor.clone(),
+                fields: args,
+            })),
         }
+    }
+
+    fn run_closure(&mut self, closure: &Closure, args: &[Value], span: Span) -> EvalResult<Reduction> {
+        for (param, arg) in closure.lambda.params.iter().zip(args) {
+            if !match_pattern(param, arg, Mutability::Immutable, &mut self.frame) {
+                return Err(EvalError::MatchFailed { span });
+            }
+        }
+        self.eval_tail(&closure.lambda.body)
+    }
+
+    fn run_function(&mut self, function: &Function, args: &[Value], span: Span) -> EvalResult<Reduction> {
+        for Clause {
+            params,
+            guard,
+            body,
+            span: _,
+        } in function.clauses.iter()
+        {
+            self.frame.truncate(0);
+            let matched = params
+                .iter()
+                .zip(args)
+                .all(|(param, arg)| match_pattern(param, arg, Mutability::Immutable, &mut self.frame));
+            if matched && self.guard_holds(guard.as_ref())? {
+                return self.eval_tail(body);
+            }
+        }
+        Err(EvalError::MatchFailed { span })
     }
 }

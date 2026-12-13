@@ -1,85 +1,71 @@
 #[cfg(test)]
-mod env_tests {
-    use crate::env::Env;
+mod frame_tests {
+    use crate::frame::Frame;
     use crate::value::Value;
-    use ivy_syntax::Span;
+    use ivy_types::ir::Mutability;
+    use ivy_types::LocalId;
 
     #[test]
-    fn test_define_and_get() {
-        let env = Env::new();
-        env.define("x", Value::Int(42), false);
-        assert!(matches!(env.get("x"), Some(Value::Int(42))));
+    fn test_bind_and_get() {
+        let mut frame = Frame::default();
+        frame.bind(LocalId(0), Value::Int(42), Mutability::Immutable);
+        assert!(matches!(frame.get(LocalId(0)), Some(Value::Int(42))));
+        assert!(frame.get(LocalId(1)).is_none());
     }
 
     #[test]
-    fn test_undefined_variable() {
-        let env = Env::new();
-        assert!(env.get("undefined").is_none());
+    fn test_assign_respects_mutability() {
+        let mut frame = Frame::default();
+        frame.bind(LocalId(0), Value::Int(1), Mutability::Mutable);
+        frame.bind(LocalId(1), Value::Int(1), Mutability::Immutable);
+        assert_eq!(frame.assign(LocalId(0), Value::Int(2)), Some(Mutability::Mutable));
+        assert_eq!(frame.assign(LocalId(1), Value::Int(2)), Some(Mutability::Immutable));
+        assert_eq!(frame.assign(LocalId(2), Value::Int(2)), None);
+        assert!(matches!(frame.get(LocalId(0)), Some(Value::Int(2))));
+        assert!(matches!(frame.get(LocalId(1)), Some(Value::Int(1))));
     }
 
     #[test]
-    fn test_scoping() {
-        let env = Env::new();
-        env.define("x", Value::Int(1), false);
-
-        env.push_scope();
-        env.define("x", Value::Int(2), false);
-        assert!(matches!(env.get("x"), Some(Value::Int(2))));
-
-        env.pop_scope();
-        assert!(matches!(env.get("x"), Some(Value::Int(1))));
+    fn test_assigning_a_captured_local_stays_in_the_call() {
+        let mut outer = Frame::default();
+        outer.bind(LocalId(0), Value::Int(1), Mutability::Mutable);
+        let captured = outer.captures();
+        let mut call = Frame::new(captured.clone());
+        call.assign(LocalId(0), Value::Int(2));
+        assert!(matches!(call.get(LocalId(0)), Some(Value::Int(2))));
+        assert!(matches!(Frame::new(captured).get(LocalId(0)), Some(Value::Int(1))));
     }
 
     #[test]
-    fn test_mutable_assignment() {
-        let env = Env::new();
-        let span = Span::new(0, 1);
-
-        env.define("x", Value::Int(1), true); // mutable
-        assert!(env.assign("x", Value::Int(2), span).is_ok());
-        assert!(matches!(env.get("x"), Some(Value::Int(2))));
+    fn test_captures_prefer_a_write_made_in_the_call() {
+        let mut outer = Frame::default();
+        outer.bind(LocalId(0), Value::Int(1), Mutability::Mutable);
+        outer.bind(LocalId(1), Value::Int(7), Mutability::Immutable);
+        let mut call = Frame::new(outer.captures());
+        call.assign(LocalId(0), Value::Int(2));
+        let inner = Frame::new(call.captures());
+        assert!(matches!(inner.get(LocalId(0)), Some(Value::Int(2))));
+        assert!(matches!(inner.get(LocalId(1)), Some(Value::Int(7))));
     }
 
     #[test]
-    fn test_immutable_assignment_fails() {
-        let env = Env::new();
-        let span = Span::new(0, 1);
-
-        env.define("x", Value::Int(1), false); // immutable
-        assert!(env.assign("x", Value::Int(2), span).is_err());
-    }
-
-    #[test]
-    fn test_list_bindings() {
-        let env = Env::new();
-        env.define("alpha", Value::Int(1), false);
-        env.define("beta", Value::Int(2), false);
-        env.define("gamma", Value::Int(3), false);
-
-        let bindings = env.list_bindings();
-        assert!(bindings.contains(&"alpha".to_string()));
-        assert!(bindings.contains(&"beta".to_string()));
-        assert!(bindings.contains(&"gamma".to_string()));
-    }
-
-    #[test]
-    fn test_fork_shares_global_isolates_locals() {
-        let env = Env::new();
-        env.define("g", Value::Int(1), false);
-
-        let forked = env.fork();
-        forked.push_scope();
-        forked.define("local", Value::Int(2), false);
-
-        assert!(forked.get("g").is_some());
-        assert!(env.get("local").is_none());
-        assert!(forked.get("local").is_some());
+    fn test_truncate_drops_later_bindings() {
+        let mut frame = Frame::default();
+        frame.bind(LocalId(0), Value::Int(1), Mutability::Immutable);
+        let len = frame.len();
+        frame.bind(LocalId(1), Value::Int(2), Mutability::Immutable);
+        frame.truncate(len);
+        assert!(frame.get(LocalId(1)).is_none());
+        assert!(frame.get(LocalId(0)).is_some());
     }
 }
 
 #[cfg(test)]
 mod value_tests {
-    use crate::value::{vec_to_list, ListValue, Value};
+    use crate::value::{vec_to_list, CtorInfo, ListValue, Value};
+    use ivy_types::registry::TypeId;
+    use ivy_types::CtorId;
+    use std::rc::Rc;
 
     #[test]
     fn test_value_type_names() {
@@ -89,13 +75,6 @@ mod value_tests {
         assert_eq!(Value::Float(2.5).type_name(), "Float");
         assert_eq!(Value::String("hello".to_string()).type_name(), "String");
         assert_eq!(Value::Char('a').type_name(), "Char");
-        assert_eq!(
-            Value::Module {
-                name: "Math".to_string()
-            }
-            .type_name(),
-            "<module Math>"
-        );
     }
 
     #[test]
@@ -127,9 +106,15 @@ mod value_tests {
 
     #[test]
     fn test_constructor() {
-        let some = Value::Constructor {
-            type_name: "Option".to_string(),
-            variant: "Some".to_string(),
+        let ctor = Rc::new(CtorInfo {
+            id: CtorId(0),
+            name: "Some".into(),
+            arity: 1,
+            owner: TypeId(0),
+            owner_name: "Option".into(),
+        });
+        let some = Value::Variant {
+            ctor,
             fields: vec![Value::Int(42)],
         };
         assert_eq!(some.type_name(), "Option");
@@ -148,95 +133,153 @@ mod value_tests {
 
 #[cfg(test)]
 mod interpreter_tests {
-    use crate::Interpreter;
-    use crate::Value;
+    use crate::{EvalError, Interpreter, Value};
+    use ivy_parse::ModuleLoader;
+    use ivy_types::{check_prelude, check_program_with_env, TypeChecker, TypeEnv};
+    use std::path::PathBuf;
     use std::{env, fs, process};
 
-    fn eval(code: &str) -> Result<Value, String> {
-        let mut interp = Interpreter::new();
-        let program = ivy_parse::parse(code).map_err(|e| format!("{:?}", e))?;
-        interp.eval_program(&program).map_err(|e| format!("{:?}", e))
+    #[derive(Debug)]
+    enum Failure {
+        Check,
+        Run(EvalError),
+    }
+
+    /// A checker and an interpreter that live across inputs, as in the REPL
+    struct Repl {
+        checker: TypeChecker,
+        env: TypeEnv,
+        loader: ModuleLoader,
+        interpreter: Interpreter,
+    }
+
+    impl Repl {
+        fn without_prelude(search_paths: Vec<PathBuf>) -> Self {
+            Repl {
+                checker: TypeChecker::new(),
+                env: TypeEnv::with_builtins(),
+                loader: ModuleLoader::new(search_paths),
+                interpreter: Interpreter::new(),
+            }
+        }
+
+        fn with_prelude(search_paths: Vec<PathBuf>) -> Self {
+            let mut repl = Self::without_prelude(search_paths);
+            let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
+            check_prelude(&prelude, &mut repl.checker, &mut repl.env, &mut repl.loader).unwrap();
+            repl
+        }
+
+        fn run(&mut self, code: &str) -> Result<Value, Failure> {
+            let program = ivy_parse::parse(code).unwrap();
+            let module = check_program_with_env(&program, &mut self.checker, &mut self.env, &mut self.loader)
+                .map_err(|_| Failure::Check)?;
+            self.interpreter.run(&self.checker, &module).map_err(Failure::Run)
+        }
+    }
+
+    fn run(code: &str) -> Result<Value, Failure> {
+        Repl::with_prelude(vec![]).run(code)
+    }
+
+    fn run_without_prelude(code: &str) -> Result<Value, Failure> {
+        Repl::without_prelude(vec![]).run(code)
+    }
+
+    /// A directory holding `files`, removed when dropped
+    struct ModuleDir(PathBuf);
+
+    impl ModuleDir {
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let dir = env::temp_dir().join(format!("ivy-eval-{name}-{}", process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            for (file, source) in files {
+                fs::write(dir.join(file), source).unwrap();
+            }
+            ModuleDir(dir)
+        }
+    }
+
+    impl Drop for ModuleDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
     }
 
     #[test]
     fn test_literals() {
-        assert!(matches!(eval("42;"), Ok(Value::Int(42))));
-        assert!(matches!(eval("True;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("False;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("();"), Ok(Value::Unit)));
+        assert!(matches!(run("42;"), Ok(Value::Int(42))));
+        assert!(matches!(run("True;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("False;"), Ok(Value::Bool(false))));
+        assert!(matches!(run("();"), Ok(Value::Unit)));
     }
 
     #[test]
     fn test_arithmetic() {
-        assert!(matches!(eval("1 + 2;"), Ok(Value::Int(3))));
-        assert!(matches!(eval("10 - 3;"), Ok(Value::Int(7))));
-        assert!(matches!(eval("4 * 5;"), Ok(Value::Int(20))));
-        assert!(matches!(eval("15 / 3;"), Ok(Value::Int(5))));
-        assert!(matches!(eval("17 % 5;"), Ok(Value::Int(2))));
+        assert!(matches!(run("1 + 2;"), Ok(Value::Int(3))));
+        assert!(matches!(run("10 - 3;"), Ok(Value::Int(7))));
+        assert!(matches!(run("4 * 5;"), Ok(Value::Int(20))));
+        assert!(matches!(run("15 / 3;"), Ok(Value::Int(5))));
+        assert!(matches!(run("17 % 5;"), Ok(Value::Int(2))));
     }
 
     #[test]
     fn test_pipe_op() {
-        assert!(matches!(eval("fn inc(x) => x + 1; 5 |> inc;"), Ok(Value::Int(6))));
+        assert!(matches!(run("fn inc(x) => x + 1; 5 |> inc;"), Ok(Value::Int(6))));
         assert!(matches!(
-            eval("fn inc(x) => x + 1; fn double(x) => x * 2; 5 |> inc |> double;"),
+            run("fn inc(x) => x + 1; fn double(x) => x * 2; 5 |> inc |> double;"),
             Ok(Value::Int(12))
         ));
         assert!(matches!(
-            eval("fn add(x, y) => x + y; 5 |> add(10);"),
+            run("fn add(x, y) => x + y; 5 |> add(10);"),
             Ok(Value::Int(15))
         ));
         assert!(matches!(
-            eval("fn double(x) => x * 2; 2 + 3 |> double;"),
+            run("fn double(x) => x * 2; 2 + 3 |> double;"),
             Ok(Value::Int(10))
         ));
         assert!(matches!(
-            eval("fn inc(x) => x + 1; 5 |> inc == 6;"),
+            run("fn inc(x) => x + 1; 5 |> inc == 6;"),
             Ok(Value::Bool(true))
-        ));
-    }
-
-    #[test]
-    fn test_let_in() {
-        assert!(matches!(
-            eval("fn f() => let x = 10 in x + 5; f();"),
-            Ok(Value::Int(15))
-        ));
-        assert!(matches!(
-            eval("fn f() => let a = 2 in let b = 3 in a * b; f();"),
-            Ok(Value::Int(6))
-        ));
-        assert!(matches!(
-            eval("fn f() => let (a, b) = (1, 2) in b - a; f();"),
-            Ok(Value::Int(1))
         ));
     }
 
     #[test]
     fn test_char_builtins() {
-        assert!(matches!(eval_no_prelude("__charIsDigit('7');"), Ok(Value::Bool(true))));
-        assert!(matches!(eval_no_prelude("__charIsDigit('x');"), Ok(Value::Bool(false))));
-        assert!(matches!(eval_no_prelude("__charIsAlpha('x');"), Ok(Value::Bool(true))));
-        assert!(matches!(eval_no_prelude("__charIsAlpha('7');"), Ok(Value::Bool(false))));
         assert!(matches!(
-            eval_no_prelude("__charIsWhitespace(' ');"),
+            run_without_prelude("__charIsDigit('7');"),
             Ok(Value::Bool(true))
         ));
-        assert!(matches!(eval_no_prelude("__charToInt('A');"), Ok(Value::Int(65))));
-        assert!(matches!(eval_no_prelude("__intToChar(66);"), Ok(Value::Char('B'))));
-        assert!(eval_no_prelude("__intToChar(-1);").is_err());
+        assert!(matches!(
+            run_without_prelude("__charIsDigit('x');"),
+            Ok(Value::Bool(false))
+        ));
+        assert!(matches!(
+            run_without_prelude("__charIsAlpha('x');"),
+            Ok(Value::Bool(true))
+        ));
+        assert!(matches!(
+            run_without_prelude("__charIsAlpha('7');"),
+            Ok(Value::Bool(false))
+        ));
+        assert!(matches!(
+            run_without_prelude("__charIsWhitespace(' ');"),
+            Ok(Value::Bool(true))
+        ));
+        assert!(matches!(run_without_prelude("__charToInt('A');"), Ok(Value::Int(65))));
+        assert!(matches!(run_without_prelude("__intToChar(66);"), Ok(Value::Char('B'))));
+        assert!(matches!(run_without_prelude("__intToChar(-1);"), Err(Failure::Run(_))));
     }
 
     #[test]
     fn test_trig_builtins() {
-        assert!(matches!(eval_no_prelude("__cos(0.0);"), Ok(Value::Float(f)) if f == 1.0));
-        assert!(matches!(eval_no_prelude("__sin(0.0);"), Ok(Value::Float(f)) if f == 0.0));
-        assert!(matches!(eval_no_prelude("__cos(0);"), Ok(Value::Float(f)) if f == 1.0));
+        assert!(matches!(run_without_prelude("__cos(0.0);"), Ok(Value::Float(f)) if f == 1.0));
+        assert!(matches!(run_without_prelude("__sin(0.0);"), Ok(Value::Float(f)) if f == 0.0));
     }
 
     #[test]
     fn test_str_chars_builtin() {
-        if let Ok(Value::List(l)) = eval_no_prelude("__strChars(\"hi\");") {
+        if let Ok(Value::List(l)) = run_without_prelude("__strChars(\"hi\");") {
             let vec = l.to_vec();
             assert_eq!(vec.len(), 2);
             assert!(matches!(vec[0], Value::Char('h')));
@@ -247,34 +290,48 @@ mod interpreter_tests {
     }
 
     #[test]
+    fn test_builtins_return_prelude_constructors() {
+        assert_eq!(run("__intCompare(1, 2);").unwrap().to_string(), "Less");
+        assert_eq!(run("__strCompare(\"b\", \"a\");").unwrap().to_string(), "Greater");
+        assert!(matches!(
+            run("match __tryStringToInt(\"12\") with | Some(number) => number | None => 0 end;"),
+            Ok(Value::Int(12))
+        ));
+        assert!(matches!(
+            run("match __tryStringToInt(\"twelve\") with | Some(number) => number | None => 0 end;"),
+            Ok(Value::Int(0))
+        ));
+    }
+
+    #[test]
     fn test_comparison() {
-        assert!(matches!(eval("1 < 2;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("2 > 1;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("1 == 1;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("1 != 2;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("1 <= 1;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("2 >= 2;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("1 < 2;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("2 > 1;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("1 == 1;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("1 != 2;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("1 <= 1;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("2 >= 2;"), Ok(Value::Bool(true))));
     }
 
     #[test]
     fn test_boolean_ops() {
-        assert!(matches!(eval("True and True;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("True and False;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("False or True;"), Ok(Value::Bool(true))));
-        assert!(matches!(eval("False or False;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("not True;"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("not False;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("True and True;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("True and False;"), Ok(Value::Bool(false))));
+        assert!(matches!(run("False or True;"), Ok(Value::Bool(true))));
+        assert!(matches!(run("False or False;"), Ok(Value::Bool(false))));
+        assert!(matches!(run("not True;"), Ok(Value::Bool(false))));
+        assert!(matches!(run("not False;"), Ok(Value::Bool(true))));
     }
 
     #[test]
     fn test_short_circuit() {
-        assert!(matches!(eval("False and (1/0 == 1);"), Ok(Value::Bool(false))));
-        assert!(matches!(eval("True or (1/0 == 1);"), Ok(Value::Bool(true))));
+        assert!(matches!(run("False and (1/0 == 1);"), Ok(Value::Bool(false))));
+        assert!(matches!(run("True or (1/0 == 1);"), Ok(Value::Bool(true))));
     }
 
     #[test]
     fn test_string_concat() {
-        if let Ok(Value::String(s)) = eval(r#""hello" ++ " world";"#) {
+        if let Ok(Value::String(s)) = run(r#""hello" ++ " world";"#) {
             assert_eq!(s, "hello world");
         } else {
             panic!("Expected string");
@@ -284,7 +341,7 @@ mod interpreter_tests {
     #[test]
     fn test_string_interpolation() {
         let code = r#"let name = "ivy"; "hi {name}, {1 + 2} and \{x}";"#;
-        if let Ok(Value::String(s)) = eval(code) {
+        if let Ok(Value::String(s)) = run(code) {
             assert_eq!(s, "hi ivy, 3 and {x}");
         } else {
             panic!("Expected string");
@@ -294,7 +351,7 @@ mod interpreter_tests {
     #[test]
     fn test_string_interpolation_ignores_local_show() {
         let example = r#"fn display(show: Bool): String => "flag={show}"; display(True);"#;
-        if let Ok(Value::String(s)) = eval(example) {
+        if let Ok(Value::String(s)) = run(example) {
             assert_eq!(s, "flag=True");
         } else {
             panic!("Expected string");
@@ -302,34 +359,147 @@ mod interpreter_tests {
     }
 
     #[test]
-    fn test_let_binding() {
-        assert!(matches!(eval("let x = 42; x;"), Ok(Value::Int(42))));
+    fn test_let_in() {
+        assert!(matches!(
+            run("fn compute() => let base = 10 in base + 5; compute();"),
+            Ok(Value::Int(15))
+        ));
+        assert!(matches!(
+            run("fn compute() => let width = 2 in let height = 3 in width * height; compute();"),
+            Ok(Value::Int(6))
+        ));
+        assert!(matches!(
+            run("fn compute() => let (first, second) = (1, 5) in second - first; compute();"),
+            Ok(Value::Int(4))
+        ));
+        assert!(matches!(
+            run("fn compute(total) => (let total = total + 1 in total * 10) + total; compute(1);"),
+            Ok(Value::Int(21))
+        ));
     }
 
     #[test]
-    fn test_let_shadowing() {
-        assert!(matches!(eval("let x = 1; let x = 2; x;"), Ok(Value::Int(2))));
+    fn test_a_do_block_rebinds_a_name() {
+        let code = "fn compute() => do { let total = 1; let total = total + 1; let total = total * 10; total }; \
+                    compute();";
+        assert!(matches!(run(code), Ok(Value::Int(20))));
+    }
+
+    #[test]
+    fn test_redefining_a_name_in_a_later_input_edits_it() {
+        let mut repl = Repl::with_prelude(vec![]);
+        let mut run = |code: &str| repl.run(code).unwrap();
+        run("let base = 10;");
+        run("fn addBase(number) => number + base;");
+        run("let base = 20;");
+        assert!(matches!(run("addBase(1);"), Value::Int(21)));
+    }
+
+    #[test]
+    fn test_an_inner_binding_reuses_an_outer_name() {
+        let parameter = "fn compute(number) => (fn (number) => number * 2)(number + 1) + number; compute(3);";
+        assert!(matches!(run(parameter), Ok(Value::Int(11))));
+        let arm = "fn compute(number) => do { \
+                       let doubled = match Some(number + 1) with | Some(number) => number * 2 | None => 0 end; \
+                       doubled + number \
+                   }; \
+                   compute(3);";
+        assert!(matches!(run(arm), Ok(Value::Int(11))));
+    }
+
+    #[test]
+    fn test_or_pattern_binds_from_the_side_that_matched() {
+        let code = "type Shape = Circle(Int) | Square(Int) | Dot; \
+                    fn size(shape) => match shape with | Circle(side) | Square(side) => side | Dot => 0 end; \
+                    [size(Circle(1)), size(Square(2)), size(Dot)];";
+        assert_eq!(run(code).unwrap().to_string(), "[1, 2, 0]");
+    }
+
+    #[test]
+    fn test_a_clause_after_a_failed_guard_binds_afresh() {
+        let code = "fn larger((first, second)) if first > second => first; \
+                    fn larger((second, first)) => first; \
+                    (larger((1, 2)), larger((3, 1)));";
+        assert_eq!(run(code).unwrap().to_string(), "(2, 3)");
+    }
+
+    #[test]
+    fn test_a_lambda_captures_what_its_call_wrote() {
+        let code = "fn build() => do { \
+                        let mut count = 1; \
+                        let bump = fn () => do { count = count + 10; fn () => count }; \
+                        bump()() \
+                    }; \
+                    build();";
+        assert!(matches!(run(code), Ok(Value::Int(11))));
+    }
+
+    #[test]
+    fn test_let_binding() {
+        assert!(matches!(run("let x = 42; x;"), Ok(Value::Int(42))));
+    }
+
+    #[test]
+    fn test_let_in_a_branch_stays_in_the_branch() {
+        let code = "fn pick(flag) => do { let x = 1; if flag then let x = 99 else (); x }; pick(True);";
+        assert!(matches!(run(code), Ok(Value::Int(1))));
     }
 
     #[test]
     fn test_mutable_binding() {
-        assert!(matches!(eval("let mut x = 1; x = 2; x;"), Ok(Value::Int(2))));
+        assert!(matches!(run("let mut x = 1; x = 2; x;"), Ok(Value::Int(2))));
+        assert!(matches!(
+            run("fn count() => do { let mut total = 1; total = total + 1; total }; count();"),
+            Ok(Value::Int(2))
+        ));
+    }
+
+    #[test]
+    fn test_assignment_and_let_give_unit() {
+        assert!(matches!(run("let mut x = 1; x = 2;"), Ok(Value::Unit)));
+        assert!(matches!(run("do { let x = 5 };"), Ok(Value::Unit)));
     }
 
     #[test]
     fn test_immutable_assignment_error() {
-        assert!(eval("let x = 1; x = 2;").is_err());
+        assert!(matches!(
+            run("let x = 1; x = 2;"),
+            Err(Failure::Run(EvalError::ImmutableAssignment { .. }))
+        ));
+        assert!(matches!(
+            run("fn reset(x) => x = 0; reset(1);"),
+            Err(Failure::Run(EvalError::ImmutableAssignment { .. }))
+        ));
+    }
+
+    #[test]
+    fn test_a_closure_loses_writes_to_what_it_captured() {
+        let code = "fn makeCounter() => do { let mut count = 0; fn () => do { count = count + 1; count } }; \
+                    let next = makeCounter(); \
+                    [next(), next()];";
+        let Ok(Value::List(counts)) = run(code) else {
+            panic!("expected a list");
+        };
+        assert!(matches!(counts.to_vec().as_slice(), [Value::Int(1), Value::Int(1)]));
     }
 
     #[test]
     fn test_if_expression() {
-        assert!(matches!(eval("if True then 1 else 2;"), Ok(Value::Int(1))));
-        assert!(matches!(eval("if False then 1 else 2;"), Ok(Value::Int(2))));
+        assert!(matches!(run("if True then 1 else 2;"), Ok(Value::Int(1))));
+        assert!(matches!(run("if False then 1 else 2;"), Ok(Value::Int(2))));
     }
 
     #[test]
     fn test_function_definition() {
-        assert!(matches!(eval("fn add(x, y) => x + y; add(2, 3);"), Ok(Value::Int(5))));
+        assert!(matches!(run("fn add(x, y) => x + y; add(2, 3);"), Ok(Value::Int(5))));
+    }
+
+    #[test]
+    fn test_definitions_in_any_order() {
+        assert!(matches!(
+            run("let answer = double(21) + base; fn double(n) => n * 2; let base = 1; answer;"),
+            Ok(Value::Int(43))
+        ));
     }
 
     #[test]
@@ -339,49 +509,58 @@ mod interpreter_tests {
       fn fact(n) => n * fact(n - 1);
       fact(5);
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(120))));
+        assert!(matches!(run(code), Ok(Value::Int(120))));
     }
 
     #[test]
     fn test_lambda() {
-        // Lambda as immediately invoked function expression
-        assert!(matches!(eval("(fn (x) => x + 1)(5);"), Ok(Value::Int(6))));
-        // Lambda stored in variable
-        assert!(matches!(eval("let f = fn (x) => x * 2; f(3);"), Ok(Value::Int(6))));
+        assert!(matches!(run("(fn (x) => x + 1)(5);"), Ok(Value::Int(6))));
+        assert!(matches!(run("let f = fn (x) => x * 2; f(3);"), Ok(Value::Int(6))));
     }
 
     #[test]
     fn test_partial_application() {
         assert!(matches!(
-            eval("fn add(x, y) => x + y; let add5 = add(5); add5(3);"),
+            run("fn add(x, y) => x + y; let add5 = add(5); add5(3);"),
             Ok(Value::Int(8))
         ));
-        assert!(matches!(eval("fn add(x, y) => x + y; add(1)(2);"), Ok(Value::Int(3))));
+        assert!(matches!(run("fn add(x, y) => x + y; add(1)(2);"), Ok(Value::Int(3))));
         assert!(matches!(
-            eval("fn foo(a, b, c) => a + b + c; foo(1)(2)(3);"),
+            run("fn foo(a, b, c) => a + b + c; foo(1)(2)(3);"),
             Ok(Value::Int(6))
         ));
         assert!(matches!(
-            eval("fn foo(a, b, c) => a + b + c; foo(1, 2)(3);"),
+            run("fn foo(a, b, c) => a + b + c; foo(1, 2)(3);"),
             Ok(Value::Int(6))
         ));
         assert!(matches!(
-            eval("fn foo(a, b, c) => a + b + c; foo(1)(2, 3);"),
+            run("fn foo(a, b, c) => a + b + c; foo(1)(2, 3);"),
             Ok(Value::Int(6))
         ));
         assert!(matches!(
-            eval("fn add(x, y) => x + y; let f = add(10); f(5);"),
+            run("fn makeAdder(x) => fn (y) => x + y; makeAdder(10)(5);"),
             Ok(Value::Int(15))
         ));
         assert!(matches!(
-            eval("fn makeAdder(x) => fn (y) => x + y; makeAdder(10)(5);"),
+            run("fn makeAdder(x) => fn (y) => x + y; makeAdder(10, 5);"),
             Ok(Value::Int(15))
         ));
     }
 
     #[test]
+    fn test_constructors_as_functions() {
+        assert_eq!(run("map(Some, [1, 2]);").unwrap().to_string(), "[Some(1), Some(2)]");
+    }
+
+    #[test]
+    fn test_a_constructor_applied_in_two_steps() {
+        let code = "type Pair = Pair(Int, String); let half = Pair(1); half(\"x\");";
+        assert_eq!(run(code).unwrap().to_string(), "Pair(1, x)");
+    }
+
+    #[test]
     fn test_list_literal() {
-        if let Ok(Value::List(l)) = eval("[1, 2, 3];") {
+        if let Ok(Value::List(l)) = run("[1, 2, 3];") {
             assert_eq!(l.to_vec().len(), 3);
         } else {
             panic!("Expected list");
@@ -390,7 +569,7 @@ mod interpreter_tests {
 
     #[test]
     fn test_cons_operator() {
-        if let Ok(Value::List(l)) = eval("[1, ..[2, 3]];") {
+        if let Ok(Value::List(l)) = run("[1, ..[2, 3]];") {
             let vec = l.to_vec();
             assert_eq!(vec.len(), 3);
             assert!(matches!(vec[0], Value::Int(1)));
@@ -401,7 +580,7 @@ mod interpreter_tests {
 
     #[test]
     fn test_tuple_literal() {
-        if let Ok(Value::Tuple(t)) = eval("(1, 2, 3);") {
+        if let Ok(Value::Tuple(t)) = run("(1, 2, 3);") {
             assert_eq!(t.len(), 3);
         } else {
             panic!("Expected tuple");
@@ -410,20 +589,20 @@ mod interpreter_tests {
 
     #[test]
     fn test_tuple_index() {
-        assert!(matches!(eval("(1, 2, 3)[0];"), Ok(Value::Int(1))));
-        assert!(matches!(eval("(1, 2, 3)[2];"), Ok(Value::Int(3))));
+        assert!(matches!(run("(1, 2, 3)[0];"), Ok(Value::Int(1))));
+        assert!(matches!(run("(1, 2, 3)[2];"), Ok(Value::Int(3))));
     }
 
     #[test]
     fn test_match_expression() {
         let code = r#"
-      type Option<a> = | None | Some(a);
-      match Some(42) with
-      | None => 0
-      | Some(x) => x
+      type Maybe<a> = | Nothing | Just(a);
+      match Just(42) with
+      | Nothing => 0
+      | Just(x) => x
       end;
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(42))));
+        assert!(matches!(run(code), Ok(Value::Int(42))));
     }
 
     #[test]
@@ -434,7 +613,7 @@ mod interpreter_tests {
       | [x, ..] => x
       end;
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(1))));
+        assert!(matches!(run(code), Ok(Value::Int(1))));
     }
 
     #[test]
@@ -446,7 +625,7 @@ mod interpreter_tests {
         x + y
       };
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(3))));
+        assert!(matches!(run(code), Ok(Value::Int(3))));
     }
 
     #[test]
@@ -455,8 +634,9 @@ mod interpreter_tests {
       type Color = | Red | Green | Blue;
       Red;
     "#;
-        if let Ok(Value::Constructor { variant, .. }) = eval(code) {
-            assert_eq!(variant, "Red");
+        if let Ok(Value::Variant { ctor, fields }) = run(code) {
+            assert_eq!(&*ctor.name, "Red");
+            assert!(fields.is_empty());
         } else {
             panic!("Expected constructor");
         }
@@ -466,25 +646,21 @@ mod interpreter_tests {
     fn test_record_type() {
         let code = r#"
       type Point = { x: Int, y: Int };
-      Point { x = 10, y = 20 };
+      Point { y = 20, x = 10 };
     "#;
-        if let Ok(Value::Record { type_name, fields }) = eval(code) {
-            assert_eq!(type_name, "Point");
-            assert!(matches!(fields.get("x"), Some(Value::Int(10))));
-            assert!(matches!(fields.get("y"), Some(Value::Int(20))));
-        } else {
-            panic!("Expected record");
-        }
+        let point = run(code).unwrap();
+        assert_eq!(point.to_string(), "Point { x: 10, y: 20 }");
     }
 
     #[test]
-    fn test_record_field_access() {
+    fn test_record_field_access_and_update() {
         let code = r#"
       type Point = { x: Int, y: Int };
       let p = Point { x = 10, y = 20 };
-      p.x;
+      let moved = { p | y = 5 };
+      p.x + moved.y;
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(10))));
+        assert!(matches!(run(code), Ok(Value::Int(15))));
     }
 
     #[test]
@@ -495,7 +671,7 @@ mod interpreter_tests {
       fn fib(n) => fib(n-1) + fib(n-2);
       fib(10);
     "#;
-        assert!(matches!(eval(code), Ok(Value::Int(55))));
+        assert!(matches!(run(code), Ok(Value::Int(55))));
     }
 
     #[test]
@@ -503,10 +679,10 @@ mod interpreter_tests {
         let code = r#"
       fn classify(n) if n < 0 => "negative";
       fn classify(n) if n == 0 => "zero";
-      fn classify(n) if n > 0 => "positive";
+      fn classify(n) => "positive";
       classify(5);
     "#;
-        if let Ok(Value::String(s)) = eval(code) {
+        if let Ok(Value::String(s)) = run(code) {
             assert_eq!(s, "positive");
         } else {
             panic!("Expected string");
@@ -524,7 +700,7 @@ mod interpreter_tests {
       end;
       [describe(Count(50)), describe(Count(5)), describe(Count(-5)), describe(Unknown)];
     "#;
-        let described = match eval(code) {
+        let described = match run(code) {
             Ok(Value::List(described)) => described.to_vec(),
             other => panic!("expected a list, got {other:?}"),
         };
@@ -534,45 +710,57 @@ mod interpreter_tests {
 
     #[test]
     fn test_division_by_zero() {
-        assert!(eval("1 / 0;").is_err());
+        assert!(matches!(
+            run("1 / 0;"),
+            Err(Failure::Run(EvalError::DivisionByZero { .. }))
+        ));
     }
 
     #[test]
-    fn test_undefined_variable_error() {
-        assert!(eval("undefined_var;").is_err());
+    fn test_no_clause_or_pattern_matches() {
+        for code in [
+            "fn onlyZero(0) => \"zero\"; onlyZero(1);",
+            "(fn (Some(value)) => value)(None);",
+            "fn first(list) => do { let [head, ..] = list; head }; first([]);",
+            "let Some(value) = None;",
+        ] {
+            assert!(
+                matches!(run(code), Err(Failure::Run(EvalError::MatchFailed { .. }))),
+                "{code}"
+            );
+        }
     }
 
     #[test]
-    fn test_type_error() {
-        assert!(eval("1 + True;").is_err());
+    fn test_index_out_of_bounds() {
+        assert!(matches!(
+            run("[1, 2][5];"),
+            Err(Failure::Run(EvalError::IndexOutOfBounds {
+                index: 5,
+                length: 2,
+                ..
+            }))
+        ));
     }
 
     #[test]
-    fn test_arity_mismatch() {
-        assert!(eval("fn f(x) => x; f(1, 2);").is_err());
+    fn test_a_let_that_failed_leaves_its_name_undefined() {
+        let mut repl = Repl::with_prelude(vec![]);
+        assert!(matches!(
+            repl.run("let fails = 1 / 0;"),
+            Err(Failure::Run(EvalError::DivisionByZero { .. }))
+        ));
+        assert!(matches!(
+            repl.run("fails;"),
+            Err(Failure::Run(EvalError::UndefinedVariable { name, .. })) if name == "fails"
+        ));
     }
 
     #[test]
-    fn test_not_callable() {
-        assert!(eval("42(1);").is_err());
-    }
-
-    #[test]
-    fn test_list_bindings() {
-        let mut interp = Interpreter::new();
-        let program = ivy_parse::parse("let myVar = 42;").unwrap();
-        interp.eval_program(&program).unwrap();
-
-        let bindings = interp.list_bindings();
-        assert!(bindings.contains(&"myVar".to_string()));
-        // Builtins should be filtered out
-        assert!(!bindings.contains(&"print".to_string()));
-    }
-
-    fn eval_no_prelude(code: &str) -> Result<Value, String> {
-        let mut interp = Interpreter::with_builtins();
-        let program = ivy_parse::parse(code).map_err(|e| format!("{:?}", e))?;
-        interp.eval_program(&program).map_err(|e| format!("{:?}", e))
+    fn test_ill_typed_programs_never_run() {
+        for code in ["undefined_var;", "1 + True;", "fn f(x) => x; f(1, 2);", "42(1);"] {
+            assert!(matches!(run(code), Err(Failure::Check)), "{code}");
+        }
     }
 
     #[test]
@@ -580,7 +768,7 @@ mod interpreter_tests {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
                     show(42);";
-        assert!(matches!(eval_no_prelude(code), Ok(Value::String(ref s)) if s == "42"));
+        assert!(matches!(run_without_prelude(code), Ok(Value::String(ref s)) if s == "42"));
     }
 
     #[test]
@@ -588,20 +776,20 @@ mod interpreter_tests {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Bool { fn show(True) => \"true\"; fn show(False) => \"false\"; } \
                     show(True);";
-        assert!(matches!(eval_no_prelude(code), Ok(Value::String(ref s)) if s == "true"));
+        assert!(matches!(run_without_prelude(code), Ok(Value::String(ref s)) if s == "true"));
     }
 
     #[test]
     fn test_trait_dispatch_recursive_through_polymorphic_impl() {
         let code = "trait Show<a> { fn show(x: a): String; } \
                     impl Show for Int { fn show(n) => __intToString(n); } \
-                    type Option<a> = | None | Some(a); \
-                    impl Show for Option<a> where Show<a> { \
-                        fn show(None) => \"None\"; \
-                        fn show(Some(x)) => \"Some(\" ++ show(x) ++ \")\"; \
+                    type Maybe<a> = | Nothing | Just(a); \
+                    impl Show for Maybe<a> where Show<a> { \
+                        fn show(Nothing) => \"Nothing\"; \
+                        fn show(Just(x)) => \"Just(\" ++ show(x) ++ \")\"; \
                     } \
-                    show(Some(Some(42)));";
-        assert!(matches!(eval_no_prelude(code), Ok(Value::String(ref s)) if s == "Some(Some(42))"));
+                    show(Just(Just(42)));";
+        assert!(matches!(run_without_prelude(code), Ok(Value::String(ref s)) if s == "Just(Just(42))"));
     }
 
     #[test]
@@ -610,7 +798,7 @@ mod interpreter_tests {
                     impl Show for Int { fn show(n) => __intToString(n); } \
                     fn greet(x) => \"hi \" ++ show(x); \
                     greet(7);";
-        assert!(matches!(eval_no_prelude(code), Ok(Value::String(ref s)) if s == "hi 7"));
+        assert!(matches!(run_without_prelude(code), Ok(Value::String(ref s)) if s == "hi 7"));
     }
 
     #[test]
@@ -625,7 +813,85 @@ mod interpreter_tests {
                         fn eq(_, _) => False; \
                     } \
                     neq(True, False);";
-        assert!(matches!(eval_no_prelude(code), Ok(Value::Bool(true))));
+        assert!(matches!(run_without_prelude(code), Ok(Value::Bool(true))));
+    }
+
+    #[test]
+    fn test_default_methods_are_ready_before_any_let_runs() {
+        let code = "type Color = Red | Green; \
+                    let loud = shout(Red); \
+                    trait Shout<a> { fn name(value: a): String; fn shout(value: a): String => name(value) ++ \"!\"; } \
+                    impl Shout for Color { fn name(Red) => \"red\"; fn name(Green) => \"green\"; } \
+                    loud;";
+        assert_eq!(run(code).unwrap().to_string(), "red!");
+    }
+
+    #[test]
+    fn test_an_impl_on_a_function_type_takes_every_callable() {
+        let code = "trait Describe<a> { fn describe(value: a): String; } \
+                    impl Describe for (Int -> Int) { fn describe(function) => \"callable\"; } \
+                    type Wrap = Wrap(Int); \
+                    fn double(number: Int): Int => number * 2; \
+                    fn add(first: Int, second: Int): Int => first + second; \
+                    [describe(fn (number: Int) => number + 1), describe(double), describe(add(1)), describe(__abs)];";
+        assert_eq!(
+            run(code).unwrap().to_string(),
+            "[callable, callable, callable, callable]"
+        );
+    }
+
+    #[test]
+    fn test_an_impl_on_an_alias_is_an_impl_on_its_type() {
+        let code = "type Meters = Int; \
+                    type Names = [String]; \
+                    trait Describe<a> { fn describe(value: a): String; } \
+                    impl Describe for Meters { fn describe(value) => \"meters {value}\"; } \
+                    impl Describe for Names { fn describe(names) => \"names {length(names)}\"; } \
+                    let distance: Meters = 5; \
+                    [describe(distance), describe(7), describe([\"ada\", \"grace\"])];";
+        assert_eq!(run(code).unwrap().to_string(), "[meters 5, meters 7, names 2]");
+    }
+
+    #[test]
+    fn test_redeclaring_a_type_keeps_the_constructors_it_keeps() {
+        let mut repl = Repl::with_prelude(vec![]);
+        let mut run = |code: &str| repl.run(code).unwrap().to_string();
+        run("type Color = Red | Green;");
+        run("let favourite = Red;");
+        run("fn isRed(Red) => True; fn isRed(_) => False;");
+        run("type Color = Blue | Red;");
+        assert_eq!(
+            run("(isRed(Red), isRed(favourite), favourite == Red);"),
+            "(True, True, True)"
+        );
+        assert_eq!(run("(isRed(Blue), favourite == Blue);"), "(False, False)");
+    }
+
+    #[test]
+    fn test_structural_tuple_traits() {
+        assert_eq!(run("show((1, \"one\"));").unwrap().to_string(), "(1, one)");
+        assert!(matches!(run("eq((1, 2), (1, 2));"), Ok(Value::Bool(true))));
+        assert_eq!(run("compare((1, 2), (1, 3));").unwrap().to_string(), "Less");
+        assert_eq!(run("compare((1, 2), (1, 2));").unwrap().to_string(), "Equal");
+    }
+
+    #[test]
+    fn test_tuples_compare_by_an_ordering_the_program_declares() {
+        let compare = |tuples: &str| {
+            let code = format!(
+                "type Ordering = Less | Equal | Greater; \
+                 trait Ord<a> {{ fn compare(first: a, second: a): Ordering; }} \
+                 impl Ord for Int {{ \
+                     fn compare(first, second) => \
+                         if first < second then Less else if first > second then Greater else Equal; \
+                 }} \
+                 compare{tuples};"
+            );
+            run_without_prelude(&code).unwrap().to_string()
+        };
+        assert_eq!(compare("((1, 1), (1, 2))"), "Less");
+        assert_eq!(compare("((1, 1), (1, 1))"), "Equal");
+        assert_eq!(compare("((2, 1), (1, 1))"), "Greater");
     }
 
     #[test]
@@ -633,7 +899,7 @@ mod interpreter_tests {
         let code = "fn sumTo(0, acc) => acc; \
                     fn sumTo(n, acc) => sumTo(n - 1, acc + n); \
                     sumTo(1000000, 0);";
-        assert!(matches!(eval(code), Ok(Value::Int(500000500000))));
+        assert!(matches!(run(code), Ok(Value::Int(500000500000))));
     }
 
     #[test]
@@ -643,7 +909,7 @@ mod interpreter_tests {
                     fn isOdd(0) => False; \
                     fn isOdd(n) => isEven(n - 1); \
                     isEven(1000000);";
-        assert!(matches!(eval(code), Ok(Value::Bool(true))));
+        assert!(matches!(run(code), Ok(Value::Bool(true))));
     }
 
     #[test]
@@ -651,114 +917,151 @@ mod interpreter_tests {
         let code = "fn count(0, acc) => acc; \
                     fn count(n, acc) => match n with | _ => count(n - 1, acc + 1) end; \
                     count(1000000, 0);";
-        assert!(matches!(eval(code), Ok(Value::Int(1000000))));
+        assert!(matches!(run(code), Ok(Value::Int(1000000))));
     }
 
     #[test]
     fn test_tco_tail_call_in_if() {
         let code = "fn sumTo(n, acc) => if n == 0 then acc else sumTo(n - 1, acc + n); \
                     sumTo(500000, 0);";
-        assert!(matches!(eval(code), Ok(Value::Int(125000250000))));
+        assert!(matches!(run(code), Ok(Value::Int(125000250000))));
     }
 
     #[test]
-    fn test_definitions_shadow_earlier_programs() {
-        use std::fs;
-        let mut interp = Interpreter::with_builtins();
-        let prelude = ivy_parse::parse(&fs::read_to_string("../lib/prelude.ivy").unwrap()).unwrap();
-        interp.load_prelude(&prelude);
-        let mut run = |code: &str| interp.eval_program(&ivy_parse::parse(code).unwrap()).unwrap();
-        run("fn reverse(x) => x;");
-        let Value::List(incremented) = run("map(fn (a) => a + 1, [1, 2]);") else {
-            panic!("map didn't return a list");
-        };
-        assert!(matches!(
-            incremented.to_vec().as_slice(),
-            [Value::Int(2), Value::Int(3)]
-        ));
-        run("fn showElems(xs) => \"hijacked\";");
-        assert!(matches!(run("show([1, 2]);"), Value::String(ref shown) if shown == "[1, 2]"));
-        run("fn f(n) => n + 1;");
-        assert!(matches!(run("fn f(n) => n * 10; f(2);"), Value::Int(20)));
+    fn test_the_prelude_keeps_calling_its_own_functions() {
+        let mut repl = Repl::with_prelude(vec![]);
+        let mut run = |code: &str| repl.run(code).unwrap().to_string();
+        run("fn reverse(list) => list;");
+        assert_eq!(run("map(fn (number) => number + 1, [1, 2]);"), "[2, 3]");
+        run("fn showElems(list) => \"hijacked\";");
+        assert_eq!(run("show([1, 2]);"), "[1, 2]");
+    }
+
+    #[test]
+    fn test_redefining_a_function_changes_its_callers() {
+        let mut repl = Repl::with_prelude(vec![]);
+        let mut run = |code: &str| repl.run(code).unwrap();
+        run("fn step(number) => number + 1;");
+        run("fn twice(number) => step(step(number));");
+        run("fn step(number) => number * 10;");
+        assert!(matches!(run("twice(2);"), Value::Int(200)));
     }
 
     #[test]
     fn test_importing_a_type_brings_its_constructors() {
-        let dir = env::temp_dir().join(format!("ivy-import-type-{}", process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("shapes.ivy"),
-            "module Shapes;\npub type Shape = | Dot | Blank;\n",
-        )
-        .unwrap();
-        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
-        let program =
-            ivy_parse::parse("from Shapes import Shape;\nmatch Blank with | Dot => 1 | Blank => 2 end;").unwrap();
-        let result = Interpreter::new().eval_program_with_loader(&program, &mut loader);
-        fs::remove_dir_all(&dir).unwrap();
+        let dir = ModuleDir::new(
+            "import-type",
+            &[("shapes.ivy", "module Shapes;\npub type Shape = | Dot | Blank;\n")],
+        );
+        let result = Repl::with_prelude(vec![dir.0.clone()])
+            .run("from Shapes import Shape;\nmatch Blank with | Dot => 1 | Blank => 2 end;");
         assert!(matches!(result, Ok(Value::Int(2))), "{result:?}");
     }
 
     #[test]
     fn test_importing_a_public_measure() {
-        let dir = env::temp_dir().join(format!("ivy-import-measure-{}", process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("units.ivy"),
-            "module Units;\npub measure meter;\nmeasure secret;\n",
-        )
-        .unwrap();
-        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
-        let mut run = |code: &str| {
-            let program = ivy_parse::parse(code).unwrap();
-            Interpreter::new().eval_program_with_loader(&program, &mut loader)
-        };
-        let public = run("from Units import meter;\n1;");
-        let private = run("from Units import secret;\n1;");
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(matches!(public, Ok(Value::Int(1))), "{public:?}");
-        assert!(
-            matches!(private, Err(crate::EvalError::PrivateItem { .. })),
-            "{private:?}"
+        let dir = ModuleDir::new(
+            "import-measure",
+            &[("units.ivy", "module Units;\npub measure meter;\n")],
         );
+        let result = Repl::with_prelude(vec![dir.0.clone()]).run("from Units import meter;\n1;");
+        assert!(matches!(result, Ok(Value::Int(1))), "{result:?}");
     }
 
     #[test]
     fn test_qualified_constructors_and_records() {
-        let dir = env::temp_dir().join(format!("ivy-qualified-{}", process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("geo.ivy"),
-            "module Geo;\npub type Shape = | Dot(Int) | Square(Int);\npub type Point = { x: Int };\n",
-        )
-        .unwrap();
-        let mut loader = ivy_parse::ModuleLoader::new(vec![dir.clone()]);
-        let program = ivy_parse::parse(
+        let dir = ModuleDir::new(
+            "qualified",
+            &[(
+                "geo.ivy",
+                "module Geo;\npub type Shape = | Dot(Int) | Square(Int);\npub type Point = { x: Int };\n",
+            )],
+        );
+        let result = Repl::with_prelude(vec![dir.0.clone()]).run(
             "import Geo as Shapes;\nlet point = Shapes.Point { x = 3 };\n\
              match Shapes.Square(point.x) with | Shapes.Dot(side) => side | Shapes.Square(side) => side * side end;",
-        )
-        .unwrap();
-        let mut interp = Interpreter::new();
-        let result = interp.eval_program_with_loader(&program, &mut loader);
-        fs::remove_dir_all(&dir).unwrap();
+        );
         assert!(matches!(result, Ok(Value::Int(9))), "{result:?}");
-        let bound: Vec<String> = interp.list_module_exports().into_iter().map(|(name, _)| name).collect();
-        assert_eq!(bound, ["Shapes"]);
+    }
+
+    #[test]
+    fn test_a_module_run_error_stops_the_program() {
+        let dir = ModuleDir::new(
+            "faulty",
+            &[(
+                "faulty.ivy",
+                "module Faulty;\npub let fine = \"fine\";\npub let broken = 1 / 0;\n",
+            )],
+        );
+        let result = Repl::with_prelude(vec![dir.0.clone()]).run("import Faulty;\nFaulty.fine;");
+        let Err(Failure::Run(EvalError::InModule { module, inner })) = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(module, "Faulty");
+        assert!(matches!(**inner, EvalError::DivisionByZero { .. }), "{inner:?}");
+    }
+
+    #[test]
+    fn test_a_module_that_failed_is_left_half_loaded() {
+        let dir = ModuleDir::new(
+            "half-loaded",
+            &[(
+                "faulty.ivy",
+                "module Faulty;\npub let fine = \"fine\";\npub let broken = 1 / 0;\npub let after = 3;\n\
+                 pub fn readAfter() => after;\n",
+            )],
+        );
+        let mut repl = Repl::with_prelude(vec![dir.0.clone()]);
+        assert!(matches!(
+            repl.run("import Faulty;"),
+            Err(Failure::Run(EvalError::InModule { .. }))
+        ));
+        assert!(matches!(repl.run("1 + 1;"), Ok(Value::Int(2))));
+        assert!(matches!(repl.run("import Faulty;\n2 + 2;"), Ok(Value::Int(4))));
+        assert_eq!(repl.run("Faulty.fine;").unwrap().to_string(), "fine");
+        for (code, unset) in [("Faulty.after;", "Faulty.after"), ("Faulty.readAfter();", "after")] {
+            let result = repl.run(code);
+            assert!(
+                matches!(
+                    &result,
+                    Err(Failure::Run(EvalError::ModuleFailed { name, module, .. }))
+                        if name == unset && module == "Faulty"
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_mutable_let_of_a_module_is_read_live() {
+        let dir = ModuleDir::new(
+            "counter",
+            &[(
+                "counter.ivy",
+                "module Counter;\npub let mut hits = 0;\npub fn bump() => do { hits = hits + 1; hits };\n",
+            )],
+        );
+        let result = Repl::with_prelude(vec![dir.0.clone()])
+            .run("import Counter;\nlet first = Counter.bump();\nlet second = Counter.bump();\n(first, second, Counter.hits);");
+        assert_eq!(result.unwrap().to_string(), "(1, 2, 2)");
     }
 
     #[test]
     fn test_utf8_string_length_and_substring() {
-        assert!(matches!(eval_no_prelude("__strLength(\"café\");"), Ok(Value::Int(4))));
         assert!(matches!(
-            eval_no_prelude("__strSubstring(\"café\", 3, 4);"),
+            run_without_prelude("__strLength(\"café\");"),
+            Ok(Value::Int(4))
+        ));
+        assert!(matches!(
+            run_without_prelude("__strSubstring(\"café\", 3, 4);"),
             Ok(Value::String(s)) if s == "é"
         ));
         assert!(matches!(
-            eval_no_prelude("__strSubstring(\"🦀abc\", 0, 1);"),
+            run_without_prelude("__strSubstring(\"🦀abc\", 0, 1);"),
             Ok(Value::String(s)) if s == "🦀"
         ));
         assert!(matches!(
-            eval_no_prelude("__strSubstring(\"abc\", -1, 2);"),
+            run_without_prelude("__strSubstring(\"abc\", -1, 2);"),
             Ok(Value::String(s)) if s.is_empty()
         ));
     }
@@ -766,39 +1069,8 @@ mod interpreter_tests {
     #[test]
     fn test_random_empty_range_returns_error() {
         assert!(matches!(
-            eval_no_prelude("__random(10, 5);"),
-            Err(e) if e.contains("ValueError")
+            run_without_prelude("__random(10, 5);"),
+            Err(Failure::Run(EvalError::ValueError { .. }))
         ));
-    }
-}
-
-#[cfg(test)]
-mod loader_tests {
-    use ivy_parse::ModuleLoader;
-    use std::path::PathBuf;
-
-    #[test]
-    fn test_load_not_found() {
-        let mut loader = ModuleLoader::new(vec![PathBuf::from("/nonexistent")]);
-        assert!(loader.load(&["Math".to_string()]).is_err());
-    }
-
-    #[test]
-    fn test_empty_search_paths() {
-        let mut loader = ModuleLoader::new(vec![]);
-        assert!(loader.load(&["Anything".to_string()]).is_err());
-    }
-
-    #[test]
-    fn test_prepend_search_path() {
-        let mut loader = ModuleLoader::new(vec![PathBuf::from("/a"), PathBuf::from("/b")]);
-        loader.prepend_search_path(PathBuf::from("/b"));
-        assert_eq!(loader.search_paths(), [PathBuf::from("/b"), PathBuf::from("/a")]);
-    }
-
-    #[test]
-    fn test_get_unloaded() {
-        let loader = ModuleLoader::new(vec![]);
-        assert!(loader.get("NonexistentModule").is_none());
     }
 }

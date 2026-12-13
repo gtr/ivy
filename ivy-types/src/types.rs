@@ -188,8 +188,8 @@ impl Type {
                 xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
             }
             (Type::List(x), Type::List(y)) => Self::overlaps_walk(x, y, subst),
-            // By name, not identity: the evaluator dispatches impls by type name, so impls for two modules'
-            // same-named types would collide at run time
+            // TODO(gtr): this still goes by name. the evaluator dispatches by TypeId now and impls for two modules'
+            // same-named types don't have to count as overlapping
             (Type::Named(n1, a1), Type::Named(n2, a2)) => {
                 n1.name == n2.name
                     && a1.len() == a2.len()

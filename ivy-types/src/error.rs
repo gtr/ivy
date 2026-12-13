@@ -299,6 +299,19 @@ pub enum TypeError {
         earlier_span: Span,
     },
 
+    #[error("duplicate definition: {name}")]
+    #[diagnostic(
+        code(ivy::types::duplicate_definition),
+        help("a name has one top-level definition. give this one a new name, or rebind `{name}` with a local `let` inside a `do`")
+    )]
+    DuplicateValue {
+        name: String,
+        #[label(primary, "`{name}` is defined again here")]
+        span: Span,
+        #[label("first defined here")]
+        earlier_span: Span,
+    },
+
     #[error("type annotation {annotated} doesn't match inferred type {inferred}")]
     #[diagnostic(code(ivy::types::annotation_mismatch))]
     AnnotationMismatch {
@@ -528,6 +541,7 @@ impl TypeError {
             | TypeError::NonExhaustive { span, .. }
             | TypeError::DuplicateDefinition { span, .. }
             | TypeError::DuplicateType { span, .. }
+            | TypeError::DuplicateValue { span, .. }
             | TypeError::AnnotationMismatch { span, .. }
             | TypeError::RecordFieldCount { span, .. }
             | TypeError::MissingField { span, .. }

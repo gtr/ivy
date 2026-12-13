@@ -1,0 +1,4 @@
+fn depth(0) => 0;
+fn depth(remaining) => 1 + depth(remaining - 1);
+
+println(depth(5000));

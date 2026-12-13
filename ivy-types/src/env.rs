@@ -77,6 +77,10 @@ impl TypeEnv {
         self.bindings.get(name)
     }
 
+    pub fn constructor(&self, name: &str) -> Option<CtorId> {
+        self.constructors.get(name).copied()
+    }
+
     pub fn binding_names(&self) -> impl Iterator<Item = &str> {
         self.bindings.keys().map(String::as_str)
     }
@@ -106,6 +110,10 @@ impl TypeEnv {
             .get(module)
             .into_iter()
             .flat_map(|exports| exports.values.keys().map(String::as_str))
+    }
+
+    pub fn modules(&self) -> impl Iterator<Item = (&str, &ModuleExports)> {
+        self.modules.iter().map(|(name, exports)| (name.as_str(), exports))
     }
 
     pub fn is_module(&self, name: &str) -> bool {

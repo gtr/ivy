@@ -7,13 +7,6 @@ use crate::types::TypeExpr;
 use ivy_utils::{Span, Spanned};
 pub use ivy_utils::{SHOW_ALIAS, SHOW_METHOD};
 
-pub const SHOW_TRAIT: &str = "Show";
-pub const EQ_TRAIT: &str = "Eq";
-pub const EQ_METHOD: &str = "eq";
-pub const ORD_TRAIT: &str = "Ord";
-pub const ORD_METHOD: &str = "compare";
-pub const STRUCTURAL_TUPLE_TRAITS: &[&str] = &[SHOW_TRAIT, EQ_TRAIT, ORD_TRAIT];
-
 #[derive(Debug, Clone)]
 pub enum ImportKind {
     Qualified,

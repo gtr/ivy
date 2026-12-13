@@ -11,8 +11,10 @@ workspace = true
 
 [dependencies]
 ivy-utils.workspace = true
-ivy-syntax.workspace = true
-ivy-parse.workspace = true
+ivy-types.workspace = true
 thiserror.workspace = true
 miette.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
+ivy-parse.workspace = true

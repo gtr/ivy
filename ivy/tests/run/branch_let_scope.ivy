@@ -1,0 +1,15 @@
+fn pickLabel(useDefault) => do {
+    let label = "custom";
+    if useDefault then let label = "default" else ();
+    label
+};
+
+fn nextCount(reset) => do {
+    let count = 1;
+    if reset then let count = "none" else ();
+    count + 1
+};
+
+println(pickLabel(True));
+println(pickLabel(False));
+println(nextCount(True));

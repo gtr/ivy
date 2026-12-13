@@ -6,6 +6,7 @@ use crate::types::{Scheme, Type, TypeRef, TypeVar};
 use ivy_utils::{BinOp, Literal, Span, UnaryOp};
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// One checked input: a file, a module or a REPL entry; items in run order: dependencies first, otherwise source order
@@ -28,7 +29,7 @@ pub struct Function {
     pub def: DefId,
     pub scheme: Scheme,
     pub arity: usize,
-    pub clauses: Vec<Clause>,
+    pub clauses: Rc<[Clause]>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,9 +43,32 @@ pub struct Clause {
 #[derive(Debug, Clone)]
 pub struct LetDef {
     pub binder: LetBinder,
-    pub is_mut: bool,
+    pub mutability: Mutability,
     pub value: Expr,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mutability {
+    Immutable,
+    Mutable,
+}
+
+impl Mutability {
+    pub fn of_let(is_mut: bool) -> Mutability {
+        if is_mut {
+            Mutability::Mutable
+        } else {
+            Mutability::Immutable
+        }
+    }
+
+    fn keyword(self) -> &'static str {
+        match self {
+            Mutability::Immutable => "let ",
+            Mutability::Mutable => "let mut ",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +97,7 @@ pub struct Method {
     pub name: Arc<str>,
     pub ty: Type,
     pub arity: usize,
-    pub clauses: Vec<Clause>,
+    pub clauses: Rc<[Clause]>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,10 +128,7 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
-    Lambda {
-        params: Vec<Pattern>,
-        body: Box<Expr>,
-    },
+    Lambda(Rc<Lambda>),
     If {
         condition: Box<Expr>,
         then_branch: Box<Expr>,
@@ -118,6 +139,8 @@ pub enum ExprKind {
         arms: Vec<Arm>,
     },
     Do(Vec<Stmt>),
+    // TODO(gtr): the target can only be a name. the evaluator checks that again on every assignment, until
+    // assignment is gone
     Assign {
         target: Box<Expr>,
         value: Box<Expr>,
@@ -143,6 +166,12 @@ pub enum ExprKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct Lambda {
+    pub params: Vec<Pattern>,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone)]
 pub struct Arm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
@@ -153,7 +182,7 @@ pub struct Arm {
 pub enum Stmt {
     Let {
         pattern: Pattern,
-        is_mut: bool,
+        mutability: Mutability,
         value: Expr,
     },
     Expr(Expr),
@@ -171,13 +200,13 @@ impl Module {
                     clauses,
                 }) => {
                     *scheme = subst.apply_scheme(scheme);
-                    for clause in clauses {
+                    for clause in Rc::make_mut(clauses) {
                         clause.zonk(subst);
                     }
                 }
                 Item::Let(LetDef {
                     binder,
-                    is_mut: _,
+                    mutability: _,
                     value,
                     span: _,
                 }) => {
@@ -187,7 +216,17 @@ impl Module {
                     }
                     value.zonk(subst);
                 }
-                Item::Impl(_) | Item::Trait(_) => {}
+                // A method is zonked where it is checked, with the substitution of its own scope
+                Item::Impl(ImplDef {
+                    trait_id: _,
+                    head: _,
+                    methods: _,
+                    span: _,
+                })
+                | Item::Trait(TraitDef {
+                    trait_id: _,
+                    defaults: _,
+                }) => {}
             }
         }
     }
@@ -223,7 +262,8 @@ impl Expr {
                 children.push(callee);
                 children.extend(args);
             }
-            ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda(lambda) => {
+                let Lambda { params, body } = Rc::make_mut(lambda);
                 for param in params {
                     param.visit_mut(visit_pattern);
                 }
@@ -246,7 +286,7 @@ impl Expr {
                     match stmt {
                         Stmt::Let {
                             pattern,
-                            is_mut: _,
+                            mutability: _,
                             value,
                         } => {
                             pattern.visit_mut(visit_pattern);
@@ -314,8 +354,13 @@ impl Pattern {
     pub fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Pattern)) {
         visit(self);
         match &mut self.kind {
-            PatternKind::Wildcard | PatternKind::Lit(_) | PatternKind::Bind { .. } => {}
-            PatternKind::Ctor { args: patterns, .. } | PatternKind::Tuple(patterns) | PatternKind::List(patterns) => {
+            PatternKind::Wildcard | PatternKind::Lit(_) | PatternKind::Bind { local: _, name: _ } => {}
+            PatternKind::Ctor {
+                ctor: _,
+                args: patterns,
+            }
+            | PatternKind::Tuple(patterns)
+            | PatternKind::List(patterns) => {
                 for pattern in patterns {
                     pattern.visit_mut(visit);
                 }
@@ -328,7 +373,7 @@ impl Pattern {
                 first.visit_mut(visit);
                 second.visit_mut(visit);
             }
-            PatternKind::Record { fields, .. } => {
+            PatternKind::Record { type_id: _, fields } => {
                 for (_, pattern) in fields {
                     pattern.visit_mut(visit);
                 }
@@ -395,18 +440,18 @@ impl<'r> Printer<'r> {
                 self.definition(*def);
                 self.out.push_str(": ");
                 self.scheme(scheme);
-                for clause in clauses {
+                for clause in clauses.iter() {
                     self.newline(1);
                     self.clause(clause, 1);
                 }
             }
             Item::Let(LetDef {
                 binder,
-                is_mut,
+                mutability,
                 value,
                 span: _,
             }) => {
-                let keyword = if *is_mut { "let mut " } else { "let " };
+                let keyword = mutability.keyword();
                 match binder {
                     LetBinder::Def(def, scheme) => {
                         self.out.push_str(keyword);
@@ -459,7 +504,7 @@ impl<'r> Printer<'r> {
             self.newline(1);
             _ = write!(self.out, "fn {name}: ");
             self.ty(ty);
-            for clause in clauses {
+            for clause in clauses.iter() {
                 self.newline(2);
                 self.clause(clause, 2);
             }
@@ -524,7 +569,8 @@ impl<'r> Printer<'r> {
                 self.exprs(args, indent);
                 self.out.push(')');
             }
-            ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda(lambda) => {
+                let Lambda { params, body } = &**lambda;
                 self.out.push_str("fn ");
                 self.params(params);
                 self.out.push_str(" => ");
@@ -565,8 +611,12 @@ impl<'r> Printer<'r> {
                 for (i, stmt) in stmts.iter().enumerate() {
                     self.newline(indent + 1);
                     match stmt {
-                        Stmt::Let { pattern, is_mut, value } => {
-                            self.out.push_str(if *is_mut { "let mut " } else { "let " });
+                        Stmt::Let {
+                            pattern,
+                            mutability,
+                            value,
+                        } => {
+                            self.out.push_str(mutability.keyword());
                             self.pattern(pattern);
                             self.out.push_str(" = ");
                             self.expr(value, indent + 1);
@@ -645,7 +695,7 @@ impl<'r> Printer<'r> {
                 left: _,
                 right: _,
             }
-            | ExprKind::Lambda { params: _, body: _ }
+            | ExprKind::Lambda(_)
             | ExprKind::If {
                 condition: _,
                 then_branch: _,
@@ -1376,7 +1426,7 @@ mod tests {
         let mut names = Vec::new();
         for item in module.items {
             let bodies = match item {
-                Item::Fn(function) => function.clauses.into_iter().map(|clause| clause.body).collect(),
+                Item::Fn(function) => function.clauses.iter().map(|clause| clause.body.clone()).collect(),
                 Item::Let(definition) => vec![definition.value],
                 Item::Impl(ImplDef {
                     trait_id: _,
@@ -1388,9 +1438,9 @@ mod tests {
                     trait_id: _,
                     defaults: methods,
                 }) => methods
-                    .into_iter()
-                    .flat_map(|method| method.clauses)
-                    .map(|clause| clause.body)
+                    .iter()
+                    .flat_map(|method| method.clauses.iter())
+                    .map(|clause| clause.body.clone())
                     .collect(),
             };
             for mut body in bodies {

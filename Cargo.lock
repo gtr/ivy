@@ -413,7 +413,7 @@ name = "ivy-eval"
 version = "0.2.0"
 dependencies = [
  "ivy-parse",
- "ivy-syntax",
+ "ivy-types",
  "ivy-utils",
  "miette",
  "rand 0.8.8",

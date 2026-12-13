@@ -84,15 +84,39 @@ fn check_declarations(
         define_type(checker, id, params, body, env)?;
     }
 
+    let mut functions: HashMap<&str, Span> = HashMap::new();
+    let mut lets: HashMap<&str, Span> = HashMap::new();
     for decl in decls {
         match &decl.node {
-            Decl::Fn(FnDecl { name, .. }) | Decl::TypeSig { name, .. } => {
+            Decl::Fn(FnDecl { name, .. }) => {
+                if let Some(&earlier_span) = lets.get(name.name.as_str()) {
+                    return Err(TypeError::DuplicateValue {
+                        name: name.name.clone(),
+                        span: name.span,
+                        earlier_span,
+                    });
+                }
+                functions.entry(&name.name).or_insert(name.span);
+                checker.define_value(name);
+            }
+            Decl::TypeSig { name, .. } => {
                 checker.define_value(name);
             }
             Decl::Let { pattern, .. } => {
                 let mut idents = Vec::new();
                 collect_pattern_idents(&pattern.node, &mut idents);
                 for ident in idents {
+                    let earlier = match functions.get(ident.name.as_str()) {
+                        Some(&function) => Some(function),
+                        None => lets.insert(&ident.name, ident.span),
+                    };
+                    if let Some(earlier_span) = earlier {
+                        return Err(TypeError::DuplicateValue {
+                            name: ident.name.clone(),
+                            span: ident.span,
+                            earlier_span,
+                        });
+                    }
                     checker.define_value(ident);
                 }
             }
@@ -464,7 +488,7 @@ fn check_decl(
             };
             Ok(Some(ir::Item::Let(ir::LetDef {
                 binder,
-                is_mut: *is_mut,
+                mutability: ir::Mutability::of_let(*is_mut),
                 value: value_ir,
                 span: decl.span,
             })))
@@ -962,7 +986,7 @@ fn check_method(
         name: name.into(),
         ty,
         arity,
-        clauses: checked,
+        clauses: checked.into(),
     })
 }
 
@@ -1060,7 +1084,7 @@ fn clause_arity(clauses: &[&FnDecl]) -> TypeResult<usize> {
 const MAX_IMPL_RECURSION: usize = 64;
 
 fn is_structural_tuple_trait(trait_name: &str) -> bool {
-    ivy_syntax::STRUCTURAL_TUPLE_TRAITS.contains(&trait_name)
+    ivy_utils::STRUCTURAL_TUPLE_TRAITS.contains(&trait_name)
 }
 
 fn find_impl(checker: &mut TypeChecker, constraint: &TraitConstraint) -> bool {
@@ -1359,7 +1383,7 @@ fn check_fn(checker: &mut TypeChecker, clauses: &[&FnDecl], env: &TypeEnv) -> Ty
         def: id,
         scheme: Scheme::mono(fn_ty),
         arity,
-        clauses: checked,
+        clauses: checked.into(),
     })
 }
 

@@ -1,12 +1,13 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::mem;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use ivy_syntax::types::TypeExpr;
-use ivy_syntax::{Builtin, Expr, FnBody, Param, Spanned};
-
-use crate::env::Env;
+use crate::frame::Slot;
+use ivy_types::ir::{Clause, Lambda};
+use ivy_types::registry::TypeId;
+use ivy_types::{CtorId, TraitId};
+use ivy_utils::Builtin;
 
 /// Runtime values in Ivy.
 #[derive(Clone)]
@@ -35,36 +36,29 @@ pub enum Value {
     /// List: [1, 2, 3]
     List(Rc<ListValue>),
 
-    /// Record instance: Person { name = "Alice", age = 30 }
-    Record {
-        type_name: String,
-        fields: HashMap<String, Value>,
-    },
+    /// Record instance: Person { name = "Alice", age = 30 }, its values in the order the type declares its fields
+    Record { shape: Rc<RecordShape>, values: Vec<Value> },
 
-    /// Sum type constructor: Some(42), None
-    Constructor {
-        type_name: String,
-        variant: String,
-        fields: Vec<Value>,
-    },
+    /// A constructor applied to all its fields: Some(42), None
+    Variant { ctor: Rc<CtorInfo>, fields: Vec<Value> },
 
-    /// Closure (user-defined function or lambda)
+    /// A constructor that takes fields, not yet applied: `Some` in `map(Some, xs)`
+    Constructor(Rc<CtorInfo>),
+
+    /// Top-level or impl function: its clauses, tried in order
+    Function(Rc<Function>),
+
+    /// Lambda with the locals it captured
     Closure(Rc<Closure>),
-
-    /// Multi-clause function (multiple pattern-matching clauses)
-    MultiClause(Rc<MultiClauseFn>),
 
     /// Builtin function
     Builtin(Builtin),
 
-    /// Module namespace (for qualified access like Math.add)
-    Module { name: String },
-
     /// Partial application: a function with some arguments already applied
-    PartialApp { func: Box<Value>, applied_args: Vec<Value> },
+    PartialApp { callee: Box<Value>, args: Vec<Value> },
 
-    /// Trait method (`show` from `trait Show<a>`). dispatch to the impl's body based on the first arg's runtime type
-    TraitMethod { trait_name: String, method: String },
+    /// Trait method (`show` from `trait Show<a>`), dispatched on the first argument's runtime type
+    TraitMethod { trait_id: TraitId, name: Arc<str> },
 }
 
 /// List structure for efficient cons/pattern matching.
@@ -93,41 +87,47 @@ impl Drop for ListValue {
     }
 }
 
-/// A closure captures its defining environment.
+#[derive(Debug)]
+pub struct CtorInfo {
+    pub id: CtorId,
+    pub name: Arc<str>,
+    pub arity: usize,
+    pub owner: TypeId,
+    pub owner_name: Arc<str>,
+}
+
+#[derive(Debug)]
+pub struct RecordShape {
+    pub type_id: TypeId,
+    pub field_names: Vec<Arc<str>>,
+    pub type_name: Arc<str>,
+}
+
+impl RecordShape {
+    pub fn position(&self, field: &str) -> Option<usize> {
+        self.field_names.iter().position(|name| &**name == field)
+    }
+}
+
+pub struct Function {
+    pub arity: usize,
+    pub clauses: Rc<[Clause]>,
+    pub name: Arc<str>,
+}
+
+impl Function {
+    pub fn value(name: Arc<str>, arity: usize, clauses: &Rc<[Clause]>) -> Value {
+        Value::Function(Rc::new(Function {
+            arity,
+            clauses: clauses.clone(),
+            name,
+        }))
+    }
+}
+
 pub struct Closure {
-    /// Parameters with patterns
-    pub params: Vec<Param>,
-    /// Function body
-    pub body: Spanned<Expr>,
-    /// Captured environment
-    pub env: Env,
-    /// Optional name (for recursion)
-    pub name: Option<String>,
-}
-
-/// Multi-clause function: multiple clauses tried in order.
-#[derive(Clone)]
-pub struct MultiClauseFn {
-    pub name: String,
-    pub clauses: Vec<FnClause>,
-    pub env: Env,
-    pub recursion: RecursionMode,
-}
-
-/// How a closure or multi-clause resolves its own name when the body executes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecursionMode {
-    /// Bind the function's name to itself in the body's scope (normal direct recursion)
-    SelfBind,
-    /// Don't bind: the body's recursive call resolves through whtever is in the env
-    ThroughEnv,
-}
-
-/// A single clause of a multi-clause function.
-#[derive(Clone)]
-pub struct FnClause {
-    pub params: Vec<Param>,
-    pub body: FnBody,
+    pub lambda: Rc<Lambda>,
+    pub captured: Rc<[Slot]>,
 }
 
 impl Value {
@@ -141,53 +141,14 @@ impl Value {
             Value::Char(_) => "Char".to_string(),
             Value::Tuple(elems) => format!("({})", vec!["_"; elems.len()].join(", ")),
             Value::List(_) => "[_]".to_string(),
-            Value::Record { type_name, .. } => type_name.clone(),
-            Value::Constructor { type_name, .. } => type_name.clone(),
+            Value::Record { shape, values: _ } => shape.type_name.to_string(),
+            Value::Variant { ctor, fields: _ } => ctor.owner_name.to_string(),
+            Value::Constructor(ctor) => format!("<constructor {}>", ctor.name),
+            Value::Function(function) => format!("<function {}>", function.name),
             Value::Closure(_) => "<function>".to_string(),
-            Value::MultiClause(mc) => format!("<function {}>", mc.name),
             Value::Builtin(b) => format!("<builtin {}>", b.name()),
-            Value::Module { name } => format!("<module {}>", name),
-            Value::PartialApp { .. } => "<partial>".to_string(),
-            Value::TraitMethod { trait_name, method } => format!("<{}::{}>", trait_name, method),
-        }
-    }
-}
-
-pub trait DispatchTag {
-    fn dispatch_tag(&self) -> String;
-}
-
-impl DispatchTag for TypeExpr {
-    fn dispatch_tag(&self) -> String {
-        match self {
-            // TODO: the tag is the bare type name. Impls for a local `Shape` and for `Geo.Shape` share it. The overlap
-            // check rejects that pair today because it compares names. Once it compares type IDs, this will
-            // mis-dispatch.
-            TypeExpr::Named(name) => name.name.name.clone(),
-            TypeExpr::Apply { base, .. } => base.name.name.clone(),
-            TypeExpr::Function { .. } => "Fun".into(),
-            TypeExpr::Tuple { elements } => format!("Tuple{}", elements.len()),
-            TypeExpr::List { .. } => "List".into(),
-            TypeExpr::Unit => "()".into(),
-            TypeExpr::Var(_) => String::new(),
-        }
-    }
-}
-
-impl DispatchTag for Value {
-    fn dispatch_tag(&self) -> String {
-        match self {
-            Value::Unit => "()".into(),
-            Value::Bool(_) => "Bool".into(),
-            Value::Int(_) => "Int".into(),
-            Value::Float(_) => "Float".into(),
-            Value::String(_) => "String".into(),
-            Value::Char(_) => "Char".into(),
-            Value::Tuple(elems) => format!("Tuple{}", elems.len()),
-            Value::List(_) => "List".into(),
-            Value::Constructor { type_name, .. } => type_name.clone(),
-            Value::Record { type_name, .. } => type_name.clone(),
-            _ => String::new(),
+            Value::PartialApp { callee: _, args: _ } => "<partial>".to_string(),
+            Value::TraitMethod { trait_id: _, name } => format!("<method {name}>"),
         }
     }
 }
@@ -217,20 +178,18 @@ impl fmt::Display for Value {
                 list.fmt_contents(f)?;
                 write!(f, "]")
             }
-            Value::Record { type_name, fields } => {
-                write!(f, "{} {{ ", type_name)?;
-                let mut first = true;
-                for (name, val) in fields {
-                    if !first {
+            Value::Record { shape, values } => {
+                write!(f, "{} {{ ", shape.type_name)?;
+                for (i, (name, value)) in shape.field_names.iter().zip(values).enumerate() {
+                    if i > 0 {
                         write!(f, ", ")?;
                     }
-                    first = false;
-                    write!(f, "{}: {}", name, val)?;
+                    write!(f, "{}: {}", name, value)?;
                 }
                 write!(f, " }}")
             }
-            Value::Constructor { variant, fields, .. } => {
-                write!(f, "{}", variant)?;
+            Value::Variant { ctor, fields } => {
+                write!(f, "{}", ctor.name)?;
                 if !fields.is_empty() {
                     write!(f, "(")?;
                     for (i, field) in fields.iter().enumerate() {
@@ -243,14 +202,14 @@ impl fmt::Display for Value {
                 }
                 Ok(())
             }
+            Value::Constructor(ctor) => write!(f, "{}", ctor.name),
+            Value::Function(function) => write!(f, "<function {}>", function.name),
             Value::Closure(_) => write!(f, "<function>"),
-            Value::MultiClause(mc) => write!(f, "<function {}>", mc.name),
             Value::Builtin(b) => write!(f, "<builtin {}>", b.name()),
-            Value::Module { name } => write!(f, "<module {}>", name),
-            Value::PartialApp { applied_args, .. } => {
-                write!(f, "<partial ({} args applied)>", applied_args.len())
+            Value::PartialApp { callee: _, args } => {
+                write!(f, "<partial ({} args applied)>", args.len())
             }
-            Value::TraitMethod { trait_name, method } => write!(f, "<{}::{}>", trait_name, method),
+            Value::TraitMethod { trait_id: _, name } => write!(f, "<method {name}>"),
         }
     }
 }
@@ -304,16 +263,4 @@ pub fn vec_to_list(values: Vec<Value>) -> Value {
         list = Rc::new(ListValue::Cons(val, list));
     }
     Value::List(list)
-}
-
-impl fmt::Debug for Closure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<closure>")
-    }
-}
-
-impl fmt::Debug for MultiClauseFn {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<multi-clause fn {}>", self.name)
-    }
 }

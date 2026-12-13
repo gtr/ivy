@@ -1,66 +1,12 @@
-use ivy_syntax::Span;
+use ivy_utils::Span;
 use miette::Diagnostic;
 use thiserror::Error;
 
 pub type EvalResult<T> = Result<T, EvalError>;
 
+/// What a checked program can still fail with, then `IllTyped` for what the checker should have ruled out
 #[derive(Error, Debug, Diagnostic)]
 pub enum EvalError {
-    #[error("Undefined variable: {name}")]
-    #[diagnostic(
-        code(ivy::eval::undefined_variable),
-        help("is `{name}` defined in scope? check imports and spelling")
-    )]
-    UndefinedVariable {
-        name: String,
-        #[label("not found in scope")]
-        span: Span,
-    },
-
-    #[error("Cannot assign to immutable binding: {name}")]
-    #[diagnostic(code(ivy::eval::immutable_assignment))]
-    ImmutableAssignment {
-        name: String,
-        #[label("this binding is immutable")]
-        span: Span,
-    },
-
-    #[error("Type error: expected {expected}, found {found}")]
-    #[diagnostic(code(ivy::eval::type_error))]
-    TypeError {
-        expected: String,
-        found: String,
-        #[label("expected {expected}")]
-        span: Span,
-    },
-
-    #[error("Pattern match failed: no matching clause")]
-    #[diagnostic(
-        code(ivy::eval::match_failed),
-        help("consider adding a wildcard arm `_ => ...` to handle unmatched values")
-    )]
-    MatchFailed {
-        #[label("no pattern matched this value")]
-        span: Span,
-    },
-
-    #[error("Arity mismatch: expected {expected} arguments, got {got}")]
-    #[diagnostic(code(ivy::eval::arity_mismatch))]
-    ArityMismatch {
-        expected: usize,
-        got: usize,
-        #[label("wrong number of arguments")]
-        span: Span,
-    },
-
-    #[error("Not callable: {value_type}")]
-    #[diagnostic(code(ivy::eval::not_callable))]
-    NotCallable {
-        value_type: String,
-        #[label("cannot call this value")]
-        span: Span,
-    },
-
     #[error("Division by zero")]
     #[diagnostic(code(ivy::eval::division_by_zero))]
     DivisionByZero {
@@ -77,54 +23,13 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("Unknown field: {field} on type {type_name}")]
-    #[diagnostic(code(ivy::eval::unknown_field))]
-    UnknownField {
-        type_name: String,
-        field: String,
-        #[label("field not found")]
-        span: Span,
-    },
-
-    #[error("Unknown constructor: {name}")]
-    #[diagnostic(code(ivy::eval::unknown_constructor))]
-    UnknownConstructor {
-        name: String,
-        #[label("constructor not defined")]
-        span: Span,
-    },
-
-    #[error("Module load error: {message}")]
-    #[diagnostic(code(ivy::eval::module_error))]
-    ModuleError {
-        message: String,
-        #[label("error loading module")]
-        span: Span,
-    },
-
-    #[error("Circular import detected: {module}")]
-    #[diagnostic(code(ivy::eval::circular_import), help("import cycle: {}", cycle.join(" -> ")))]
-    CircularImport {
-        module: String,
-        cycle: Vec<String>,
-        #[label("circular dependency")]
-        span: Span,
-    },
-
-    #[error("Private item: {name} is not public in module {module}")]
-    #[diagnostic(code(ivy::eval::private_item))]
-    PrivateItem {
-        name: String,
-        module: String,
-        #[label("not accessible")]
-        span: Span,
-    },
-
-    #[error("Undefined module: {name}")]
-    #[diagnostic(code(ivy::eval::undefined_module))]
-    UndefinedModule {
-        name: String,
-        #[label("module not found")]
+    #[error("Pattern match failed: no matching clause")]
+    #[diagnostic(
+        code(ivy::eval::match_failed),
+        help("consider adding a wildcard arm `_ => ...` to handle unmatched values")
+    )]
+    MatchFailed {
+        #[label("no pattern matched this value")]
         span: Span,
     },
 
@@ -133,6 +38,60 @@ pub enum EvalError {
     ValueError {
         message: String,
         #[label("invalid value")]
+        span: Span,
+    },
+
+    #[error("File error: {message}")]
+    #[diagnostic(code(ivy::eval::file_error))]
+    FileError {
+        message: String,
+        #[label("while reading or writing a file")]
+        span: Span,
+    },
+
+    #[error("error while running module {module}: {inner}")]
+    #[diagnostic(code(ivy::eval::module_run_error))]
+    InModule { module: String, inner: Box<EvalError> },
+
+    #[error("`{name}` isn't available: module `{module}` failed while loading")]
+    #[diagnostic(code(ivy::eval::module_failed))]
+    ModuleFailed {
+        name: String,
+        module: String,
+        #[label("`{module}` stopped before it defined this")]
+        span: Span,
+    },
+
+    // TODO(gtr): the checker should reject assigning to an immutable name. today it is a run error
+    #[error("Cannot assign to immutable binding: {name}")]
+    #[diagnostic(code(ivy::eval::immutable_assignment))]
+    ImmutableAssignment {
+        name: String,
+        #[label("this binding is immutable")]
+        span: Span,
+    },
+
+    /// A top-level name whose `let` failed in an earlier input, or hasn't run yet
+    #[error("Undefined variable: {name}")]
+    #[diagnostic(
+        code(ivy::eval::undefined_variable),
+        help("`{name}` has no value: its `let` failed or hasn't run yet")
+    )]
+    UndefinedVariable {
+        name: String,
+        #[label("has no value yet")]
+        span: Span,
+    },
+
+    #[error("Bug in ivy: expected {expected}, found {found}")]
+    #[diagnostic(
+        code(ivy::eval::ill_typed),
+        help("the checker accepted a program it shouldn't have. this is a bug in ivy, not in your program")
+    )]
+    IllTyped {
+        expected: String,
+        found: String,
+        #[label("expected {expected}")]
         span: Span,
     },
 }
