@@ -1,4 +1,4 @@
-use ivy_syntax::decl::{Decl, FnBody, TypeBody};
+use ivy_syntax::decl::{Decl, FnBody, TraitItem, TypeBody};
 use ivy_syntax::expr::Expr;
 use ivy_syntax::pattern::collect_pattern_idents;
 use ivy_syntax::types::TypeExpr;
@@ -117,11 +117,23 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Vec
                     name_to_node.insert(ident.name.clone(), nid);
                 }
             }
+            // TODO(gtr): nothing depends on an impl here. a let that calls a trait method can run before a let the
+            // method reads, until trait calls resolve to their impls
             Decl::Impl { methods, .. } => {
                 node_decls.push(vec![i]);
                 let mut refs = HashSet::new();
                 for m in methods {
                     fn_body_refs(&m.node.body, &mut refs);
+                }
+                node_refs.push(refs);
+            }
+            Decl::Trait { items, .. } => {
+                node_decls.push(vec![i]);
+                let mut refs = HashSet::new();
+                for item in items {
+                    if let TraitItem::DefaultImpl(default) = item {
+                        fn_body_refs(&default.body, &mut refs);
+                    }
                 }
                 node_refs.push(refs);
             }

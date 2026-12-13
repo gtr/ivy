@@ -1,4 +1,4 @@
-use crate::env::{LocalId, Target, TypeEnv};
+use crate::env::{LocalId, Target};
 use crate::infer::TypeChecker;
 use crate::registry::{CtorId, DefId, ModuleId, TraitId, TypeId, TypeRegistry};
 use crate::subst::Subst;
@@ -8,24 +8,27 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-/// One checked input: a file, a module or a REPL entry; its items in source order
+/// One checked input: a file, a module or a REPL entry; items in run order: dependencies first, otherwise source order
 #[derive(Debug, Clone)]
 pub struct Module {
+    pub id: ModuleId,
     pub items: Vec<Item>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    Fn(FnClause),
+    Fn(Function),
     Let(LetDef),
     Impl(ImplDef),
+    Trait(TraitDef),
 }
 
 #[derive(Debug, Clone)]
-pub struct FnClause {
+pub struct Function {
     pub def: DefId,
-    pub clause: Clause,
-    pub span: Span,
+    pub scheme: Scheme,
+    pub arity: usize,
+    pub clauses: Vec<Clause>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +36,7 @@ pub struct Clause {
     pub params: Vec<Pattern>,
     pub guard: Option<Expr>,
     pub body: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -57,12 +61,19 @@ pub struct ImplDef {
     pub span: Span,
 }
 
+/// A trait's default methods, typed over the trait's own parameter
+#[derive(Debug, Clone)]
+pub struct TraitDef {
+    pub trait_id: TraitId,
+    pub defaults: Vec<Method>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Method {
     pub name: Arc<str>,
     pub ty: Type,
-    pub clause: Clause,
-    pub span: Span,
+    pub arity: usize,
+    pub clauses: Vec<Clause>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,11 +164,17 @@ impl Module {
     pub fn zonk(&mut self, subst: &Subst) {
         for item in &mut self.items {
             match item {
-                Item::Fn(FnClause {
+                Item::Fn(Function {
                     def: _,
-                    clause,
-                    span: _,
-                }) => clause.zonk(subst),
+                    scheme,
+                    arity: _,
+                    clauses,
+                }) => {
+                    *scheme = subst.apply_scheme(scheme);
+                    for clause in clauses {
+                        clause.zonk(subst);
+                    }
+                }
                 Item::Let(LetDef {
                     binder,
                     is_mut: _,
@@ -170,7 +187,7 @@ impl Module {
                     }
                     value.zonk(subst);
                 }
-                Item::Impl(_) => {}
+                Item::Impl(_) | Item::Trait(_) => {}
             }
         }
     }
@@ -178,7 +195,12 @@ impl Module {
 
 impl Clause {
     pub fn zonk(&mut self, subst: &Subst) {
-        let Clause { params, guard, body } = self;
+        let Clause {
+            params,
+            guard,
+            body,
+            span: _,
+        } = self;
         for param in params {
             param.zonk(subst);
         }
@@ -353,34 +375,30 @@ impl<'r> Printer<'r> {
         self.out
     }
 
-    pub fn module(&mut self, module: &Module, env: &TypeEnv) {
-        let schemes: HashMap<DefId, &Scheme> = env
-            .binding_names()
-            .filter_map(|name| env.binding(name))
-            .filter_map(|binding| match binding.target {
-                Target::Def(def) => Some((def, &binding.scheme)),
-                _ => None,
-            })
-            .collect();
+    pub fn module(&mut self, module: &Module) {
         for item in &module.items {
             self.numbering = Numbering::default();
-            self.item(item, &schemes);
+            self.item(item);
             self.out.push('\n');
         }
     }
 
-    fn item(&mut self, item: &Item, schemes: &HashMap<DefId, &Scheme>) {
+    fn item(&mut self, item: &Item) {
         match item {
-            Item::Fn(FnClause { def, clause, span: _ }) => {
+            Item::Fn(Function {
+                def,
+                scheme,
+                arity: _,
+                clauses,
+            }) => {
                 self.out.push_str("fn ");
                 self.definition(*def);
                 self.out.push_str(": ");
-                match schemes.get(def) {
-                    Some(scheme) => self.scheme(scheme),
-                    None => self.out.push('?'),
+                self.scheme(scheme);
+                for clause in clauses {
+                    self.newline(1);
+                    self.clause(clause, 1);
                 }
-                self.newline(1);
-                self.clause(clause, 1);
             }
             Item::Let(LetDef {
                 binder,
@@ -418,25 +436,43 @@ impl<'r> Printer<'r> {
             }) => {
                 _ = write!(self.out, "impl {} for ", self.registry.trait_info(*trait_id).name);
                 self.ty(head);
-                for Method {
-                    name,
-                    ty,
-                    clause,
-                    span: _,
-                } in methods
-                {
-                    self.newline(1);
-                    _ = write!(self.out, "fn {name}: ");
-                    self.ty(ty);
-                    self.newline(2);
-                    self.clause(clause, 2);
-                }
+                self.methods(methods);
+            }
+            Item::Trait(TraitDef { trait_id, defaults }) => {
+                let info = self.registry.trait_info(*trait_id);
+                _ = write!(self.out, "trait {}<", info.name);
+                self.ty(&Type::Var(info.param));
+                self.out.push('>');
+                self.methods(defaults);
+            }
+        }
+    }
+
+    fn methods(&mut self, methods: &[Method]) {
+        for Method {
+            name,
+            ty,
+            arity: _,
+            clauses,
+        } in methods
+        {
+            self.newline(1);
+            _ = write!(self.out, "fn {name}: ");
+            self.ty(ty);
+            for clause in clauses {
+                self.newline(2);
+                self.clause(clause, 2);
             }
         }
     }
 
     fn clause(&mut self, clause: &Clause, indent: usize) {
-        let Clause { params, guard, body } = clause;
+        let Clause {
+            params,
+            guard,
+            body,
+            span: _,
+        } = clause;
         self.params(params);
         if let Some(guard) = guard {
             self.out.push_str(" if ");
@@ -809,10 +845,10 @@ impl<'r> Printer<'r> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExprKind, Item, Module, Printer};
+    use super::{ExprKind, ImplDef, Item, Module, Printer, TraitDef};
     use crate::{check_prelude, check_program_with_env, type_check_module, Target, TypeChecker, TypeEnv};
 
-    fn checked(prelude: &str, modules: &[(&str, &str)], source: &str) -> (TypeChecker, TypeEnv, Module) {
+    fn checked(prelude: &str, modules: &[(&str, &str)], source: &str) -> (TypeChecker, Module) {
         let mut checker = TypeChecker::new();
         let mut env = TypeEnv::with_builtins();
         let mut loader = ivy_parse::ModuleLoader::new(vec![]);
@@ -828,13 +864,13 @@ mod tests {
         }
         let program = ivy_parse::parse(source).expect("parse failed");
         let module = check_program_with_env(&program, &mut checker, &mut env, &mut loader).expect("type check failed");
-        (checker, env, module)
+        (checker, module)
     }
 
     fn printed(prelude: &str, modules: &[(&str, &str)], source: &str) -> Vec<String> {
-        let (checker, env, module) = checked(prelude, modules, source);
+        let (checker, module) = checked(prelude, modules, source);
         let mut printer = Printer::new(&checker);
-        printer.module(&module, &env);
+        printer.module(&module);
         printer.finish().lines().map(String::from).collect()
     }
 
@@ -937,6 +973,53 @@ mod tests {
     }
 
     #[test]
+    fn the_prelude_and_imported_modules_keep_their_ir() {
+        let prelude = "module Prelude;\n\
+                       type Option<a> = None | Some(a);\n\
+                       fn orElse(fallback, None) => fallback;\n\
+                       fn orElse(_, Some(value)) => value;";
+        let geometry = "module Geometry;\n\
+                        pub type Point = { x: Int, y: Int };\n\
+                        pub fn shift(point: Point) => Point { x = double(point.x), y = point.y };\n\
+                        fn double(number: Int) => number * 2;";
+        let (checker, _) = checked(prelude, &[("Geometry", geometry)], "import Geometry;");
+        let mut printer = Printer::new(&checker);
+        for module in &checker.modules {
+            printer.module(module);
+        }
+        similar_asserts::assert_eq!(
+            printer.finish().lines().collect::<Vec<_>>(),
+            [
+                "fn orElse: forall a. a -> Option<a> -> a",
+                "  (fallback#0: a, None) => fallback#0",
+                "  (_, Some(value#1: a)) => value#1",
+                "fn Geometry.double: Int -> Int",
+                "  (number#0: Int) => number#0 * 2",
+                "fn Geometry.shift: Geometry.Point -> Geometry.Point",
+                "  (point#0: Geometry.Point) => Geometry.Point { x = Geometry.double(point#0.x), y = point#0.y }",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_named_like_a_module_alias_hides_it() {
+        let geometry = "module Geometry;\npub fn unit(): Int => 1;";
+        let source = "import Geometry as geometry;\n\
+                      type Holder = { unit: Int };\n\
+                      fn pick(geometry: Holder) => geometry.unit;\n\
+                      fn fallback(holder: Holder) => geometry.unit();";
+        similar_asserts::assert_eq!(
+            printed("", &[("Geometry", geometry)], source),
+            [
+                "fn pick: Holder -> Int",
+                "  (geometry#0: Holder) => geometry#0.unit",
+                "fn fallback: Holder -> Int",
+                "  (holder#0: Holder) => Geometry.unit()",
+            ]
+        );
+    }
+
+    #[test]
     fn every_expression_form() {
         let source = "type Point = { x: Int, y: Int };\n\
                       type Shape = Circle(Int) | Dot;\n\
@@ -1014,10 +1097,93 @@ mod tests {
             [
                 "fn factorial: Int -> Int",
                 "  (0) => 1",
-                "fn factorial: Int -> Int",
                 "  (number#0: Int) if number#0 > 0 => number#0 * factorial(number#0 - 1)",
-                "fn factorial: Int -> Int",
                 "  (_) => 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_clause_has_the_type_of_the_whole_function() {
+        let source = "fn label(value) => \"any\";\nfn label(0) => \"zero\";";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn label: Int -> String",
+                "  (value#0: Int) => \"any\"",
+                "  (0) => \"zero\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn clauses_apart_from_each_other_are_one_function() {
+        let source = "fn step(0) => 0;\n\
+                      let base = double(2);\n\
+                      fn step(number) => number - 1;\n\
+                      fn double(number) => number * 2;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn step: Int -> Int",
+                "  (0) => 0",
+                "  (number#0: Int) => number#0 - 1",
+                "fn double: Int -> Int",
+                "  (number#0: Int) => number#0 * 2",
+                "let base: Int = double(2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_impl_method_with_several_clauses_is_one_method() {
+        let source = "trait Describe<a> { fn describe(value: a): String; }\n\
+                      impl Describe for Bool {\n\
+                        fn describe(True) => \"yes\";\n\
+                        fn describe(False) => \"no\";\n\
+                      }";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "impl Describe for Bool",
+                "  fn describe: Bool -> String",
+                "    (True) => \"yes\"",
+                "    (False) => \"no\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn items_come_after_what_they_use() {
+        let source = "let doubled = double(base);\nfn double(number) => number * 2;\nlet base = 21;";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn double: Int -> Int",
+                "  (number#0: Int) => number#0 * 2",
+                "let base: Int = 21",
+                "let doubled: Int = double(base)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recursive_group_stays_together_in_source_order() {
+        let source = "let answer = isEven(4);\n\
+                      fn isEven(0) => True;\n\
+                      fn isOdd(0) => False;\n\
+                      fn isEven(number) => isOdd(number - 1);\n\
+                      fn isOdd(number) => isEven(number - 1);";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn isEven: Int -> Bool",
+                "  (0) => True",
+                "  (number#0: Int) => isOdd(number#0 - 1)",
+                "fn isOdd: Int -> Bool",
+                "  (0) => False",
+                "  (number#0: Int) => isEven(number#0 - 1)",
+                "let answer: Bool = isEven(4)",
             ]
         );
     }
@@ -1052,6 +1218,76 @@ mod tests {
                 "  fn describe: [a] -> String",
                 "    (values#0: [a]) => \"list\"",
                 "println(Describe.describe([1, 2]))",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_default_method_keeps_the_trait_parameter() {
+        let source = "trait Describe<a> {\n\
+                        fn describe(value: a): String;\n\
+                        fn describeTwice(value: a): String => describe(value) ++ describe(value);\n\
+                      }";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "trait Describe<a>",
+                "  fn describeTwice: a -> String",
+                "    (value#0: a) => Describe.describe(value#0) ++ Describe.describe(value#0)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_default_method_can_call_a_later_function() {
+        let source = "trait Describe<a> { fn describe(value: a): String => fallback(1); }\n\
+                      fn fallback(number: Int): String => \"thing\";";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "fn fallback: Int -> String",
+                "  (number#0: Int) => \"thing\"",
+                "trait Describe<a>",
+                "  fn describe: a -> String",
+                "    (value#0: a) => fallback(1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_default_with_several_clauses_and_a_guard_is_one_method() {
+        let source = "trait Kind<a> {\n\
+                        fn kind(value: a, count: Int): String if count > 1 => \"many\";\n\
+                        fn kind(_, 1) => \"one\";\n\
+                        fn kind(_, _) => \"none\";\n\
+                      }";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "trait Kind<a>",
+                "  fn kind: a -> Int -> String",
+                "    (value#0: a, count#1: Int) if count#1 > 1 => \"many\"",
+                "    (_, 1) => \"one\"",
+                "    (_, _) => \"none\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn defaults_can_call_each_other() {
+        let source = "trait Describe<a> {\n\
+                        fn describe(value: a): String;\n\
+                        fn once(value: a): String => describe(value);\n\
+                        fn twice(value: a): String => once(value) ++ once(value);\n\
+                      }";
+        similar_asserts::assert_eq!(
+            printed("", &[], source),
+            [
+                "trait Describe<a>",
+                "  fn once: a -> String",
+                "    (value#0: a) => Describe.describe(value#0)",
+                "  fn twice: a -> String",
+                "    (value#1: a) => Describe.once(value#1) ++ Describe.once(value#1)",
             ]
         );
     }
@@ -1136,16 +1372,25 @@ mod tests {
                       fn area(Circle(radius)) => double(radius) + Geometry.unit();\n\
                       let grow = fn (size) => size + Geo.unit();\n\
                       println(describe(grow(area(Circle(3)))));";
-        let (checker, _, module) = checked("", &[("Geometry", geometry)], source);
+        let (checker, module) = checked("", &[("Geometry", geometry)], source);
         let mut names = Vec::new();
         for item in module.items {
             let bodies = match item {
-                Item::Fn(function) => vec![function.clause.body],
+                Item::Fn(function) => function.clauses.into_iter().map(|clause| clause.body).collect(),
                 Item::Let(definition) => vec![definition.value],
-                Item::Impl(implementation) => implementation
-                    .methods
+                Item::Impl(ImplDef {
+                    trait_id: _,
+                    head: _,
+                    methods,
+                    span: _,
+                })
+                | Item::Trait(TraitDef {
+                    trait_id: _,
+                    defaults: methods,
+                }) => methods
                     .into_iter()
-                    .map(|method| method.clause.body)
+                    .flat_map(|method| method.clauses)
+                    .map(|clause| clause.body)
                     .collect(),
             };
             for mut body in bodies {

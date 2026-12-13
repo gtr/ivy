@@ -128,6 +128,8 @@ pub struct TypeChecker {
     pub(crate) names: ModuleNames,
     pub(crate) type_names: ModuleNames,
     pub warnings: Vec<TypeWarning>,
+    /// Every module checked so far, the prelude first and each module after the ones it imports
+    pub modules: Vec<ir::Module>,
     next_local: u32,
 }
 
@@ -151,6 +153,7 @@ impl TypeChecker {
             names: ModuleNames::default(),
             type_names: ModuleNames::default(),
             warnings: Vec::new(),
+            modules: Vec::new(),
             next_local: 0,
         };
         checker.register_builtin_traits();
@@ -172,11 +175,12 @@ impl TypeChecker {
             name: "Num".to_string(),
             param: num_param,
             methods: HashMap::new(),
-            default_impls: HashMap::new(),
+            defaults: HashSet::new(),
             span: Span::default(),
         });
         for ty in [Type::Int, Type::Float] {
             self.registry.register_impl(ImplInfo {
+                module: self.module,
                 trait_id: num,
                 head: ty,
                 head_vars: vec![],
@@ -189,10 +193,11 @@ impl TypeChecker {
             name: "Concat".to_string(),
             param: TypeVar(BUILTIN_VAR_OFFSET + 1),
             methods: HashMap::new(),
-            default_impls: HashMap::new(),
+            defaults: HashSet::new(),
             span: Span::default(),
         });
         self.registry.register_impl(ImplInfo {
+            module: self.module,
             trait_id: concat,
             head: Type::String,
             head_vars: vec![],
@@ -201,6 +206,7 @@ impl TypeChecker {
         });
         let elem = TypeVar(BUILTIN_VAR_OFFSET + 2);
         self.registry.register_impl(ImplInfo {
+            module: self.module,
             trait_id: concat,
             head: Type::list(Type::Var(elem)),
             head_vars: vec![elem],
@@ -870,7 +876,11 @@ impl TypeChecker {
         env: &TypeEnv,
         span: Span,
     ) -> TypeResult<(ir::ExprKind, Type)> {
-        if let Expr::Var(ident) = &object.node {
+        let module = match &object.node {
+            Expr::Var(ident) if env.binding(&ident.name).is_none() => Some(ident),
+            _ => None,
+        };
+        if let Some(ident) = module {
             let module_name = &ident.name;
             if let Some(Binding { target, scheme }) = env.get_module_export(module_name, field) {
                 let target = target.clone();
@@ -888,7 +898,7 @@ impl TypeChecker {
                     suggestion.as_deref(),
                 ));
             }
-            if ident.is_type_name() && env.get(module_name).is_none() {
+            if ident.is_type_name() {
                 return Err(Self::unknown_module(ident, env));
             }
         }
@@ -946,6 +956,12 @@ impl TypeChecker {
             },
             ty => Err(TypeError::not_a_record(&ty, span)),
         }
+    }
+
+    pub(crate) fn forget_pending(&mut self, constraints: Vec<(TraitConstraint, Span)>) {
+        self.constraints = constraints;
+        self.assumed_constraints.clear();
+        self.field_obligations.clear();
     }
 
     pub fn resolve_field_obligations(&mut self) -> TypeResult<()> {
@@ -2159,6 +2175,78 @@ mod tests {
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
     }
 
+    /// Check `inputs` one after another, as the REPL does, with the prelude and the module `files` on the search path
+    fn check_inputs_with_modules(
+        folder: &str,
+        files: &[(&str, &str)],
+        inputs: &[&str],
+    ) -> (TypeChecker, Vec<TypeResult<()>>) {
+        use std::{env, fs, process};
+        let dir = env::temp_dir().join(format!("ivy-{folder}-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (file, source) in files {
+            fs::write(dir.join(file), source).unwrap();
+        }
+        let (mut checker, mut env, mut loader) = with_prelude();
+        loader.prepend_search_path(dir.clone());
+        let results = inputs
+            .iter()
+            .map(|input| {
+                let program = ivy_parse::parse(input).expect("parse failed");
+                crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
+            })
+            .collect();
+        fs::remove_dir_all(&dir).unwrap();
+        (checker, results)
+    }
+
+    #[test]
+    fn a_module_is_kept_once_after_the_modules_it_imports() {
+        let files = [
+            (
+                "geometry.ivy",
+                "module Geometry;\npub fn double(number: Int): Int => number * 2;",
+            ),
+            (
+                "shapes.ivy",
+                "module Shapes;\nimport Geometry;\npub fn grow(size: Int): Int => Geometry.double(size);",
+            ),
+        ];
+        let inputs = [
+            "import Shapes;\nlet broken: Int = \"text\";",
+            "import Geometry;\nimport Shapes;\nlet grown = Shapes.grow(2);",
+        ];
+        let (checker, results) = check_inputs_with_modules("kept-modules", &files, &inputs);
+        assert!(matches!(results[..], [Err(_), Ok(())]), "{results:?}");
+        let kept: Vec<_> = checker
+            .modules
+            .iter()
+            .map(|module| checker.registry.module_name(module.id).map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                Some("Prelude".to_string()),
+                Some("Geometry".to_string()),
+                Some("Shapes".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_imported_by_a_rejected_input_keeps_its_impls() {
+        let money = "module Money;\n\
+                     pub type Cents = Cents(Int);\n\
+                     impl Show for Cents { fn show(Cents(amount)) => \"cents\"; }\n\
+                     pub fn cents(amount: Int): Cents => Cents(amount);";
+        let inputs = [
+            "import Money;\nlet broken: Int = \"text\";",
+            "import Money;\nlet shown: String = show(Money.cents(1250));",
+        ];
+        let (_, results) = check_inputs_with_modules("rejected-import", &[("money.ivy", money)], &inputs);
+        assert!(matches!(results[..], [Err(_), Ok(())]), "{results:?}");
+    }
+
     #[test]
     fn every_builtin_has_a_scheme_with_its_arity() {
         let (_, env, _) = with_prelude();
@@ -2172,6 +2260,214 @@ mod tests {
                     builtin.signature()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn clauses_with_different_arities_are_rejected() {
+        let function = "fn combine(first) => fn (second) => first + second;\n\
+                        fn combine(first, second) => first * second;";
+        assert!(matches!(
+            check_program(function),
+            Err(TypeError::ClauseArityMismatch {
+                expected: 1,
+                found: 2,
+                ..
+            })
+        ));
+        let method = "trait Describe<a> { fn describe(value: a): String; }\n\
+                      impl Describe for Int {\n\
+                        fn describe(0) => \"zero\";\n\
+                        fn describe(number, extra) => \"other\";\n\
+                      }";
+        assert!(matches!(
+            check_program(method),
+            Err(TypeError::ClauseArityMismatch {
+                expected: 1,
+                found: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mutually_recursive_functions_are_generalised_together() {
+        let size_first = "fn size([]) => 0;\n\
+                          fn helper(items) => size(items);\n\
+                          fn size([head, ..tail]) => 1 + helper(tail);\n\
+                          let counts = (size([1, 2, 3]), size([\"a\"]));";
+        let helper_first = "fn helper(items) => size(items);\n\
+                            fn size([]) => 0;\n\
+                            fn size([head, ..tail]) => 1 + helper(tail);\n\
+                            let counts = (size([1, 2, 3]), size([\"a\"]));";
+        assert!(check_program(size_first).is_ok());
+        assert!(check_program(helper_first).is_ok());
+    }
+
+    #[test]
+    fn an_impl_needing_a_trait_of_its_head_variable_asks_for_a_where() {
+        let code = "type Box<a> = Full(a) | Empty;\n\
+                    impl Show for Box<a> {\n\
+                      fn show(Full(inner)) => \"Full(\" ++ show(inner) ++ \")\";\n\
+                      fn show(Empty) => \"Empty\";\n\
+                    }";
+        match check_with_prelude(code) {
+            Err(TypeError::ImplNeedsWhere { needed, .. }) => assert_eq!(needed, "Show<a>"),
+            other => panic!("{other:?}"),
+        }
+        let with_where = code.replace("impl Show for Box<a>", "impl Show for Box<a> where Show<a>");
+        assert!(check_with_prelude(&with_where).is_ok());
+    }
+
+    #[test]
+    fn an_impl_that_narrows_its_head_variable_is_rejected() {
+        let code = "type Box<a> = Full(a) | Empty;\n\
+                    impl Show for Box<a> {\n\
+                      fn show(Full(inner)) => show(inner + 1);\n\
+                      fn show(Empty) => \"Empty\";\n\
+                    }";
+        match check_with_prelude(code) {
+            Err(TypeError::MethodNarrows { what, ty, .. }) => {
+                assert_eq!((what.as_str(), ty.as_str()), ("`a`", "`Int`"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_impl_may_use_its_own_trait_at_its_head() {
+        let code = "type Tree<a> = Leaf | Node(Tree<a>, a, Tree<a>);\n\
+                    trait Size<a> { fn size(value: a): Int; }\n\
+                    impl Size for Tree<a> {\n\
+                      fn size(Leaf) => 0;\n\
+                      fn size(Node(left, _, right)) => size(left) + 1 + size(right);\n\
+                    }\n\
+                    let total = size(Node(Leaf, 3, Node(Leaf, 4, Leaf)));";
+        assert!(check_with_prelude(code).is_ok());
+    }
+
+    #[test]
+    fn a_default_with_a_type_error_is_rejected() {
+        let code = "trait Count<a> { fn count(value: a): Int => \"many\"; }";
+        assert!(matches!(check_program(code), Err(TypeError::Mismatch { .. })));
+    }
+
+    #[test]
+    fn a_default_that_narrows_its_parameter_is_rejected() {
+        let code = "trait Count<item> { fn count(value: item): Int => onlyNumbers(value); }\n\
+                    fn onlyNumbers(number: Int): Int => number;";
+        match check_program(code) {
+            Err(TypeError::MethodNarrows { what, ty, .. }) => {
+                assert_eq!((what.as_str(), ty.as_str()), ("`item`", "`Int`"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_default_that_fixes_another_signature_type_is_rejected() {
+        let code = "trait Bump<a> {\n\
+                      fn base(value: a): Int;\n\
+                      fn bump(value: a, amount): Int => amount + 1;\n\
+                    }";
+        match check_program(code) {
+            Err(TypeError::MethodNarrows { what, ty, .. }) => {
+                assert_eq!((what.as_str(), ty.as_str()), ("the type of `amount`", "`Int`"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_default_needing_another_trait_for_its_parameter_is_rejected() {
+        for body in ["show(value)", "show([value])"] {
+            let code = format!("trait Describe<a> {{ fn describe(value: a): String => {body}; }}");
+            assert!(
+                matches!(
+                    check_with_prelude(&code),
+                    Err(TypeError::DefaultNeedsAnotherTrait { .. })
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_calling_its_own_trait_at_another_type_is_rejected() {
+        let code = "trait Describe<a> {\n\
+                      fn describe(value: a): String;\n\
+                      fn withFlag(value: a): String => describe(value) ++ describe(True);\n\
+                    }\n\
+                    impl Describe for Int { fn describe(number) => \"number\"; }";
+        assert!(matches!(check_program(code), Err(TypeError::NoImplFound { .. })));
+    }
+
+    #[test]
+    fn a_default_may_use_an_impl_written_after_it() {
+        let code = "trait Describe<a> {\n\
+                      fn describe(value: a): String;\n\
+                      fn withCount(value: a): String => describe(value) ++ \" x\" ++ describe(3);\n\
+                    }\n\
+                    impl Describe for Int { fn describe(number) => show(number); }\n\
+                    println(withCount(4));";
+        assert!(check_with_prelude(code).is_ok());
+    }
+
+    #[test]
+    fn a_rejected_input_leaves_nothing_for_the_next_one() {
+        let unsolved_constraint = ["show(missing(1));", "1;"];
+        let unsolved_field = ["fn broken(point) => point.x + missing(1);", "1;"];
+        for inputs in [unsolved_constraint, unsolved_field] {
+            let (_, results) = check_inputs_with_modules("rejected-input", &[], &inputs);
+            assert!(matches!(results[..], [Err(_), Ok(())]), "{inputs:?}: {results:?}");
+        }
+        let assumed_impl = [
+            "type Point = { x: Int };",
+            "impl Show for Point { fn show(point) => 5; }",
+            "let text = show(Point { x = 1 });",
+        ];
+        let (_, results) = check_inputs_with_modules("rejected-impl", &[], &assumed_impl);
+        assert!(matches!(results[..], [Ok(()), Err(_), Err(_)]), "{results:?}");
+    }
+
+    #[test]
+    fn a_rejected_impl_can_be_entered_again() {
+        let (mut checker, mut env, mut loader) = with_prelude();
+        let inputs = [
+            "type Point = { x: Int, y: Int };",
+            "impl Show for Point { fn show(point) => point.x; }",
+            "impl Show for Point { fn show(point) => \"point\"; }",
+        ];
+        let results = inputs.map(|input| {
+            let program = ivy_parse::parse(input).expect("parse failed");
+            crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
+        });
+        assert!(matches!(results, [Ok(()), Err(_), Ok(())]), "{results:?}");
+    }
+
+    #[test]
+    fn a_default_may_use_another_trait_at_a_known_type() {
+        let code = "trait Describe<a> { fn describe(value: a): String => show(5); }";
+        assert!(check_with_prelude(code).is_ok());
+    }
+
+    #[test]
+    fn a_default_may_use_an_impl_that_holds_for_its_parameter() {
+        let code = "trait Size<a> { fn size(value: a): Int; }\n\
+                    impl Size for [element] { fn size(items) => 7; }\n\
+                    trait Wrap<a> { fn wrapped(value: a): Int => size([value]); }";
+        assert!(check_program(code).is_ok());
+    }
+
+    #[test]
+    fn a_let_defined_in_terms_of_itself_is_rejected() {
+        let cycles = [
+            "let total = total + 1;",
+            "fn grow(number) => base + number;\nlet base = grow(1);",
+            "fn step(0) => 0;\nlet base = step(0);\nfn step(number) => base + number;",
+        ];
+        for code in cycles {
+            assert!(check_program(code).is_err(), "{code}");
         }
     }
 
@@ -2407,6 +2703,19 @@ mod tests {
         ));
         let cases = [
             ("import Geo;\nlet shape: Geo.Shape = Geo.Dot(1);", Ok(())),
+            (
+                "import Geo;\nimport Geo as geometry;\nlet measured: Int = geometry.size(Geo.Dot(1));",
+                Ok(()),
+            ),
+            (
+                "import Geo as geometry;\nfn sizeOf(geometry: Int) => geometry.size;",
+                Err(("type Int is not a record".to_string(), None)),
+            ),
+            (
+                "import Geo as geometry;\ntype Holder = { size: String };\n\
+                 let geometry = Holder { size = \"big\" };\nlet label: String = geometry.size;",
+                Ok(()),
+            ),
             (
                 "import Geo as Shapes;\nfn area(shape: Shapes.Shape): Int =>\n  \
                  match shape with | Shapes.Dot(side) => side | Shapes.Square(side) => side * side end;",

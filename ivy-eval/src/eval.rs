@@ -838,8 +838,12 @@ impl Interpreter {
         result
     }
 
-    fn run_multi_clause_body(&mut self, multi: &MultiClauseFn, args: &[Value], span: Span) -> EvalResult<Reduction> {
-        let mut recursive = None;
+    fn run_multi_clause_body(
+        &mut self,
+        multi: &Rc<MultiClauseFn>,
+        args: &[Value],
+        span: Span,
+    ) -> EvalResult<Reduction> {
         'clauses: for clause in &multi.clauses {
             if clause.params.len() != args.len() {
                 continue;
@@ -867,9 +871,7 @@ impl Interpreter {
                 }
 
                 if multi.recursion == RecursionMode::SelfBind {
-                    // Built once per call: a guarded clause that falls through would otherwise copy the function again
-                    let value = recursive.get_or_insert_with(|| Value::MultiClause(Rc::new((*multi).clone())));
-                    self.env.define(&multi.name, value.clone(), false);
+                    self.env.define(&multi.name, Value::MultiClause(multi.clone()), false);
                 }
 
                 let result = match &clause.body {

@@ -1,9 +1,8 @@
 //! Type registry for tracking type definitions.
 
 use crate::types::TypeRef;
-use ivy_syntax::decl::FnDecl;
 use ivy_syntax::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,7 +84,7 @@ pub struct TraitInfo {
     pub name: String,
     pub param: crate::TypeVar,
     pub methods: HashMap<String, crate::Scheme>,
-    pub default_impls: HashMap<String, FnDecl>,
+    pub defaults: HashSet<String>,
     pub span: Span,
 }
 
@@ -93,6 +92,7 @@ pub struct TraitInfo {
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
     pub trait_id: TraitId,
+    pub module: ModuleId,
     /// Canonicalized impl head
     pub head: crate::Type,
     /// Free vars introduced by this impl (the `a` in `impl Show for Option<a>`)
@@ -244,6 +244,21 @@ impl TypeRegistry {
 
     pub fn register_impl(&mut self, info: ImplInfo) {
         self.impls[info.trait_id.0 as usize].push(info);
+    }
+
+    pub fn impl_counts(&self) -> Vec<usize> {
+        self.impls.iter().map(Vec::len).collect()
+    }
+
+    pub fn drop_impls_since(&mut self, counts: &[usize], module: ModuleId) {
+        for (id, impls) in self.impls.iter_mut().enumerate() {
+            let earlier = counts.get(id).copied().unwrap_or(0);
+            let mut index = 0;
+            impls.retain(|info| {
+                index += 1;
+                index <= earlier || info.module != module
+            });
+        }
     }
 
     pub fn impls_of(&self, id: TraitId) -> &[ImplInfo] {

@@ -13,5 +13,18 @@ Type :help for commands, :q to quit
 121
 "text"
 factorial :: Int -> Int
+5
 --- stderr
+ivy::types::clause_arity_mismatch
+
+  × the clauses of `combine` take different numbers of parameters
+   ╭─[<repl>:2:4]
+ 1 │ fn combine(first) => fn (second) => first + second;
+   ·    ───┬───
+   ·       ╰── the first clause takes 1
+ 2 │ fn combine(first, second) => first * second;
+   ·    ───┬───
+   ·       ╰── this clause takes 2 parameters
+   ╰────
+
 --- exit 0

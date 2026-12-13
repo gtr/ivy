@@ -357,48 +357,6 @@ pub struct TraitConstraint {
     pub type_args: Vec<Type>,
 }
 
-impl TraitConstraint {
-    pub fn covers(&self, other: &TraitConstraint) -> bool {
-        if self.trait_name != other.trait_name || self.type_args.len() != other.type_args.len() {
-            return false;
-        }
-        let mut bindings: HashMap<TypeVar, Type> = HashMap::new();
-        for (lhs, rhs) in self.type_args.iter().zip(other.type_args.iter()) {
-            if !match_one(lhs, rhs, &mut bindings) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-fn match_one(pattern: &Type, target: &Type, bindings: &mut HashMap<TypeVar, Type>) -> bool {
-    match (pattern, target) {
-        (Type::Int, Type::Int)
-        | (Type::Float, Type::Float)
-        | (Type::Bool, Type::Bool)
-        | (Type::String, Type::String)
-        | (Type::Char, Type::Char)
-        | (Type::Unit, Type::Unit) => true,
-        (Type::Var(v), _) => match bindings.get(v) {
-            Some(prev) => prev == target,
-            None => {
-                bindings.insert(*v, target.clone());
-                true
-            }
-        },
-        (Type::Fun(p1, r1), Type::Fun(p2, r2)) => match_one(p1, p2, bindings) && match_one(r1, r2, bindings),
-        (Type::Tuple(a), Type::Tuple(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| match_one(x, y, bindings))
-        }
-        (Type::List(a), Type::List(b)) => match_one(a, b, bindings),
-        (Type::Named(n1, a1), Type::Named(n2, a2)) => {
-            n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(x, y)| match_one(x, y, bindings))
-        }
-        _ => false,
-    }
-}
-
 impl fmt::Display for TraitConstraint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}<", self.trait_name)?;

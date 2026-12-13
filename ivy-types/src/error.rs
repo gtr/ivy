@@ -121,6 +121,18 @@ pub enum TypeError {
         span: Span,
     },
 
+    #[error("the clauses of `{name}` take different numbers of parameters")]
+    #[diagnostic(code(ivy::types::clause_arity_mismatch))]
+    ClauseArityMismatch {
+        name: String,
+        expected: usize,
+        found: usize,
+        #[label(primary, "this clause takes {found} parameter{}", plural(*found))]
+        span: Span,
+        #[label("the first clause takes {expected}")]
+        first_span: Span,
+    },
+
     #[error("type {ty} is not callable")]
     #[diagnostic(
         code(ivy::types::not_callable),
@@ -371,6 +383,39 @@ pub enum TypeError {
         span: Span,
     },
 
+    #[error("the default `{method}` of `{trait_name}` uses `{needed}`, which `{trait_name}` doesn't require")]
+    #[diagnostic(
+        code(ivy::types::default_needs_another_trait),
+        help("a trait can't require another trait yet; drop this default's body, keep its signature, and write `{method}` in each impl")
+    )]
+    DefaultNeedsAnotherTrait {
+        trait_name: String,
+        method: String,
+        needed: String,
+        #[label("this needs `{needed}`")]
+        span: Span,
+    },
+
+    #[error("{method} needs {what} to be {ty}")]
+    #[diagnostic(code(ivy::types::method_narrows))]
+    MethodNarrows {
+        method: String,
+        what: String,
+        ty: String,
+        #[help]
+        help: String,
+        #[label("in this clause")]
+        span: Span,
+    },
+
+    #[error("this impl needs `{needed}`")]
+    #[diagnostic(code(ivy::types::impl_needs_where), help("add `where {needed}` to the impl"))]
+    ImplNeedsWhere {
+        needed: String,
+        #[label("this needs `{needed}`")]
+        span: Span,
+    },
+
     #[error("conflicting impls of trait `{trait_name}` for `{head1}` and `{head2}`")]
     #[diagnostic(code(ivy::types::overlapping_impls))]
     OverlappingImpls {
@@ -465,6 +510,7 @@ impl TypeError {
             | TypeError::CyclicAlias { span, .. }
             | TypeError::UndefinedConstructor { span, .. }
             | TypeError::ArityMismatch { span, .. }
+            | TypeError::ClauseArityMismatch { span, .. }
             | TypeError::NotCallable { span, .. }
             | TypeError::NotARecord { span, .. }
             | TypeError::UndefinedField { span, .. }
@@ -490,6 +536,9 @@ impl TypeError {
             | TypeError::ModuleIOError { span, .. }
             | TypeError::ModuleParseError { span, .. }
             | TypeError::NoImplFound { span, .. }
+            | TypeError::DefaultNeedsAnotherTrait { span, .. }
+            | TypeError::MethodNarrows { span, .. }
+            | TypeError::ImplNeedsWhere { span, .. }
             | TypeError::OverlappingImpls { span, .. }
             | TypeError::AmbiguousConstraint { span, .. }
             | TypeError::UnknownTrait { span, .. }

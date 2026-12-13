@@ -4,3 +4,6 @@ let five = factorial(5);
 five + 1;
 "text";
 :t factorial
+fn combine(first) => fn (second) => first + second;
+fn combine(first, second) => first * second;
+combine(2)(3);
