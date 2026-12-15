@@ -13,7 +13,9 @@ pub mod types;
 pub mod unify;
 use bindgroups::TypeDecl;
 pub use env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen};
-pub use error::{Cause, Missing, MissingIn, Provider, Rest, TypeError, TypeErrorKind, TypeResult, TypeWarning};
+pub use error::{
+    ArityNote, Cause, Missing, MissingIn, Provider, Rest, TypeError, TypeErrorKind, TypeResult, TypeWarning,
+};
 pub use infer::TypeChecker;
 use infer::{Definition, Expected, ModuleNames};
 use ivy_parse::ModuleLoader;
@@ -171,9 +173,12 @@ fn check_declarations(
         for &i in &group {
             if let Decl::Fn(fn_decl) = &decls[i].node {
                 if bound.insert(&fn_decl.name.name) {
-                    let var = checker.fresh_type();
+                    // A call from a partner in the group is checked before the definition is: knowing how many
+                    // arguments the function takes puts a wrong count on that call
+                    let params = fn_decl.params.iter().map(|_| checker.fresh_type()).collect();
+                    let placeholder = Type::fun(params, checker.fresh_type());
                     let id = checker.value_def(&fn_decl.name.name);
-                    env.insert(fn_decl.name.name.clone(), Target::Def(id), Scheme::mono(var));
+                    env.insert(fn_decl.name.name.clone(), Target::Def(id), Scheme::mono(placeholder));
                 }
             }
         }
@@ -193,7 +198,11 @@ fn check_declarations(
                         _ => None,
                     })
                     .collect();
-                functions.push(check_fn(checker, &clauses, env)?);
+                let signature = decls.iter().find_map(|decl| match &decl.node {
+                    Decl::TypeSig { name, ty, .. } if name.name == fn_decl.name.name => Some(ty.span),
+                    _ => None,
+                });
+                functions.push(check_fn(checker, &clauses, signature, env)?);
             }
         }
         if !functions.is_empty() {
@@ -407,17 +416,13 @@ fn with_import_hint(error: TypeError, loader: &mut ModuleLoader) -> TypeError {
     TypeError::UndefinedVariable { name, span, help }
 }
 
-/// If the error is a Mismatch without an `expected_span`, attach one.
-pub(crate) fn add_expected_span(err: TypeError, expected_span: ivy_syntax::Span) -> TypeError {
-    match err {
-        TypeError::Mismatch {
-            expected,
-            found,
-            span,
-            expected_span: None,
-        } => TypeError::mismatch_at(expected, found, span, expected_span),
-        other => other,
+pub(crate) fn add_expected_span(mut err: TypeError, because: ivy_syntax::Span) -> TypeError {
+    if let TypeError::Mismatch { expected_span, .. } | TypeError::ParameterCountMismatch { expected_span, .. } =
+        &mut err
+    {
+        expected_span.get_or_insert(because);
     }
+    err
 }
 
 /// Type check a single declaration
@@ -486,6 +491,9 @@ fn check_decl(
                     Scheme::poly_with_constraints(ty_vars, attached, final_ty)
                 };
                 let id = checker.value_def(&ident.name);
+                if *is_mut {
+                    checker.mutable_defs.insert(id);
+                }
                 env.insert(ident.name.clone(), Target::Def(id), scheme.clone());
                 ir::LetBinder::Def(id, scheme)
             } else {
@@ -575,13 +583,14 @@ fn check_trait_decl(
                     Some(rt) => checker.type_expr_to_type_scoped(&rt.node, env, Some(&mut scope))?,
                     None => checker.fresh_type(),
                 };
-                for param in fn_decl.params.iter().rev() {
-                    let p_ty = match &param.ty {
+                let mut param_tys = Vec::with_capacity(fn_decl.params.len());
+                for param in &fn_decl.params {
+                    param_tys.push(match &param.ty {
                         Some(ann) => checker.type_expr_to_type_scoped(&ann.node, env, Some(&mut scope))?,
                         None => checker.fresh_type(),
-                    };
-                    method_ty = Type::fun(p_ty, method_ty);
+                    });
                 }
+                method_ty = Type::fun(param_tys, method_ty);
                 let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
                 method_schemes.insert(fn_decl.name.name.clone(), scheme);
             }
@@ -796,16 +805,15 @@ fn check_trait_defaults(
 
         let mut parts: Vec<(&Type, Option<String>)> = Vec::new();
         let mut signature = &expected;
-        for declared in &clauses[0].params {
-            let Type::Fun(param_ty, rest) = signature else {
-                break;
-            };
-            let named = match (param_ty.as_ref(), &declared.pattern.node) {
-                (Type::Var(_), Pattern::Var(ident)) => Some(format!("the type of `{}`", ident.name)),
-                _ => None,
-            };
-            parts.push((param_ty, named));
-            signature = rest;
+        if let Type::Fun(param_tys, result) = &expected {
+            for (param_ty, declared) in param_tys.iter().zip(&clauses[0].params) {
+                let named = match (param_ty, &declared.pattern.node) {
+                    (Type::Var(_), Pattern::Var(ident)) => Some(format!("the type of `{}`", ident.name)),
+                    _ => None,
+                };
+                parts.push((param_ty, named));
+            }
+            signature = result;
         }
         parts.push((
             signature,
@@ -920,6 +928,17 @@ fn check_method(
     checker.assumed_constraints.extend(assumed);
 
     let arity = clause_arity(clauses)?;
+    if let Type::Fun(params, _) = &expected {
+        if params.len() != arity {
+            return Err(TypeError::MethodArityMismatch {
+                trait_name: trait_name.to_string(),
+                method: name.to_string(),
+                expected: params.len(),
+                found: arity,
+                span: clauses[0].name.span,
+            });
+        }
+    }
     let mut checked = Vec::with_capacity(clauses.len());
     for clause in clauses {
         let expected_here = Expected { ty: &expected, because };
@@ -1058,12 +1077,9 @@ fn check_clause(
             Some(ann.span),
         ),
         // The context's reason explains the parameters; the result type comes from elsewhere, such as a trait signature
-        None => (params.rest.clone().unwrap_or_else(|| checker.fresh_type()), None),
+        None => (params.result.clone().unwrap_or_else(|| checker.fresh_type()), None),
     };
-    let mut fn_ty = return_ty.clone();
-    for param_ty in params.types.into_iter().rev() {
-        fn_ty = Type::fun(param_ty, fn_ty);
-    }
+    let fn_ty = Type::fun(params.types, return_ty.clone());
 
     let mut bindings = params.bindings;
     if let Some((name, id)) = own {
@@ -1411,7 +1427,12 @@ fn handle_import_kind(
     Ok(())
 }
 
-fn check_fn(checker: &mut TypeChecker, clauses: &[&FnDecl], env: &TypeEnv) -> TypeResult<ir::Function> {
+fn check_fn(
+    checker: &mut TypeChecker,
+    clauses: &[&FnDecl],
+    signature: Option<Span>,
+    env: &TypeEnv,
+) -> TypeResult<ir::Function> {
     let first = clauses[0];
     let fn_name = &first.name.name;
     let id = checker.value_def(fn_name);
@@ -1423,9 +1444,12 @@ fn check_fn(checker: &mut TypeChecker, clauses: &[&FnDecl], env: &TypeEnv) -> Ty
     };
     let mut checked = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        let (clause_ir, clause_ty) =
-            check_clause(checker, clause, Some(Expected::of(&fn_ty)), Some((fn_name, id)), env)?;
-        unify::unify_with_subst(&clause_ty, &fn_ty, &mut checker.subst, clause.name.span)?;
+        let expected = Expected {
+            ty: &fn_ty,
+            because: signature,
+        };
+        let (clause_ir, clause_ty) = check_clause(checker, clause, Some(expected), Some((fn_name, id)), env)?;
+        checker.unify_expected(expected, &clause_ty, clause.name.span)?;
         checked.push(clause_ir);
     }
     check_clause_coverage(checker, &first.name, &checked)?;
@@ -1504,11 +1528,16 @@ fn define_type(
                 .collect();
             let ctor_ids = checker.registry.define_sum(id, &variant_infos);
             for (variant, ctor_id) in variants.iter().zip(ctor_ids) {
-                let mut ctor_ty = result_ty.clone();
-                for field in variant.fields.iter().rev() {
-                    let field_ty = checker.type_expr_to_type_scoped(&field.node, env, Some(&mut param_scope))?;
-                    ctor_ty = Type::fun(field_ty, ctor_ty);
+                let mut field_tys = Vec::with_capacity(variant.fields.len());
+                for field in &variant.fields {
+                    field_tys.push(checker.type_expr_to_type_scoped(&field.node, env, Some(&mut param_scope))?);
                 }
+                // A constructor without fields is a value, not a function of no arguments
+                let ctor_ty = if field_tys.is_empty() {
+                    result_ty.clone()
+                } else {
+                    Type::fun(field_tys, result_ty.clone())
+                };
                 let scheme = if type_params.is_empty() {
                     Scheme::mono(ctor_ty)
                 } else {

@@ -1,5 +1,5 @@
 use ivy_syntax::decl::{Decl, FnBody, TraitItem, TypeBody};
-use ivy_syntax::expr::Expr;
+use ivy_syntax::expr::{Arg, Expr};
 use ivy_syntax::pattern::collect_pattern_idents;
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{Ident, Spanned};
@@ -43,8 +43,15 @@ fn expr_refs(expr: &Expr, out: &mut HashSet<String>) {
         Expr::Call { callee, args } => {
             expr_refs(&callee.node, out);
             for arg in args {
-                expr_refs(&arg.node, out);
+                match arg {
+                    Arg::Expr(arg) => expr_refs(&arg.node, out),
+                    Arg::Hole(_) => {}
+                }
             }
+        }
+        Expr::Pipe { input, stage } => {
+            expr_refs(&input.node, out);
+            expr_refs(&stage.node, out);
         }
         Expr::Field { object, .. } | Expr::Try { inner: object } => expr_refs(&object.node, out),
         Expr::Index { object, index } => {
@@ -178,8 +185,8 @@ fn type_expr_refs<'a>(ty: &'a TypeExpr, out: &mut HashSet<&'a str>) {
             }
             args.iter().for_each(|arg| type_expr_refs(&arg.node, out));
         }
-        TypeExpr::Function { param, result } => {
-            type_expr_refs(&param.node, out);
+        TypeExpr::Function { params, result } => {
+            params.iter().for_each(|param| type_expr_refs(&param.node, out));
             type_expr_refs(&result.node, out);
         }
         TypeExpr::Tuple { elements } => elements.iter().for_each(|e| type_expr_refs(&e.node, out)),

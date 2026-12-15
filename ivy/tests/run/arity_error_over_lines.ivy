@@ -1,0 +1,8 @@
+fn add(left: Int, right: Int) => left + right;
+
+println(map(
+  add(
+    1
+  ),
+  [1, 2, 3]
+));

@@ -53,6 +53,68 @@ mod parser_tests {
     }
 
     #[test]
+    fn test_pipes_chain_to_the_left_between_comparison_and_concatenation() {
+        let cases = [
+            (
+                "let shown = number |> double |> pad(width);",
+                "Pipe { input: Spanned { node: Pipe { input: Spanned { node: Var(Ident { name: \"number\", span:  \
+                 }), span:  }, stage: Spanned { node: Var(Ident { name: \"double\", span:  }), span:  } }, span:  }, \
+                 stage: Spanned { node: Call { callee: Spanned { node: Var(Ident { name: \"pad\", span:  }), span:  \
+                 }, args: [Expr(Spanned { node: Var(Ident { name: \"width\", span:  }), span:  })] }, span:  } }",
+            ),
+            (
+                "let size = left ++ right |> length;",
+                "Pipe { input: Spanned { node: Binary { left: Spanned { node: Var(Ident { name: \"left\", span:  \
+                 }), span:  }, op: Spanned { node: Concat, span:  }, right: Spanned { node: Var(Ident { name: \
+                 \"right\", span:  }), span:  } }, span:  }, stage: Spanned { node: Var(Ident { name: \"length\", \
+                 span:  }), span:  } }",
+            ),
+            (
+                "let same = count |> double == total;",
+                "Binary { left: Spanned { node: Pipe { input: Spanned { node: Var(Ident { name: \"count\", span:  \
+                 }), span:  }, stage: Spanned { node: Var(Ident { name: \"double\", span:  }), span:  } }, span:  }, \
+                 op: Spanned { node: Eq, span:  }, right: Spanned { node: Var(Ident { name: \"total\", span:  }), \
+                 span:  } }",
+            ),
+        ];
+        for (code, expected) in cases {
+            similar_asserts::assert_eq!(let_value(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_a_lone_underscore_argument_is_a_hole() {
+        let cases = [
+            (
+                "let ends = pick(_, middle, _);",
+                "Call { callee: Spanned { node: Var(Ident { name: \"pick\", span:  }), span:  }, args: [Hole(), \
+                 Expr(Spanned { node: Var(Ident { name: \"middle\", span:  }), span:  }), Hole()] }",
+            ),
+            (
+                "let inner = pick(first, _, last);",
+                "Call { callee: Spanned { node: Var(Ident { name: \"pick\", span:  }), span:  }, args: \
+                 [Expr(Spanned { node: Var(Ident { name: \"first\", span:  }), span:  }), Hole(), Expr(Spanned { \
+                 node: Var(Ident { name: \"last\", span:  }), span:  })] }",
+            ),
+        ];
+        for (code, expected) in cases {
+            similar_asserts::assert_eq!(let_value(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_a_trait_signature_needs_a_type_for_each_parameter() {
+        let code = "trait Show<a> { fn show(value, width: Int): String; }";
+        let value = code.find("value").unwrap();
+        assert!(matches!(
+            parse(code),
+            Err(crate::ParseError::UntypedSignatureParameter { span })
+                if (span.start, span.end) == (value, value + "value".len())
+        ));
+        assert!(parse("trait Show<a> { fn show(value: a, width: Int): String; }").is_ok());
+    }
+
+    #[test]
     fn test_parse_binary_expression() {
         assert!(parse("1 + 2;").is_ok());
         assert!(parse("3 * 4;").is_ok());
@@ -470,6 +532,13 @@ mod parser_tests {
             ("fn f([first, .._]) => first;", hints::LIST_REST.to_string()),
             (r#"fn f("hi {name}") => 1;"#, hints::INTERPOLATED_PATTERN.to_string()),
             ("fn f(x) => return x;", hints::NO_RETURN.to_string()),
+            ("let add: Int -> Int -> Int = plus;", hints::CURRIED_TYPE.to_string()),
+            ("fn nth :: [a] -> Int -> Option<a>;", hints::CURRIED_TYPE.to_string()),
+            ("fn apply :: a -> (a, b) -> b;", hints::CURRIED_TYPE.to_string()),
+            ("let value = _;", hints::HOLE.to_string()),
+            ("let pair = (1, _);", hints::HOLE.to_string()),
+            ("let total = add(_ + 1, 2);", hints::HOLE.to_string()),
+            ("let total = 1 |> _;", hints::HOLE.to_string()),
         ];
         for (code, expected) in cases {
             assert_eq!(help(code), Some(expected), "{code}");

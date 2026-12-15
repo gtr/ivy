@@ -5,7 +5,7 @@ use crate::lexer;
 use crate::token::{Token, TokenKind};
 use ivy_syntax::ast::{Ident, Program, QualifiedName};
 use ivy_syntax::decl::{Constraint, Decl, FnBody, FnDecl, GuardedExpr, RecordField, TraitItem, TypeBody, Variant};
-use ivy_syntax::expr::{Expr, FieldInit, MatchArm, Param};
+use ivy_syntax::expr::{Arg, Expr, FieldInit, MatchArm, Param};
 use ivy_syntax::pattern::{FieldPattern, Pattern};
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::Literal;
@@ -20,7 +20,6 @@ pub fn parse(source: &str) -> ParseResult<Program> {
 /// A surface form the parser rewrites into a core form
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Sugar {
-    Pipe,
     Interpolation,
     LetIn,
     Newtype,
@@ -80,6 +79,7 @@ const FIELD_VALUE: &str = "'=' after a field name";
 
 /// What may follow `..` in a list pattern
 const LIST_REST: &str = "a name or ']' after '..'";
+const FUNCTION_TYPE_END: &str = "the end of the function type";
 
 struct Parser<'a> {
     tokens: &'a [Token],
@@ -153,6 +153,7 @@ impl<'a> Parser<'a> {
                 Some(hints::QUESTION_IN_NAME.to_string())
             }
             _ if expected == LIST_REST => Some(hints::LIST_REST.to_string()),
+            TokenKind::Arrow if expected == FUNCTION_TYPE_END => Some(hints::CURRIED_TYPE.to_string()),
             TokenKind::Colon if expected == FIELD_VALUE => Some(hints::FIELD_VALUE.to_string()),
             TokenKind::Bang if expected == "expression" => Some(hints::NOT.to_string()),
             TokenKind::TypeIdent if expected == "constructor name" => Some(hints::BOOL_CONSTRUCTORS.to_string()),
@@ -160,6 +161,7 @@ impl<'a> Parser<'a> {
             TokenKind::Pipe if expected.ends_with("'if'") => Some(hints::GUARD.to_string()),
             TokenKind::StringStart if expected == "pattern" => Some(hints::INTERPOLATED_PATTERN.to_string()),
             TokenKind::Not if expected == "expression" => Some(hints::NOT_PRECEDENCE.to_string()),
+            TokenKind::Underscore if expected == "expression" => Some(hints::HOLE.to_string()),
             kind if kind.is_keyword() && matches!(expected, "identifier" | "pattern" | "expression") => {
                 Some(hints::keyword_as_name(&current.lexeme))
             }
@@ -572,28 +574,23 @@ impl<'a> Parser<'a> {
         return_ty: Option<Spanned<TypeExpr>>,
         span: Span,
     ) -> ParseResult<Spanned<TypeExpr>> {
-        // TODO(gtr): For now, just return the return type or Unit
-        // In the future, we'd build: param1 -> param2 -> ... -> return
         let result = return_ty.unwrap_or_else(|| Spanned::new(TypeExpr::Unit, span));
-
-        if params.is_empty() {
-            Ok(result)
-        } else {
-            // Build function type from params
-            let mut ty = result;
-            for param in params.iter().rev() {
-                if let Some(param_ty) = &param.ty {
-                    ty = Spanned::new(
-                        TypeExpr::Function {
-                            param: Box::new(param_ty.clone()),
-                            result: Box::new(ty),
-                        },
-                        span,
-                    );
-                }
-            }
-            Ok(ty)
-        }
+        let params = params
+            .iter()
+            .map(|param| {
+                param
+                    .ty
+                    .clone()
+                    .ok_or(ParseError::UntypedSignatureParameter { span: param.span })
+            })
+            .collect::<ParseResult<_>>()?;
+        Ok(Spanned::new(
+            TypeExpr::Function {
+                params,
+                result: Box::new(result),
+            },
+            span,
+        ))
     }
 
     /// Parse impl declaration: impl Trait for Type { ... }
@@ -777,24 +774,55 @@ impl<'a> Parser<'a> {
         self.parse_type_fn()
     }
 
-    /// Parse function type: `A -> B`
+    /// A function type lists its parameters before one `->`: `a -> c`, `(a, b) -> c`, `() -> c`. A parenthesized
+    /// list with no `->` after it is a unit, a grouped type or a tuple
     fn parse_type_fn(&mut self) -> ParseResult<Spanned<TypeExpr>> {
+        let grouped = |mut types: Vec<Spanned<TypeExpr>>, span: Span| match types.len() {
+            0 => Spanned::new(TypeExpr::Unit, span),
+            1 => types.remove(0),
+            _ => Spanned::new(TypeExpr::Tuple { elements: types }, span),
+        };
+
         let start = self.current().span.start;
-        let mut ty = self.parse_type_app()?;
-
-        while self.match_token(TokenKind::Arrow).is_some() {
-            let result = self.parse_type_fn()?;
-            let span = self.span_from(start);
-            ty = Spanned::new(
-                TypeExpr::Function {
-                    param: Box::new(ty),
-                    result: Box::new(result),
-                },
-                span,
-            );
+        let params = if self.check(TokenKind::LParen) {
+            self.parse_type_list()?
+        } else {
+            vec![self.parse_type_app()?]
+        };
+        if self.match_token(TokenKind::Arrow).is_none() {
+            return Ok(grouped(params, self.span_from(start)));
         }
+        let result_start = self.current().span.start;
+        let result = if self.check(TokenKind::LParen) {
+            let types = self.parse_type_list()?;
+            grouped(types, self.span_from(result_start))
+        } else {
+            self.parse_type_app()?
+        };
+        if self.check(TokenKind::Arrow) {
+            return Err(self.unexpected(FUNCTION_TYPE_END));
+        }
+        Ok(Spanned::new(
+            TypeExpr::Function {
+                params,
+                result: Box::new(result),
+            },
+            self.span_from(start),
+        ))
+    }
 
-        Ok(ty)
+    /// `(A, B)`, `(A)` or `()`
+    fn parse_type_list(&mut self) -> ParseResult<Vec<Spanned<TypeExpr>>> {
+        self.expect(TokenKind::LParen)?;
+        let mut types = Vec::new();
+        if !self.check(TokenKind::RParen) {
+            types.push(self.parse_type_expr()?);
+            while self.match_token(TokenKind::Comma).is_some() {
+                types.push(self.parse_type_expr()?);
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(types)
     }
 
     /// Parse type application: `Option<Int>`
@@ -822,36 +850,6 @@ impl<'a> Parser<'a> {
         let start = self.current().span.start;
 
         match self.peek() {
-            // Unit type: ()
-            TokenKind::LParen if self.tokens.get(self.pos + 1).map(|t| t.kind) == Some(TokenKind::RParen) => {
-                self.advance();
-                self.advance();
-                let span = self.span_from(start);
-                Ok(Spanned::new(TypeExpr::Unit, span))
-            }
-
-            // Tuple or grouped type: (A, B) or (A)
-            TokenKind::LParen => {
-                self.advance();
-                let first = self.parse_type_expr()?;
-
-                if self.match_token(TokenKind::Comma).is_some() {
-                    // Tuple type
-                    let mut elements = vec![first];
-                    elements.push(self.parse_type_expr()?);
-                    while self.match_token(TokenKind::Comma).is_some() {
-                        elements.push(self.parse_type_expr()?);
-                    }
-                    self.expect(TokenKind::RParen)?;
-                    let span = self.span_from(start);
-                    Ok(Spanned::new(TypeExpr::Tuple { elements }, span))
-                } else {
-                    // Grouped type
-                    self.expect(TokenKind::RParen)?;
-                    Ok(first)
-                }
-            }
-
             // List type: [A]
             TokenKind::LBracket => {
                 self.advance();
@@ -1071,7 +1069,6 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse pipe expressions: `a |> f` desugars to `f(a)` (reverse application)
     fn parse_pipe_expr(&mut self) -> ParseResult<Spanned<Expr>> {
         let start = self.current().span.start;
         let mut left = self.parse_concat_expr()?;
@@ -1079,11 +1076,10 @@ impl<'a> Parser<'a> {
         while self.match_token(TokenKind::PipeGt).is_some() {
             let right = self.parse_concat_expr()?;
             let span = self.span_from(start);
-            self.sugar.insert((span, Sugar::Pipe));
             left = Spanned::new(
-                Expr::Call {
-                    callee: Box::new(right),
-                    args: vec![left],
+                Expr::Pipe {
+                    input: Box::new(left),
+                    stage: Box::new(right),
                 },
                 span,
             );
@@ -1341,7 +1337,13 @@ impl<'a> Parser<'a> {
                 let mut args = Vec::new();
                 if !self.check(TokenKind::RParen) {
                     loop {
-                        args.push(self.parse_expr()?);
+                        let hole = self.check(TokenKind::Underscore)
+                            && (self.check_ahead(1, TokenKind::Comma) || self.check_ahead(1, TokenKind::RParen));
+                        args.push(if hole {
+                            Arg::Hole(self.advance().span)
+                        } else {
+                            Arg::Expr(self.parse_expr()?)
+                        });
                         if self.match_token(TokenKind::Comma).is_none() {
                             break;
                         }
@@ -1582,7 +1584,7 @@ impl<'a> Parser<'a> {
             parts.push(Spanned::new(
                 Expr::Call {
                     callee: Box::new(Spanned::new(Expr::Var(Ident::new(SHOW_ALIAS, span)), span)),
-                    args: vec![hole],
+                    args: vec![Arg::Expr(hole)],
                 },
                 span,
             ));

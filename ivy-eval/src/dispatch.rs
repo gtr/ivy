@@ -65,7 +65,6 @@ impl DispatchKey {
             | Value::Function(_)
             | Value::Closure(_)
             | Value::Builtin(_)
-            | Value::PartialApp { callee: _, args: _ }
             | Value::TraitMethod { trait_id: _, name: _ } => DispatchKey::Function,
         }
     }

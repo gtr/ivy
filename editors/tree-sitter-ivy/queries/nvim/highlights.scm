@@ -32,6 +32,7 @@
 (field_pattern name: (identifier) @variable.member)
 (parameter pattern: (identifier) @variable.parameter)
 (wildcard) @character.special
+(hole) @character.special
 
 ; Types and constructors
 (type_identifier) @type

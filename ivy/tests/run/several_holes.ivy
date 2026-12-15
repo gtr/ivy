@@ -1,0 +1,3 @@
+fn subtract(left, right) => left - right;
+
+let both = subtract(_, _);

@@ -40,6 +40,10 @@
           "named": true
         },
         {
+          "type": "hole",
+          "named": true
+        },
+        {
           "type": "identifier",
           "named": true
         },
@@ -1699,7 +1703,7 @@
     "type": "function_type",
     "named": true,
     "fields": {
-      "parameter": {
+      "parameters": {
         "multiple": false,
         "required": true,
         "types": [
@@ -1741,10 +1745,6 @@
         "multiple": false,
         "required": true,
         "types": [
-          {
-            "type": "function_type",
-            "named": true
-          },
           {
             "type": "generic_type",
             "named": true
@@ -1961,6 +1961,11 @@
         }
       ]
     }
+  },
+  {
+    "type": "hole",
+    "named": true,
+    "fields": {}
   },
   {
     "type": "identifier",
@@ -6297,6 +6302,11 @@
     }
   },
   {
+    "type": "wildcard",
+    "named": true,
+    "fields": {}
+  },
+  {
     "type": "!",
     "named": false
   },
@@ -6414,6 +6424,10 @@
   },
   {
     "type": "]",
+    "named": false
+  },
+  {
+    "type": "_",
     "named": false
   },
   {
@@ -6549,10 +6563,6 @@
   {
     "type": "where",
     "named": false
-  },
-  {
-    "type": "wildcard",
-    "named": true
   },
   {
     "type": "wildcard_import",

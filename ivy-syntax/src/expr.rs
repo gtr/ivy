@@ -61,10 +61,13 @@ pub enum Expr {
         body: Box<Spanned<Expr>>,
     },
 
-    /// Function call: f(x, y)
-    Call {
-        callee: Box<Spanned<Expr>>,
-        args: Vec<Spanned<Expr>>,
+    /// Function call: f(x, y); with a hole, f(x, _), a function of the missing argument
+    Call { callee: Box<Spanned<Expr>>, args: Vec<Arg> },
+
+    /// Pipe: `input |> stage` calls the stage with the input as its last argument
+    Pipe {
+        input: Box<Spanned<Expr>>,
+        stage: Box<Spanned<Expr>>,
     },
 
     /// Field access: obj.field
@@ -102,6 +105,21 @@ pub enum Expr {
 
     /// Grouped expression: (expr) - for precedence
     Paren { inner: Box<Spanned<Expr>> },
+}
+
+#[derive(Debug, Clone)]
+pub enum Arg {
+    Expr(Spanned<Expr>),
+    Hole(Span),
+}
+
+impl Arg {
+    pub fn span(&self) -> Span {
+        match self {
+            Arg::Expr(expr) => expr.span,
+            Arg::Hole(span) => *span,
+        }
+    }
 }
 
 /// A match arm: | pattern => expr, or | pattern if guard => expr

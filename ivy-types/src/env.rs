@@ -193,10 +193,13 @@ fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>, res
             };
             Type::Var(var)
         }
-        TypeExpr::Function { param, result } => Type::fun(
-            signature_type(param, vars, resolve)?,
-            signature_type(result, vars, resolve)?,
-        ),
+        TypeExpr::Function { params, result } => {
+            let params = params
+                .iter()
+                .map(|param| signature_type(param, vars, resolve))
+                .collect::<Option<_>>()?;
+            Type::fun(params, signature_type(result, vars, resolve)?)
+        }
         TypeExpr::Apply { base, args } => Type::Named(
             resolve(&base.name.name)?,
             args.iter()
@@ -281,7 +284,7 @@ mod tests {
         let env = TypeEnv::new();
         let a = TypeVar(0);
 
-        let ty = Type::fun(Type::Var(a), Type::Var(a));
+        let ty = Type::fun(vec![Type::Var(a)], Type::Var(a));
         let scheme = env.generalize(&ty);
 
         assert_eq!(scheme.vars.len(), 1);
@@ -296,7 +299,7 @@ mod tests {
         let mut env = TypeEnv::new();
         env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Var(a)));
 
-        let ty = Type::fun(Type::Var(a), Type::Var(b));
+        let ty = Type::fun(vec![Type::Var(a)], Type::Var(b));
         let scheme = env.generalize(&ty);
 
         assert_eq!(scheme.vars.len(), 1);
@@ -322,7 +325,7 @@ mod tests {
         let mut gen = TypeVarGen::new();
         let a = TypeVar(100);
 
-        let scheme = Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::Var(a)));
+        let scheme = Scheme::poly(vec![a], Type::fun(vec![Type::Var(a)], Type::Var(a)));
 
         let (t1, _) = gen.instantiate(&scheme);
         let (t2, _) = gen.instantiate(&scheme);
@@ -331,8 +334,8 @@ mod tests {
 
         match (&t1, &t2) {
             (Type::Fun(a1, r1), Type::Fun(a2, r2)) => {
-                assert_eq!(a1, r1); // a -> a
-                assert_eq!(a2, r2); // b -> b
+                assert_eq!(a1[..], [(**r1).clone()]); // a -> a
+                assert_eq!(a2[..], [(**r2).clone()]); // b -> b
             }
             _ => panic!("Expected function types"),
         }

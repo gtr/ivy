@@ -1,0 +1,6 @@
+trait Pair<a> { fn pair(left: a, right: a): Int; }
+
+impl Pair for Option<b> {
+  fn pair(Some(left)) => 1;
+  fn pair(None) => 2;
+}

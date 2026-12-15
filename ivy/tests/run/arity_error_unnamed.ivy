@@ -1,0 +1,3 @@
+fn add(left: Int, right: Int) => left + right;
+
+println((add)(1));

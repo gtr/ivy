@@ -1,0 +1,3 @@
+fn subtract(left, right) => left - right;
+
+println(10 |> subtract(3, 2));

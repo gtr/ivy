@@ -1559,7 +1559,7 @@
       "members": [
         {
           "type": "FIELD",
-          "name": "parameter",
+          "name": "parameters",
           "content": {
             "type": "SYMBOL",
             "name": "_type_app"
@@ -1574,7 +1574,7 @@
           "name": "result",
           "content": {
             "type": "SYMBOL",
-            "name": "_type"
+            "name": "_type_app"
           }
         }
       ]
@@ -2770,8 +2770,17 @@
               "type": "SEQ",
               "members": [
                 {
-                  "type": "SYMBOL",
-                  "name": "_expression"
+                  "type": "CHOICE",
+                  "members": [
+                    {
+                      "type": "SYMBOL",
+                      "name": "_expression"
+                    },
+                    {
+                      "type": "SYMBOL",
+                      "name": "hole"
+                    }
+                  ]
                 },
                 {
                   "type": "REPEAT",
@@ -2783,8 +2792,17 @@
                         "value": ","
                       },
                       {
-                        "type": "SYMBOL",
-                        "name": "_expression"
+                        "type": "CHOICE",
+                        "members": [
+                          {
+                            "type": "SYMBOL",
+                            "name": "_expression"
+                          },
+                          {
+                            "type": "SYMBOL",
+                            "name": "hole"
+                          }
+                        ]
                       }
                     ]
                   }
@@ -2801,6 +2819,10 @@
           "value": ")"
         }
       ]
+    },
+    "hole": {
+      "type": "STRING",
+      "value": "_"
     },
     "field_expression": {
       "type": "SEQ",

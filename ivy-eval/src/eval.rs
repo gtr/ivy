@@ -274,6 +274,12 @@ impl<'r> Evaluator<'r> {
 
             ExprKind::Unary { op: _, operand: _ }
             | ExprKind::Call { callee: _, args: _ }
+            | ExprKind::Pipe {
+                input: _,
+                callee: _,
+                args: _,
+                position: _,
+            }
             | ExprKind::Lambda(_)
             | ExprKind::If {
                 condition: _,
@@ -345,6 +351,28 @@ impl<'r> Evaluator<'r> {
                 let callee = self.eval(callee)?;
                 let args = self.eval_all(args)?;
                 return Ok(Reduction::TailCall { callee, args, span });
+            }
+
+            ExprKind::Pipe {
+                input,
+                callee,
+                args,
+                position,
+            } => {
+                let input = self.eval(input)?;
+                // a failure in the call points at the stage, not at the input before it
+                let span = Span::new(callee.span.start, span.end);
+                let callee = self.eval(callee)?;
+                let mut values = Vec::with_capacity(args.len() + 1);
+                for arg in args {
+                    values.push(self.eval(arg)?);
+                }
+                values.insert(*position, input);
+                return Ok(Reduction::TailCall {
+                    callee,
+                    args: values,
+                    span,
+                });
             }
 
             ExprKind::Lit(lit) => literal_to_value(lit),
@@ -562,25 +590,12 @@ impl<'r> Evaluator<'r> {
         };
         let mut site = self.origin;
         loop {
-            if let Value::PartialApp {
-                callee: inner,
-                args: mut earlier_args,
-            } = callee
-            {
-                earlier_args.extend(args);
-                callee = *inner;
-                args = earlier_args;
-                continue;
-            }
-
             if let Value::TraitMethod { trait_id, name } = &callee {
-                let Some(receiver) = args.first() else {
-                    return Ok(Value::PartialApp {
-                        callee: Box::new(callee),
-                        args,
-                    });
-                };
-                match self.interpreter.traits.lookup_method(*trait_id, name, receiver) {
+                let traits = &self.interpreter.traits;
+                match args
+                    .first()
+                    .and_then(|receiver| traits.lookup_method(*trait_id, name, receiver))
+                {
                     Some(method) => callee = method,
                     None => {
                         let caller = self.enter(site);
@@ -606,7 +621,6 @@ impl<'r> Evaluator<'r> {
                 | Value::List(_)
                 | Value::Record { shape: _, values: _ }
                 | Value::Variant { ctor: _, fields: _ }
-                | Value::PartialApp { callee: _, args: _ }
                 | Value::TraitMethod { trait_id: _, name: _ } => {
                     let caller = self.enter(site);
                     let mut not_a_function = Err(EvalError::IllTyped {
@@ -618,49 +632,38 @@ impl<'r> Evaluator<'r> {
                     return not_a_function;
                 }
             };
-            if args.len() < arity {
-                return Ok(Value::PartialApp {
-                    callee: Box::new(callee),
-                    args,
-                });
-            }
-
-            let extra_args = (args.len() > arity).then(|| args.split_off(arity));
             let tail_site = match callable {
                 Callable::Closure(closure) => closure.origin,
                 Callable::Function(function) => function.origin,
                 Callable::Builtin(_) | Callable::Constructor(_) => site,
             };
             let caller = self.enter(site);
-            // Spelled out: `and_then` with `ok_or` here costs about 2% of the depth a recursion can reach
+            if args.len() != arity {
+                let mut wrong_count = Err(EvalError::IllTyped {
+                    expected: format!("{arity} argument{}", if arity == 1 { "" } else { "s" }),
+                    found: args.len().to_string(),
+                    span,
+                });
+                self.leave(caller, entry, &mut wrong_count);
+                return wrong_count;
+            }
+            // spelled out, like the match on `result` below: `and_then` with `ok_or` here, or `?` there, costs about 2%
+            // of the depth a recursion can reach. maybe we'll make this better later.
             let mut result = match self.call(callable, args, span) {
                 Ok(Some(reduction)) => Ok(reduction),
                 Ok(None) => Err(EvalError::MatchFailed { span }),
                 Err(error) => Err(error),
             };
             self.leave(caller, entry, &mut result);
-            let reduction = result?;
-            if let Some(extra_args) = extra_args {
-                callee = match reduction {
-                    Reduction::Value(value) => value,
-                    Reduction::TailCall { callee, args, span } => {
-                        let caller = self.enter(tail_site);
-                        let mut result = self.apply(callee, args, span);
-                        self.leave(caller, entry, &mut result);
-                        result?
-                    }
-                };
-                args = extra_args;
-                continue;
-            }
 
-            match reduction {
-                Reduction::Value(value) => return Ok(value),
-                Reduction::TailCall {
+            match result {
+                Err(error) => return Err(error),
+                Ok(Reduction::Value(value)) => return Ok(value),
+                Ok(Reduction::TailCall {
                     callee: next,
                     args: next_args,
                     span: next_span,
-                } => {
+                }) => {
                     callee = next;
                     args = next_args;
                     span = next_span;

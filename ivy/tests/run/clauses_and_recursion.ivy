@@ -19,5 +19,5 @@ println(factorial(10));
 println(countdown(5, []));
 println(map(classify, [-2, 0, 7]));
 println(isEven(10001));
-println(addTen(10)(5));
+println(addTen(10, _)(5));
 println(countdown(100000, []) |> length);

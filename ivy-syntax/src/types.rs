@@ -10,9 +10,9 @@ pub enum TypeExpr {
     /// Type variable: a, b, T
     Var(Ident),
 
-    /// Function type: Int -> String
+    /// Function type: Int -> String, (Int, Int) -> Int, () -> Int
     Function {
-        param: Box<Spanned<TypeExpr>>,
+        params: Vec<Spanned<TypeExpr>>,
         result: Box<Spanned<TypeExpr>>,
     },
 

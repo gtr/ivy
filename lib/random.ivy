@@ -32,7 +32,7 @@ fn listLength(xs: [a]): Int => match xs with
     | [_, ..rest] => 1 + listLength(rest)
 end;
 
-fn nth :: [a] -> Int -> Option<a>;
+fn nth :: ([a], Int) -> Option<a>;
 fn nth(xs: [a], n: Int): Option<a> => match xs with
     | [x, ..rest] => if n == 0 then Some(x) else nth(rest, n - 1)
     | [] => None

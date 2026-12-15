@@ -136,6 +136,13 @@ pub enum ExprKind {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// `input |> callee(args, _)`: the input runs first and is the call's argument at `position` among `args`
+    Pipe {
+        input: Box<Expr>,
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        position: usize,
+    },
     Lambda(Rc<Lambda>),
     If {
         condition: Box<Expr>,
@@ -278,6 +285,15 @@ impl Expr {
             ExprKind::Binary { op: _, left, right } => children.extend([&mut **left, &mut **right]),
             ExprKind::Call { callee, args } => {
                 children.push(callee);
+                children.extend(args);
+            }
+            ExprKind::Pipe {
+                input,
+                callee,
+                args,
+                position: _,
+            } => {
+                children.extend([&mut **input, &mut **callee]);
                 children.extend(args);
             }
             ExprKind::Lambda(lambda) => {
@@ -594,6 +610,33 @@ impl<'r> Printer<'r> {
                 self.exprs(args, indent);
                 self.out.push(')');
             }
+            ExprKind::Pipe {
+                input,
+                callee,
+                args,
+                position,
+            } => {
+                match &input.kind {
+                    ExprKind::Pipe {
+                        input: _,
+                        callee: _,
+                        args: _,
+                        position: _,
+                    } => self.expr(input, indent),
+                    _ => self.atom(input, indent),
+                }
+                self.out.push_str(" |> ");
+                self.atom(callee, indent);
+                let (before, after) = args.split_at(*position);
+                self.out.push('(');
+                self.exprs(before, indent);
+                self.out.push_str(if before.is_empty() { "_" } else { ", _" });
+                if !after.is_empty() {
+                    self.out.push_str(", ");
+                }
+                self.exprs(after, indent);
+                self.out.push(')');
+            }
             ExprKind::Lambda(lambda) => {
                 let Lambda { params, body } = &**lambda;
                 self.out.push_str("fn ");
@@ -719,6 +762,12 @@ impl<'r> Printer<'r> {
                 op: _,
                 left: _,
                 right: _,
+            }
+            | ExprKind::Pipe {
+                input: _,
+                callee: _,
+                args: _,
+                position: _,
             }
             | ExprKind::Lambda(_)
             | ExprKind::If {
@@ -974,7 +1023,7 @@ mod tests {
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
-                "fn describe: forall a b c d. (a, b) -> [c] -> d -> Int -> Float -> b",
+                "fn describe: forall a b c d. ((a, b), [c], d, Int, Float) -> b",
                 "  ((count#0: a, label#1: b), [first#2: c, second#3: c], _, 0, 1.0) => label#1",
                 "  ((_, label#4: b), _, _, _, _) => label#4",
             ]
@@ -1028,7 +1077,7 @@ mod tests {
         similar_asserts::assert_eq!(
             printed("", &[("Geometry", geometry)], source),
             [
-                "fn compare: Geometry.Shape -> Shape -> Int",
+                "fn compare: (Geometry.Shape, Shape) -> Int",
                 "  (Geometry.Circle(radius#0: Int), Circle(size#1: Int)) => (radius#0 + size#1) + Geometry.unit()",
                 "  (_, _) => 0",
                 "fn origin: Geometry.Point -> Geometry.Point",
@@ -1076,7 +1125,7 @@ mod tests {
         similar_asserts::assert_eq!(
             printer.finish().lines().collect::<Vec<_>>(),
             [
-                "fn orElse: forall a. a -> Option<a> -> a",
+                "fn orElse: forall a. (a, Option<a>) -> a",
                 "  (fallback#0: a, None) => fallback#0",
                 "  (_, Some(value#1: a)) => value#1",
                 "fn Geometry.double: Int -> Int",
@@ -1126,7 +1175,7 @@ mod tests {
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
-                "fn shapes: Point -> Bool -> (Int, String, Float)",
+                "fn shapes: (Point, Bool) -> (Int, String, Float)",
                 "  (point#0: Point, flag#1: Bool) => do {",
                 "    let mut count#2: Int = 0;",
                 "    count#2 = count#2 + 1;",
@@ -1160,7 +1209,7 @@ mod tests {
         similar_asserts::assert_eq!(
             printed("", &[], source),
             [
-                "fn grouping: Bool -> [Int] -> [Int] -> ([Int], String, Char)",
+                "fn grouping: (Bool, [Int], [Int]) -> ([Int], String, Char)",
                 "  (flag#0: Bool, numbers#1: [Int], others#2: [Int]) => do {",
                 "    let grouped#3: Int = (if flag#0 then 1 else 2) + 3;",
                 "    let ungrouped#4: Int = if flag#0 then 1 else 2 + 3;",
@@ -1185,6 +1234,70 @@ mod tests {
                 "  (0) => 1",
                 "  (number#0: Int) if number#0 > 0 => number#0 * factorial(number#0 - 1)",
                 "  (_) => 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pipe_is_a_call_with_its_input_as_the_last_argument() {
+        let source = "fn subtract(left, right) => left - right;\n\
+                      fn negate(number) => 0 - number;\n\
+                      fn named(number) => number |> negate;\n\
+                      fn chained(number, amount) => number + 1 |> subtract(amount * 2) |> subtract(1);\n\
+                      fn lambdaStage(number) => number |> (fn (value) => value + 1);\n\
+                      fn indexedStage(pair: (Int -> Int, Int)) => pair[1] |> pair[0];";
+        similar_asserts::assert_eq!(
+            printed("", &[], source)[4..],
+            [
+                "fn named: Int -> Int",
+                "  (number#0: Int) => number#0 |> negate(_)",
+                "fn chained: (Int, Int) -> Int",
+                "  (number#0: Int, amount#1: Int) => (number#0 + 1) |> subtract(amount#1 * 2, _) |> subtract(1, _)",
+                "fn lambdaStage: Int -> Int",
+                "  (number#0: Int) => number#0 |> (fn (value#1: Int) => value#1 + 1)(_)",
+                "fn indexedStage: ((Int -> Int, Int)) -> Int",
+                "  (pair#0: (Int -> Int, Int)) => pair#0[1] |> pair#0[0](_)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_with_a_hole_is_a_lambda_over_what_ran_once() {
+        let source = "type Scale = { apply: (Int, Int) -> Int };\n\
+                      fn subtract(left, right) => left - right;\n\
+                      let mut rate = 2;\n\
+                      fn named(amount) => subtract(amount, _);\n\
+                      fn computed(scale: Scale, amount) => scale.apply(_, amount + rate);\n\
+                      fn mutableName() => subtract(_, rate);\n\
+                      fn pipedIntoHole(amount) => amount + 1 |> subtract(_, 2) |> (subtract(1, _));\n\
+                      fn four(first: Int, second: Int, third: Int, fourth: Int) => first;\n\
+                      fn localBeforeBound(amount) => four(amount, amount + 1, amount, _);";
+        similar_asserts::assert_eq!(
+            printed("", &[], source)[3..],
+            [
+                "fn named: forall a. Num<a> => a -> (a -> a)",
+                "  (amount#0: a) => fn (hole#1: a) => subtract(amount#0, hole#1)",
+                "fn computed: (Scale, Int) -> (Int -> Int)",
+                "  (scale#0: Scale, amount#1: Int) => do {",
+                "    let callee#2: (Int, Int) -> Int = scale#0.apply;",
+                "    let argument#3: Int = amount#1 + rate;",
+                "    fn (hole#4: Int) => callee#2(hole#4, argument#3)",
+                "  }",
+                "fn mutableName: () -> (Int -> Int)",
+                "  () => do {",
+                "    let argument#0: Int = rate;",
+                "    fn (hole#1: Int) => subtract(hole#1, argument#0)",
+                "  }",
+                "fn pipedIntoHole: Int -> Int",
+                "  (amount#0: Int) => (amount#0 + 1) |> subtract(_, 2) |> (fn (hole#1: Int) => subtract(1, hole#1))(_)",
+                "fn four: (Int, Int, Int, Int) -> Int",
+                "  (first#0: Int, second#1: Int, third#2: Int, fourth#3: Int) => first#0",
+                "fn localBeforeBound: Int -> (Int -> Int)",
+                "  (amount#0: Int) => do {",
+                "    let argument#1: Int = amount#0;",
+                "    let argument#2: Int = amount#0 + 1;",
+                "    fn (hole#3: Int) => four(argument#1, argument#2, amount#0, hole#3)",
+                "  }",
             ]
         );
     }
@@ -1282,7 +1395,7 @@ mod tests {
             [
                 "fn double: forall a. Num<a> => a -> a",
                 "  (number#0: a) => number#0 + number#0",
-                "fn pair: forall a b. a -> b -> (a, b)",
+                "fn pair: forall a b. (a, b) -> (a, b)",
                 "  (first#0: a, second#1: b) => (first#0, second#1)",
             ]
         );
@@ -1351,7 +1464,7 @@ mod tests {
             printed("", &[], source),
             [
                 "trait Kind<a>",
-                "  fn kind: a -> Int -> String",
+                "  fn kind: (a, Int) -> String",
                 "    (value#0: a, count#1: Int) if count#1 > 1 => \"many\"",
                 "    (_, 1) => \"one\"",
                 "    (_, _) => \"none\"",
@@ -1406,7 +1519,7 @@ mod tests {
             [
                 "let (first#0: Int, second#1: String) = (1, \"one\")",
                 "let mut total: Int = 0",
-                "let addPair: forall a. Num<a> => (a, a) -> a = fn ((left#0: a, right#1: a)) => left#0 + right#1",
+                "let addPair: forall a. Num<a> => ((a, a)) -> a = fn ((left#0: a, right#1: a)) => left#0 + right#1",
                 "let more: Int = first + total",
             ]
         );

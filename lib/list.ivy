@@ -49,7 +49,7 @@ fn findIndexHelper(pred: a -> Bool, [x, ..xs], i: Int): Option<Int> =>
 pub fn findIndex(pred: a -> Bool, xs: [a]): Option<Int> => findIndexHelper(pred, xs, 0);
 
 -- Check if an element exists in the list (requires equality check via predicate)
-pub fn elem(x: a, xs: [a], eq: a -> a -> Bool): Bool => match xs with
+pub fn elem(x: a, xs: [a], eq: (a, a) -> Bool): Bool => match xs with
     | [] => False
     | [y, ..ys] => if eq(x, y) then True else elem(x, ys, eq)
 end;
@@ -64,9 +64,9 @@ pub fn zip(_: [a], []): [(a, b)] => [];
 pub fn zip([x, ..xs], [y, ..ys]): [(a, b)] => [(x, y), ..zip(xs, ys)];
 
 -- Zip with a combining function
-pub fn zipWith(f: a -> b -> c, [], _: [b]): [c] => [];
-pub fn zipWith(f: a -> b -> c, _: [a], []): [c] => [];
-pub fn zipWith(f: a -> b -> c, [x, ..xs], [y, ..ys]): [c] => [f(x, y), ..zipWith(f, xs, ys)];
+pub fn zipWith(f: (a, b) -> c, [], _: [b]): [c] => [];
+pub fn zipWith(f: (a, b) -> c, _: [a], []): [c] => [];
+pub fn zipWith(f: (a, b) -> c, [x, ..xs], [y, ..ys]): [c] => [f(x, y), ..zipWith(f, xs, ys)];
 
 -- Unzip a list of pairs into two lists
 pub fn unzip([]): ([a], [b]) => ([], []);
@@ -188,7 +188,7 @@ end;
 -- =============================================================================
 
 -- Remove consecutive duplicates (requires equality predicate)
-pub fn dedup(xs: [a], eq: a -> a -> Bool): [a] => match xs with
+pub fn dedup(xs: [a], eq: (a, a) -> Bool): [a] => match xs with
     | [] => []
     | [x] => [x]
     | [x, ..rest] => match rest with

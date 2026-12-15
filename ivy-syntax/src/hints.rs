@@ -11,6 +11,15 @@ pub const GUARD: &str = "a guard is written with `if`, one per clause: `fn sign(
 pub const INTERPOLATED_PATTERN: &str =
     "an interpolated string can't be a pattern. bind a name instead and compare it in a guard";
 pub const QUESTION_IN_NAME: &str = "names can't contain `?`; a predicate starts with `is`: `isEmpty(list)`";
+pub const HOLE: &str =
+    "`_` is a hole: it stands for one whole argument of a call, as in `add(1, _)`. anywhere else, write a lambda";
+pub const CURRIED_TYPE: &str = "a function type lists its parameters before one `->`: `(a, b) -> c`. a function that \
+                                returns a function takes parentheses: `a -> (b -> c)`";
+pub const UNCALLED: &str = "a function of no arguments is a value until it is called: write `()` after it";
+pub const FUNCTION_RESULT: &str = "a function takes all its arguments at once: `(a, b) -> c` takes two, and \
+                                   `a -> (b -> c)` takes one and returns a function";
+pub const NO_PARAMETERS: &str =
+    "`() -> c` takes no arguments: it is written `fn () => ...` and called with `()`. a function of a unit value is `(()) -> c`";
 pub const NO_RETURN: &str = "ivy has no `return`; a function's value is its body";
 
 pub fn unexpected_char(ch: char) -> Option<&'static str> {

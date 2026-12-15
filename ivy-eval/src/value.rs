@@ -55,9 +55,6 @@ pub enum Value {
     /// Builtin function
     Builtin(Builtin),
 
-    /// Partial application: a function with some arguments already applied
-    PartialApp { callee: Box<Value>, args: Vec<Value> },
-
     /// Trait method (`show` from `trait Show<a>`), dispatched on the first argument's runtime type
     TraitMethod { trait_id: TraitId, name: Arc<str> },
 }
@@ -151,7 +148,6 @@ impl Value {
             Value::Function(function) => format!("<function {}>", function.name),
             Value::Closure(_) => "<function>".to_string(),
             Value::Builtin(b) => format!("<builtin {}>", b.name()),
-            Value::PartialApp { callee: _, args: _ } => "<partial>".to_string(),
             Value::TraitMethod { trait_id: _, name } => format!("<method {name}>"),
         }
     }
@@ -210,9 +206,6 @@ impl fmt::Display for Value {
             Value::Function(function) => write!(f, "<function {}>", function.name),
             Value::Closure(_) => write!(f, "<function>"),
             Value::Builtin(b) => write!(f, "<builtin {}>", b.name()),
-            Value::PartialApp { callee: _, args } => {
-                write!(f, "<partial ({} args applied)>", args.len())
-            }
             Value::TraitMethod { trait_id: _, name } => write!(f, "<method {name}>"),
         }
     }

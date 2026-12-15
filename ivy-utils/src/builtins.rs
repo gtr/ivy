@@ -44,7 +44,7 @@ builtins! {
     Show [ SHOW_METHOD, SHOW_ALIAS ] arity 1: "a -> String";
     Panic [ "panic" ] arity 1: "String -> a";
     Todo [ "todo" ] arity 1: "String -> a";
-    ReadLine [ "__readLine" ] arity 0: "String";
+    ReadLine [ "__readLine" ] arity 0: "() -> String";
     ReadInt [ "__readInt" ] arity 1: "String -> Int";
 
     IntToString [ "__intToString" ] arity 1: "Int -> String";
@@ -57,15 +57,15 @@ builtins! {
     TryStringToInt [ "__tryStringToInt" ] arity 1: "String -> Option<Int>";
     TryStringToFloat [ "__tryStringToFloat" ] arity 1: "String -> Option<Float>";
 
-    IntEq [ "__intEq" ] arity 2: "Int -> Int -> Bool";
-    FloatEq [ "__floatEq" ] arity 2: "Float -> Float -> Bool";
-    StrEq [ "__strEq" ] arity 2: "String -> String -> Bool";
-    IntCompare [ "__intCompare" ] arity 2: "Int -> Int -> Ordering";
-    FloatCompare [ "__floatCompare" ] arity 2: "Float -> Float -> Ordering";
-    StrCompare [ "__strCompare" ] arity 2: "String -> String -> Ordering";
+    IntEq [ "__intEq" ] arity 2: "(Int, Int) -> Bool";
+    FloatEq [ "__floatEq" ] arity 2: "(Float, Float) -> Bool";
+    StrEq [ "__strEq" ] arity 2: "(String, String) -> Bool";
+    IntCompare [ "__intCompare" ] arity 2: "(Int, Int) -> Ordering";
+    FloatCompare [ "__floatCompare" ] arity 2: "(Float, Float) -> Ordering";
+    StrCompare [ "__strCompare" ] arity 2: "(String, String) -> Ordering";
 
     Abs [ "__abs" ] arity 1: "Int -> Int";
-    Pow [ "__pow" ] arity 2: "Float -> Float -> Float";
+    Pow [ "__pow" ] arity 2: "(Float, Float) -> Float";
     Sqrt [ "__sqrt" ] arity 1: "Float -> Float";
     Sin [ "__sin" ] arity 1: "Float -> Float";
     Cos [ "__cos" ] arity 1: "Float -> Float";
@@ -73,18 +73,18 @@ builtins! {
     Floor [ "__floor" ] arity 1: "Float -> Int";
     Ceil [ "__ceil" ] arity 1: "Float -> Int";
     Round [ "__round" ] arity 1: "Float -> Int";
-    Random [ "__random" ] arity 2: "Int -> Int -> Int";
+    Random [ "__random" ] arity 2: "(Int, Int) -> Int";
 
     StrLength [ "__strLength" ] arity 1: "String -> Int";
     StrTrim [ "__strTrim" ] arity 1: "String -> String";
-    StrContains [ "__strContains" ] arity 2: "String -> String -> Bool";
-    StrSubstring [ "__strSubstring" ] arity 3: "String -> Int -> Int -> String";
-    StrSplit [ "__strSplit" ] arity 2: "String -> String -> [String]";
+    StrContains [ "__strContains" ] arity 2: "(String, String) -> Bool";
+    StrSubstring [ "__strSubstring" ] arity 3: "(String, Int, Int) -> String";
+    StrSplit [ "__strSplit" ] arity 2: "(String, String) -> [String]";
     StrToUpper [ "__strToUpper" ] arity 1: "String -> String";
     StrToLower [ "__strToLower" ] arity 1: "String -> String";
-    StrStartsWith [ "__strStartsWith" ] arity 2: "String -> String -> Bool";
-    StrEndsWith [ "__strEndsWith" ] arity 2: "String -> String -> Bool";
-    StrReplace [ "__strReplace" ] arity 3: "String -> String -> String -> String";
+    StrStartsWith [ "__strStartsWith" ] arity 2: "(String, String) -> Bool";
+    StrEndsWith [ "__strEndsWith" ] arity 2: "(String, String) -> Bool";
+    StrReplace [ "__strReplace" ] arity 3: "(String, String, String) -> String";
     StrChars [ "__strChars" ] arity 1: "String -> [Char]";
 
     CharIsDigit [ "__charIsDigit" ] arity 1: "Char -> Bool";
@@ -94,7 +94,7 @@ builtins! {
     IntToChar [ "__intToChar" ] arity 1: "Int -> Char";
 
     ReadFile [ "__readFile" ] arity 1: "String -> String";
-    WriteFile [ "__writeFile" ] arity 2: "String -> String -> ()";
-    AppendFile [ "__appendFile" ] arity 2: "String -> String -> ()";
+    WriteFile [ "__writeFile" ] arity 2: "(String, String) -> ()";
+    AppendFile [ "__appendFile" ] arity 2: "(String, String) -> ()";
     FileExists [ "__fileExists" ] arity 1: "String -> Bool";
 }

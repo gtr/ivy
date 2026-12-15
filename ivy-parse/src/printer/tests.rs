@@ -9,7 +9,7 @@ use similar_asserts::assert_eq;
 
 use ivy_syntax::decl::{Decl, FnBody, FnDecl, GuardedExpr, TypeBody, Variant};
 use ivy_syntax::{
-    BinOp, Expr, FieldInit, FieldPattern, Ident, Literal, MatchArm, Param, Pattern, Program, QualifiedName,
+    Arg, BinOp, Expr, FieldInit, FieldPattern, Ident, Literal, MatchArm, Param, Pattern, Program, QualifiedName,
     RecordField, Span, Spanned, TypeExpr, UnaryOp,
 };
 
@@ -270,6 +270,83 @@ type Lone = | Only;
 }
 
 #[test]
+fn pipes_keep_their_stages() {
+    assert_formats(
+        r#"let total = numbers|>filter(isEven)|>sum;
+let shown = 1 + 2 |> double == 6;
+let staged = (point |> (fn (value) => value.x)) |> record.field |> Module.function |> (compose(first, second));
+"#,
+        r#"let total = numbers |> filter(isEven) |> sum;
+let shown = 1 + 2 |> double == 6;
+let staged = (point |> (fn (value) => value.x)) |> record.field |> Module.function |> (compose(first, second));
+"#,
+    );
+}
+
+#[test]
+fn holes_stay_arguments() {
+    assert_formats(
+        r#"let increment = add( 1,_ );
+let halves = numbers |> map(divide(_,2)) |> filter(isEven(_));
+let wrapped = Pair(_, {- the rest -} 0);
+"#,
+        r#"let increment = add(1, _);
+let halves = numbers |> map(divide(_, 2)) |> filter(isEven(_));
+let wrapped = Pair(_, {- the rest -} 0);
+"#,
+    );
+}
+
+#[test]
+fn function_types_list_their_parameters() {
+    let cases: [(&str, &[&str], &str); 9] = [
+        ("a -> b", &["a"], "b"),
+        ("(a) -> b", &["a"], "b"),
+        ("(a, b) -> c", &["a", "b"], "c"),
+        ("() -> c", &[], "c"),
+        ("(()) -> c", &["()"], "c"),
+        ("((a, b)) -> c", &["(a, b)"], "c"),
+        ("a -> (b -> c)", &["a"], "b -> c"),
+        ("(a -> b) -> c", &["a -> b"], "c"),
+        (
+            "((a, b) -> c, [a]) -> Option<(b, c)>",
+            &["(a, b) -> c", "[a]"],
+            "Option<(b, c)>",
+        ),
+    ];
+    for (source, expected_params, expected_result) in cases {
+        let parsed = crate::parse_type(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        let TypeExpr::Function { params, result } = &parsed.node else {
+            panic!("{source} is not a function type: {parsed:?}");
+        };
+        let params: Vec<_> = params.iter().map(super::type_text).collect();
+        assert_eq!(params, expected_params, "{source}");
+        assert_eq!(super::type_text(result), expected_result, "{source}");
+        let printed = super::type_text(&parsed);
+        let reparsed = crate::parse_type(&printed).unwrap_or_else(|e| panic!("{e}\n{printed}"));
+        assert_eq!(
+            without_spans(&format!("{reparsed:?}")),
+            without_spans(&format!("{parsed:?}")),
+            "{source} printed as {printed}"
+        );
+    }
+    for (source, expected) in [
+        ("(a, b)", "(a, b)"),
+        ("(a)", "a"),
+        ("()", "()"),
+        ("[(a, b) -> c]", "[(a, b) -> c]"),
+    ] {
+        let parsed = crate::parse_type(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert!(!matches!(parsed.node, TypeExpr::Function { .. }), "{source}");
+        assert_eq!(super::type_text(&parsed), expected);
+    }
+    assert_formats(
+        "fn fold :: ( (b,a)->b, b, [a] )->b;\nlet twice: (a->a)->(a->a) = again;\nlet start: ( )->Int = now;\n",
+        "fn fold :: ((b, a) -> b, b, [a]) -> b;\nlet twice: (a -> a) -> (a -> a) = again;\nlet start: () -> Int = now;\n",
+    );
+}
+
+#[test]
 fn long_lines_break() {
     assert_formats(
         r#"fn keyword(characters: [Char], expectedWord: String, value: Json): Option<Parsed<Json>> => match matchKeyword(characters, expectedWord) with | Some(rest) => ok(value, rest) | None => None end;
@@ -338,7 +415,9 @@ fn deep_nesting() {
                 matches = format!("match x with | A => {matches} | _ => fn (y) => if y then 0 else 1 end");
             }
             let matches = format!("let x = {matches};");
-            for source in [lists, parens, matches] {
+            let results = format!("let x: {}a{} = y;", "a -> (".repeat(depth), ")".repeat(depth));
+            let parameters = format!("let x: {}a{} = y;", "(a, ".repeat(depth), ") -> a".repeat(depth));
+            for source in [lists, parens, matches, results, parameters] {
                 round_trip(&source);
             }
         })
@@ -389,8 +468,8 @@ fn type_expr() -> impl Strategy<Value = Spanned<TypeExpr>> + Clone {
     ];
     leaf.prop_map(spanned).prop_recursive(3, 16, 3, |inner| {
         prop_oneof![
-            (inner.clone(), inner.clone()).prop_map(|(param, result)| TypeExpr::Function {
-                param: Box::new(param),
+            (vec(inner.clone(), 0..3), inner.clone()).prop_map(|(params, result)| TypeExpr::Function {
+                params,
                 result: Box::new(result),
             }),
             (qualified_name(), vec(inner.clone(), 1..3)).prop_map(|(base, args)| TypeExpr::Apply { base, args }),
@@ -560,9 +639,27 @@ fn expr() -> impl Strategy<Value = Spanned<Expr>> {
                     body: Box::new(body),
                 }
             }),
-            (inner.clone(), vec(inner.clone(), 0..3)).prop_map(|(callee, args)| Expr::Call {
-                callee: Box::new(parenthesized(callee, is_atomic)),
-                args,
+            (inner.clone(), vec(prop::option::weighted(0.9, inner.clone()), 0..3)).prop_map(|(callee, args)| {
+                Expr::Call {
+                    callee: Box::new(parenthesized(callee, is_atomic)),
+                    args: args
+                        .into_iter()
+                        .map(|arg| arg.map_or_else(|| Arg::Hole(Span::default()), Arg::Expr))
+                        .collect(),
+                }
+            }),
+            (inner.clone(), inner.clone()).prop_map(|(input, stage)| {
+                let operand = |expr: &Expr| match expr {
+                    Expr::Binary { op, .. } => super::precedence(op.node) as u8 >= super::Precedence::Concat as u8,
+                    Expr::Unary { op, .. } => op.node == UnaryOp::Neg,
+                    expr => is_atomic(expr),
+                };
+                Expr::Pipe {
+                    input: Box::new(parenthesized(input, |expr| {
+                        matches!(expr, Expr::Pipe { .. }) || operand(expr)
+                    })),
+                    stage: Box::new(parenthesized(stage, operand)),
+                }
             }),
             (inner.clone(), value_name()).prop_map(|(object, field)| Expr::Field {
                 object: Box::new(parenthesized(object, is_atomic)),

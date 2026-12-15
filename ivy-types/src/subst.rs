@@ -47,7 +47,10 @@ impl Subst {
                     ty.clone()
                 }
             }
-            Type::Fun(a, b) => Type::Fun(Box::new(self.apply(a)), Box::new(self.apply(b))),
+            Type::Fun(params, result) => Type::Fun(
+                params.iter().map(|param| self.apply(param)).collect(),
+                Box::new(self.apply(result)),
+            ),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.apply(e)).collect()),
             Type::List(elem) => Type::List(Box::new(self.apply(elem))),
             Type::Named(name, args) => Type::Named(name.clone(), args.iter().map(|a| self.apply(a)).collect()),
@@ -82,9 +85,9 @@ impl Subst {
                 Some(bound_ty) => self.apply_excluding(bound_ty, bound),
                 None => ty.clone(),
             },
-            Type::Fun(a, b) => Type::Fun(
-                Box::new(self.apply_excluding(a, bound)),
-                Box::new(self.apply_excluding(b, bound)),
+            Type::Fun(params, result) => Type::Fun(
+                params.iter().map(|param| self.apply_excluding(param, bound)).collect(),
+                Box::new(self.apply_excluding(result, bound)),
             ),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.apply_excluding(e, bound)).collect()),
             Type::List(elem) => Type::List(Box::new(self.apply_excluding(elem, bound))),
@@ -149,9 +152,9 @@ mod tests {
         subst.bind(a, Type::Int);
         subst.bind(b, Type::Bool);
 
-        let ty = Type::fun(Type::Var(a), Type::Var(b));
+        let ty = Type::fun(vec![Type::Var(a)], Type::Var(b));
         let result = subst.apply(&ty);
-        assert_eq!(result, Type::fun(Type::Int, Type::Bool));
+        assert_eq!(result, Type::fun(vec![Type::Int], Type::Bool));
     }
 
     #[test]
@@ -192,10 +195,10 @@ mod tests {
         subst.bind(a, Type::Int);
         subst.bind(b, Type::Bool);
 
-        let scheme = Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::Var(b)));
+        let scheme = Scheme::poly(vec![a], Type::fun(vec![Type::Var(a)], Type::Var(b)));
         let result = subst.apply_scheme(&scheme);
 
         // a should not be substituted (cuz it's bound); b should become Bool
-        assert_eq!(result.ty, Type::fun(Type::Var(a), Type::Bool));
+        assert_eq!(result.ty, Type::fun(vec![Type::Var(a)], Type::Bool));
     }
 }

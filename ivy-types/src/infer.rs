@@ -7,7 +7,7 @@
 //!
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
 use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
-use crate::error::{MissingIn, Provider, TypeError, TypeResult, TypeWarning};
+use crate::error::{ArityNote, MissingIn, Provider, Takes, TypeError, TypeResult, TypeWarning};
 use crate::ir;
 use crate::patterns::{self, Unreachable};
 use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
@@ -16,16 +16,18 @@ use crate::suggest::did_you_mean;
 use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
 use ivy_syntax::{
-    expr::{Expr, MatchArm, Param},
+    expr::{Arg, Expr, MatchArm, Param},
     hints,
     pattern::Pattern,
     types::TypeExpr,
     BinOp, Ident, Literal, QualifiedName, Span, Spanned, UnaryOp,
 };
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::mem;
 use std::rc::Rc;
 use std::slice;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Definition {
@@ -99,7 +101,7 @@ pub(crate) struct CheckedParams {
     pub(crate) patterns: Vec<ir::Pattern>,
     pub(crate) types: Vec<Type>,
     pub(crate) bindings: Vec<(String, Binding)>,
-    pub(crate) rest: Option<Type>,
+    pub(crate) result: Option<Type>,
 }
 
 #[derive(Clone)]
@@ -134,6 +136,8 @@ pub struct TypeChecker {
     pub warnings: Vec<TypeWarning>,
     /// Every module checked so far, the prelude first and each module after the ones it imports
     pub modules: Vec<ir::Module>,
+    /// The checker doesn't track mutability anywhere else yet; soon come
+    pub(crate) mutable_defs: HashSet<DefId>,
     next_local: u32,
 }
 
@@ -158,6 +162,7 @@ impl TypeChecker {
             type_names: ModuleNames::default(),
             warnings: Vec::new(),
             modules: Vec::new(),
+            mutable_defs: HashSet::new(),
             next_local: 0,
         };
         checker.register_builtin_traits();
@@ -236,10 +241,14 @@ impl TypeChecker {
         }
     }
 
-    /// Give `name` a new local of type `ty`
-    fn bind(&mut self, name: &str, ty: &Type, bindings: &mut Vec<(String, Binding)>) -> ir::PatternKind {
+    fn fresh_local(&mut self) -> LocalId {
         let local = LocalId(self.next_local);
         self.next_local += 1;
+        local
+    }
+
+    fn bind(&mut self, name: &str, ty: &Type, bindings: &mut Vec<(String, Binding)>) -> ir::PatternKind {
+        let local = self.fresh_local();
         let binding = Binding {
             target: Target::Local(local),
             scheme: Scheme::mono(ty.clone()),
@@ -308,7 +317,7 @@ impl TypeChecker {
     }
 
     /// Unify what was found at `span` with what the context expected, pointing at the reason it did
-    fn unify_expected(&mut self, expected: Expected, found: &Type, span: Span) -> TypeResult<()> {
+    pub(crate) fn unify_expected(&mut self, expected: Expected, found: &Type, span: Span) -> TypeResult<()> {
         unify_with_subst(expected.ty, found, &mut self.subst, span).map_err(|error| match expected.because {
             Some(because) => crate::add_expected_span(error, because),
             None => error,
@@ -327,12 +336,10 @@ impl TypeChecker {
         }
     }
 
-    /// Check parameters against the function type `expected`, one parameter type each; `rest` is what is left of it
-    /// once every parameter took one
     pub(crate) fn check_params(
         &mut self,
         params: &[Param],
-        mut expected: Option<Type>,
+        expected: Option<Type>,
         because: Option<Span>,
         scope: &mut HashMap<String, Type>,
         env: &TypeEnv,
@@ -341,17 +348,18 @@ impl TypeChecker {
             patterns: Vec::with_capacity(params.len()),
             types: Vec::with_capacity(params.len()),
             bindings: Vec::new(),
-            rest: None,
+            result: None,
         };
+        let mut known = match expected.map(|ty| self.subst.apply(&ty)) {
+            Some(Type::Fun(param_tys, result)) if param_tys.len() == params.len() => {
+                checked.result = Some(*result);
+                param_tys.into_iter().map(Some).collect()
+            }
+            _ => vec![None; params.len()],
+        }
+        .into_iter();
         for param in params {
-            let known = match expected.take().map(|ty| self.subst.apply(&ty)) {
-                Some(Type::Fun(param_ty, rest)) => {
-                    expected = Some(*rest);
-                    Some(*param_ty)
-                }
-                _ => None,
-            };
-            let ty = match (&param.ty, known) {
+            let ty = match (&param.ty, known.next().flatten()) {
                 (Some(ann), known) => {
                     let ann_ty = self.type_expr_to_type_scoped(&ann.node, env, Some(&mut *scope))?;
                     if let Some(known) = known {
@@ -367,7 +375,6 @@ impl TypeChecker {
             checked.types.push(ty);
             checked.bindings.extend(bindings);
         }
-        checked.rest = expected;
         Ok(checked)
     }
 
@@ -426,15 +433,13 @@ impl TypeChecker {
                 body,
             } => self.infer_lambda(params, return_ty.as_deref(), body, None, env)?,
 
-            // A `?` right before a call's arguments is an old predicate name, such as `isEmpty?(list)`
-            Expr::Call { callee, .. } if matches!(&callee.node, Expr::Try { inner } if matches!(inner.node, Expr::Var(_) | Expr::Field { .. })) => {
-                return Err(TypeError::ResultChainingUnsupported {
-                    span: callee.span,
-                    help: Some(hints::QUESTION_IN_NAME.to_string()),
-                })
-            }
+            Expr::Call { callee, args } => self.infer_call(callee, args, None, env, span)?,
 
-            Expr::Call { callee, args } => self.infer_call(callee, args, env, span)?,
+            // TODO(gtr): `x |> f(a)?` will read the stage as a value, `(f(a)?)(x)`, once `?` exists
+            Expr::Pipe { input, stage } => match &stage.node {
+                Expr::Call { callee, args } => self.infer_call(callee, args, Some(input), env, span)?,
+                _ => self.infer_call(stage, &[], Some(input), env, span)?,
+            },
 
             Expr::Field { object, field } => self.infer_field(object, &field.name, env, span)?,
 
@@ -802,15 +807,12 @@ impl TypeChecker {
                 self.check(body, expected, &body_env)?
             }
             None => {
-                let rest = params.rest.as_ref().map(|ty| Expected { ty, because });
-                self.check_if_known(body, rest, &body_env)?
+                let result = params.result.as_ref().map(|ty| Expected { ty, because });
+                self.check_if_known(body, result, &body_env)?
             }
         };
 
-        let mut result = body_ir.ty.clone();
-        for param_ty in params.types.into_iter().rev() {
-            result = Type::fun(param_ty, result);
-        }
+        let result = Type::fun(params.types, body_ir.ty.clone());
 
         let kind = ir::ExprKind::Lambda(Rc::new(ir::Lambda {
             params: params.patterns,
@@ -822,55 +824,223 @@ impl TypeChecker {
     fn infer_call(
         &mut self,
         callee: &Spanned<Expr>,
-        args: &[Spanned<Expr>],
+        args: &[Arg],
+        piped: Option<&Spanned<Expr>>,
         env: &TypeEnv,
         span: Span,
     ) -> TypeResult<(ir::ExprKind, Type)> {
-        let callee_ir = self.infer(callee, env)?;
-        let resolved_callee = self.subst.apply(&callee_ir.ty);
-
-        // Compute the callee's arity if it's a fully-known function chain
-        // Returns None if the type is a type variable (unknown arity) or non-function.
-        let callee_arity = arity_of(&resolved_callee);
-
-        // Walk param-by-param: each arg unifies against the matching param type
-        // The arg's own span becomes the primary error location.
-        let mut current = resolved_callee;
-        let mut arg_irs = Vec::with_capacity(args.len());
-        for (i, arg) in args.iter().enumerate() {
-            let resolved = self.subst.apply(&current);
-            let arg_ir = match resolved {
-                Type::Fun(param, result) => {
-                    current = *result;
-                    let expected = Expected {
-                        ty: &param,
-                        because: Some(callee.span),
-                    };
-                    self.check(arg, expected, env)?
-                }
-                _ => {
-                    let arg_ir = self.infer(arg, env)?;
-                    // Ran out of params. If we know the callee's arity, this is an
-                    // arity mismatch. Otherwise we fall back to general unification.
-                    if let Some(arity) = callee_arity {
-                        let name = callee_name(callee);
-                        return Err(TypeError::arity_mismatch(&name, arity, args.len(), span));
-                    }
-                    let result_ty = self.gen.fresh_type();
-                    let expected = Type::fun(arg_ir.ty.clone(), result_ty.clone());
-                    unify_with_subst(&resolved, &expected, &mut self.subst, args[i].span)?;
-                    current = result_ty;
-                    arg_ir
-                }
-            };
-            arg_irs.push(arg_ir);
+        enum Given<'e> {
+            Expr(&'e Spanned<Expr>),
+            Hole(Span),
         }
 
-        let kind = ir::ExprKind::Call {
-            callee: Box::new(callee_ir),
-            args: arg_irs,
+        if matches!(&callee.node, Expr::Try { inner } if matches!(inner.node, Expr::Var(_) | Expr::Field { .. })) {
+            return Err(TypeError::ResultChainingUnsupported {
+                span: callee.span,
+                help: Some(hints::QUESTION_IN_NAME.to_string()),
+            });
+        }
+        let mut holes = args.iter().enumerate().filter_map(|(position, arg)| match arg {
+            Arg::Hole(span) => Some((position, *span)),
+            Arg::Expr(_) => None,
+        });
+        let hole = holes.next();
+        if let (Some((_, first)), Some((_, span))) = (hole, holes.next()) {
+            return Err(TypeError::SeveralHoles { span, first });
+        }
+        let mut given: Vec<Given> = args
+            .iter()
+            .map(|arg| match (arg, piped) {
+                (Arg::Expr(arg), _) | (Arg::Hole(_), Some(arg)) => Given::Expr(arg),
+                (Arg::Hole(span), None) => Given::Hole(*span),
+            })
+            .collect();
+        let piped_position = hole.map_or(args.len(), |(position, _)| position);
+        if let (Some(input), None) = (piped, hole) {
+            given.push(Given::Expr(input));
+        }
+
+        let mut callee_ir = self.infer(callee, env)?;
+        let mut hole_parameter = None;
+        let mut hole_expr = |checker: &mut TypeChecker, ty: Type, hole_span: Span| {
+            let local = checker.fresh_local();
+            let name: Arc<str> = "hole".into();
+            hole_parameter = Some(ir::Pattern {
+                kind: ir::PatternKind::Bind {
+                    local,
+                    name: name.clone(),
+                },
+                ty: ty.clone(),
+                span: hole_span,
+            });
+            ir::Expr {
+                kind: ir::ExprKind::Var {
+                    target: Target::Local(local),
+                    name,
+                },
+                ty,
+                span: hole_span,
+            }
         };
-        Ok((kind, current))
+        let mut arg_irs = Vec::with_capacity(given.len());
+        let current = match self.subst.apply(&callee_ir.ty) {
+            Type::Fun(parameters, result) => {
+                if parameters.len() != given.len() {
+                    let note = match (piped, hole) {
+                        (Some(input), Some(_)) => Some(ArityNote::PipedIntoHole(input.span)),
+                        (Some(input), None) => Some(ArityNote::PipedLast(input.span)),
+                        (None, None) if given.len() + 1 == parameters.len() => {
+                            let close = Span::new(span.end.saturating_sub(1), span.end);
+                            Some(match given.len() {
+                                0 => ArityNote::MissingOnlyArgument(close),
+                                _ => ArityNote::MissingLastArgument(close),
+                            })
+                        }
+                        (None, Some(_) | None) => None,
+                    };
+                    return Err(TypeError::ArityMismatch {
+                        takes: Takes::CallArguments,
+                        name: callee_name(callee),
+                        expected: parameters.len(),
+                        found: given.len(),
+                        span: Span::new(callee.span.start, span.end),
+                        note,
+                    });
+                }
+                for (given_arg, parameter) in given.iter().zip(parameters) {
+                    arg_irs.push(match given_arg {
+                        Given::Expr(arg) => {
+                            let expected = Expected {
+                                ty: &parameter,
+                                because: Some(callee.span),
+                            };
+                            self.check(arg, expected, env)?
+                        }
+                        Given::Hole(hole_span) => hole_expr(self, parameter, *hole_span),
+                    });
+                }
+                *result
+            }
+            unknown @ Type::Var(_) => {
+                for given_arg in &given {
+                    arg_irs.push(match given_arg {
+                        Given::Expr(arg) => self.infer(arg, env)?,
+                        Given::Hole(hole_span) => {
+                            let ty = self.gen.fresh_type();
+                            hole_expr(self, ty, *hole_span)
+                        }
+                    });
+                }
+                let result = self.gen.fresh_type();
+                let called = Type::fun(arg_irs.iter().map(|arg| arg.ty.clone()).collect(), result.clone());
+                unify_with_subst(&unknown, &called, &mut self.subst, span)?;
+                result
+            }
+            other => return Err(TypeError::not_callable(&other, callee.span)),
+        };
+
+        if piped.is_some() {
+            let input = Box::new(arg_irs.remove(piped_position));
+            let kind = ir::ExprKind::Pipe {
+                input,
+                callee: Box::new(callee_ir),
+                args: arg_irs,
+                position: piped_position,
+            };
+            return Ok((kind, current));
+        }
+        let (Some(hole_parameter), Some((hole_position, _))) = (hole_parameter, hole) else {
+            let kind = ir::ExprKind::Call {
+                callee: Box::new(callee_ir),
+                args: arg_irs,
+            };
+            return Ok((kind, current));
+        };
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Bind {
+            Never,
+            BeforeALaterOne,
+            Always,
+        }
+
+        // Bound before the lambda: the callee and the other arguments run once, where the call is written
+        let named: Vec<_> = iter::once((&mut callee_ir, "callee"))
+            .chain(
+                arg_irs
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(position, _)| *position != hole_position)
+                    .map(|(_, arg)| (arg, "argument")),
+            )
+            .collect();
+        let bound: Vec<Bind> = named
+            .iter()
+            .map(|(expr, _)| match &expr.kind {
+                ir::ExprKind::Lit(_) => Bind::Never,
+                ir::ExprKind::Lambda(_) => Bind::BeforeALaterOne,
+                ir::ExprKind::Var { target, name: _ } => match target {
+                    Target::Def(def) if self.mutable_defs.contains(def) => Bind::Always,
+                    Target::Def(_) | Target::Ctor(_) | Target::Method(_, _) | Target::Builtin(_) => Bind::Never,
+                    Target::Local(_) => Bind::BeforeALaterOne,
+                },
+                _ => Bind::Always,
+            })
+            .collect();
+        let last_bound = bound.iter().rposition(|bound| *bound == Bind::Always);
+        let mut stmts = Vec::new();
+        for (position, ((expr, name), bound)) in named.into_iter().zip(bound).enumerate() {
+            let stays = match bound {
+                Bind::Never => true,
+                Bind::BeforeALaterOne => last_bound.is_none_or(|last| position > last),
+                Bind::Always => false,
+            };
+            if stays {
+                continue;
+            }
+            let local = self.fresh_local();
+            let name: Arc<str> = name.into();
+            let bound = ir::Expr {
+                kind: ir::ExprKind::Var {
+                    target: Target::Local(local),
+                    name: name.clone(),
+                },
+                ty: expr.ty.clone(),
+                span: expr.span,
+            };
+            let pattern = ir::Pattern {
+                kind: ir::PatternKind::Bind { local, name },
+                ty: expr.ty.clone(),
+                span: expr.span,
+            };
+            stmts.push(ir::Stmt::Let {
+                pattern,
+                mutability: ir::Mutability::Immutable,
+                value: mem::replace(expr, bound),
+            });
+        }
+        let ty = Type::fun(vec![hole_parameter.ty.clone()], current.clone());
+        let body = ir::Expr {
+            kind: ir::ExprKind::Call {
+                callee: Box::new(callee_ir),
+                args: arg_irs,
+            },
+            ty: current,
+            span,
+        };
+        let lambda = ir::ExprKind::Lambda(Rc::new(ir::Lambda {
+            params: vec![hole_parameter],
+            body,
+        }));
+        if stmts.is_empty() {
+            return Ok((lambda, ty));
+        }
+        stmts.push(ir::Stmt::Expr(ir::Expr {
+            kind: lambda,
+            ty: ty.clone(),
+            span,
+        }));
+        Ok((ir::ExprKind::Do(stmts), ty))
     }
 
     fn infer_field(
@@ -1219,39 +1389,24 @@ impl TypeChecker {
                     return Err(TypeError::undefined_constructor(&name.name.name, name.name.span, None));
                 }
                 if args.len() != arity {
-                    return Err(TypeError::arity_mismatch(&name.to_string(), arity, args.len(), span));
+                    let takes = Takes::PatternArguments;
+                    return Err(TypeError::arity_mismatch(
+                        takes,
+                        &name.to_string(),
+                        arity,
+                        args.len(),
+                        span,
+                    ));
                 }
 
-                // The constructor should be a function type (for constructors with args)
-                // or a plain type (for nullary constructors like None)
+                let (arg_types, built) = match ctor_ty {
+                    Type::Fun(arg_types, built) => (arg_types, *built),
+                    constant => (Vec::new(), constant),
+                };
+                unify_with_subst(&expected, &built, &mut self.subst, span).map_err(doesnt_match)?;
                 let mut patterns = Vec::with_capacity(args.len());
-                if args.is_empty() {
-                    unify_with_subst(&expected, &ctor_ty, &mut self.subst, span).map_err(doesnt_match)?;
-                } else {
-                    let mut current_ty = ctor_ty;
-                    let mut arg_types = Vec::new();
-
-                    for _ in 0..args.len() {
-                        match current_ty {
-                            Type::Fun(arg_ty, ret_ty) => {
-                                arg_types.push(self.subst.apply(&arg_ty));
-                                current_ty = self.subst.apply(&ret_ty);
-                            }
-                            _ => {
-                                return Err(TypeError::arity_mismatch(
-                                    &name.to_string(),
-                                    arg_types.len(),
-                                    args.len(),
-                                    span,
-                                ));
-                            }
-                        }
-                    }
-
-                    unify_with_subst(&expected, &current_ty, &mut self.subst, span).map_err(doesnt_match)?;
-                    for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
-                        patterns.push(self.collect_pattern_bindings(arg, arg_ty, bindings, env)?);
-                    }
+                for (arg, arg_ty) in args.iter().zip(&arg_types) {
+                    patterns.push(self.collect_pattern_bindings(arg, arg_ty, bindings, env)?);
                 }
                 ir::PatternKind::Ctor { ctor, args: patterns }
             }
@@ -1405,6 +1560,7 @@ impl TypeChecker {
             args
         } else {
             return Err(TypeError::arity_mismatch(
+                Takes::TypeArguments,
                 &name.to_string(),
                 def.params,
                 args.len(),
@@ -1507,10 +1663,13 @@ impl TypeChecker {
                 }
                 self.named_type(id, type_args, base)?
             }
-            TypeExpr::Function { param, result } => {
-                let param_ty = self.type_expr_to_type_scoped(&param.node, env, scope.as_deref_mut())?;
+            TypeExpr::Function { params, result } => {
+                let mut param_tys = Vec::with_capacity(params.len());
+                for param in params {
+                    param_tys.push(self.type_expr_to_type_scoped(&param.node, env, scope.as_deref_mut())?);
+                }
                 let result_ty = self.type_expr_to_type_scoped(&result.node, env, scope.as_deref_mut())?;
-                Type::fun(param_ty, result_ty)
+                Type::fun(param_tys, result_ty)
             }
             TypeExpr::Tuple { elements } => {
                 let mut tys = Vec::new();
@@ -1559,31 +1718,15 @@ fn substitute_type(ty: &Type, mapping: &HashMap<TypeVar, Type>) -> Type {
     Subst::from_mappings(mapping.clone()).apply(ty)
 }
 
-/// Count parameters in a function type chain. Returns None if the head is
-/// not a `Type::Fun` (the type is a type variable or other non-function).
-pub(crate) fn arity_of(ty: &Type) -> Option<usize> {
-    let mut n = 0;
-    let mut current = ty;
-    while let Type::Fun(_, result) = current {
-        n += 1;
-        current = result;
-    }
-    if n == 0 {
-        None
-    } else {
-        Some(n)
-    }
-}
-
 /// Best-effort name for the callee used in arity error messages.
 fn callee_name(callee: &Spanned<Expr>) -> String {
     match &callee.node {
-        Expr::Var(ident) => ident.name.clone(),
+        Expr::Var(ident) => format!("`{ident}`"),
         Expr::Field { object, field } => match &object.node {
-            Expr::Var(module) => format!("{module}.{field}"),
-            _ => field.name.clone(),
+            Expr::Var(module) => format!("`{module}.{field}`"),
+            _ => format!("`{field}`"),
         },
-        _ => "function".to_string(),
+        _ => "this function".to_string(),
     }
 }
 
@@ -1657,7 +1800,7 @@ mod tests {
     fn test_infer_lambda() {
         // Lambda must be in expression context, not at top level
         let ty = check("let f = fn (x) => x + 1; f;").unwrap();
-        assert_eq!(ty, Type::fun(Type::Int, Type::Int));
+        assert_eq!(ty, Type::fun(vec![Type::Int], Type::Int));
     }
 
     #[test]
@@ -1677,6 +1820,11 @@ mod tests {
         let mut checker = TypeChecker::new();
         let mut loader = ivy_parse::ModuleLoader::new(vec![]);
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).map(drop)
+    }
+
+    fn at(code: &str, text: &str) -> Span {
+        let start = code.rfind(text).unwrap();
+        Span::new(start, start + text.len())
     }
 
     fn check_module(code: &str) -> TypeResult<()> {
@@ -1807,11 +1955,323 @@ mod tests {
     fn test_a_mismatch_is_reported_where_the_expected_type_meets_the_expression() {
         let code = "fn pick(flag: Bool): Int => if flag then 1 else \"two\";";
         let error = check_program(code).expect_err("the else branch is a String");
-        let at = |text: &str| Span::new(code.find(text).unwrap(), code.find(text).unwrap() + text.len());
         assert!(
             matches!(error, TypeError::Mismatch { span, expected_span: Some(expected_span), .. }
-                if span == at("\"two\"") && expected_span == at("Int")),
+                if span == at(code, "\"two\"") && expected_span == at(code, "Int")),
             "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_wrong_pipe_is_reported_as_a_call_given_its_input_last() {
+        let add = "fn add(left: Int, right: Int) => left + right;\n";
+        let code = format!("{add}let total = \"five\" |> add(1);");
+        let error = check_program(&code).expect_err("the input is a String");
+        assert!(
+            matches!(error, TypeError::Mismatch { span, expected_span: Some(expected_span), .. }
+                if span == at(&code, "\"five\"") && expected_span == at(&code, "add")),
+            "{error:?}"
+        );
+
+        let code = format!("{add}let total = 5 |> add(1, 2);");
+        let error = check_program(&code).expect_err("the pipe gives a third argument");
+        assert!(
+            matches!(error, TypeError::ArityMismatch { expected: 2, found: 3, span, note: Some(ArityNote::PipedLast(piped)), .. }
+                if span == at(&code, "add(1, 2)") && piped == at(&code, "5")),
+            "{error:?}"
+        );
+
+        let code = format!("{add}let total = 5 |> add(_, 1, 2);");
+        let error = check_program(&code).expect_err("the pipe gives the first of three arguments");
+        assert!(
+            matches!(
+                error,
+                TypeError::ArityMismatch { note: Some(ArityNote::PipedIntoHole(piped)), .. } if piped == at(&code, "5")
+            ),
+            "{error:?}"
+        );
+
+        let code = "let number = 3;\nlet total = 5 |> number;";
+        let error = check_program(code).expect_err("the stage is an Int");
+        assert!(
+            matches!(error, TypeError::NotCallable { ty: Type::Int, span } if span == at(code, "number")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_result_of_unknown_type_takes_no_extra_written_argument() {
+        let never = "fn never(value) => never(value);\n";
+        let code = format!("{never}fn pick(flag) => if flag then never(1, 2) else 3;");
+        let error = check_program(&code).expect_err("`never` takes one argument");
+        assert!(
+            matches!(error, TypeError::ArityMismatch { expected: 1, found: 2, span, note: None, .. }
+                if span == at(&code, "never(1, 2)")),
+            "{error:?}"
+        );
+        let piped = format!("{never}fn pick(flag) => if flag then 2 |> never(1) else 3;");
+        let error = check_program(&piped).expect_err("the pipe gives `never` a second argument");
+        assert!(
+            matches!(
+                error,
+                TypeError::ArityMismatch {
+                    expected: 1,
+                    found: 2,
+                    note: Some(ArityNote::PipedLast(_)),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_call_with_a_hole_is_a_function_of_the_missing_argument() {
+        let pad = "let pad = fn (text: String, width: Int) => text;\n";
+        let cases = [
+            ("let padded = pad(_, 8);\npadded;", "String -> String"),
+            ("let padded = pad(\"\", _);\npadded;", "Int -> String"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(check(&format!("{pad}{code}")).unwrap().to_string(), expected, "{code}");
+        }
+        let generalised = "type Pair<a, b> = Pair(a, b);\nlet pairUp = Pair(_, True);\n\
+                           let both = (pairUp(1), pairUp(\"one\"));";
+        assert!(check_program(generalised).is_ok());
+    }
+
+    #[test]
+    fn test_a_second_hole_in_a_call_is_an_error() {
+        let code = "fn add(left: Int, right: Int) => left + right;\nlet both = add(_, _);";
+        let error = check_program(code).expect_err("two holes");
+        let first = code.find('_').unwrap();
+        assert!(
+            matches!(error, TypeError::SeveralHoles { span, first: first_span }
+                if span == at(code, "_") && first_span == Span::new(first, first + 1)),
+            "{error:?}"
+        );
+        let nested = "fn add(left: Int, right: Int) => left + right;\nlet nested = add(_, add(1, _)(2));";
+        assert!(check_program(nested).is_ok());
+    }
+
+    #[test]
+    fn test_a_wrong_argument_next_to_a_hole_points_at_the_argument() {
+        let code = "fn add(left: Int, right: Int) => left + right;\nlet wrong = add(_, \"two\");";
+        let error = check_program(code).expect_err("the second argument is a String");
+        assert!(
+            matches!(error, TypeError::Mismatch { span, .. } if span == at(code, "\"two\"")),
+            "{error:?}"
+        );
+        let piped = "fn add(left: Int, right: Int) => left + right;\nlet wrong = \"one\" |> add(_, 2);";
+        let error = check_program(piped).expect_err("the input is a String");
+        assert!(
+            matches!(error, TypeError::Mismatch { span, .. } if span == at(piped, "\"one\"")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn test_function_types_print_as_they_are_written() {
+        let cases = [
+            ("Int -> Bool", "Int -> Bool"),
+            ("(Int, String) -> Bool", "(Int, String) -> Bool"),
+            ("(Int -> Int) -> Int", "(Int -> Int) -> Int"),
+            ("((Int, String)) -> Bool", "((Int, String)) -> Bool"),
+            ("() -> Int", "() -> Int"),
+            (
+                "(Int, (Int, String) -> Bool) -> [Int -> Int]",
+                "(Int, (Int, String) -> Bool) -> [Int -> Int]",
+            ),
+            ("(Int, [Int]) -> (Int, Int)", "(Int, [Int]) -> (Int, Int)"),
+            ("Int -> (String -> Bool)", "Int -> (String -> Bool)"),
+            ("(()) -> Int", "(()) -> Int"),
+            ("() -> (() -> ())", "() -> (() -> ())"),
+        ];
+        let env = TypeEnv::with_builtins();
+        let printed_type = |source: &str| {
+            let parsed = ivy_parse::parse_type(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            let ty = TypeChecker::new().type_expr_to_type(&parsed.node, &env).unwrap();
+            ty.normalize().to_string()
+        };
+        for (source, expected) in cases {
+            assert_eq!(printed_type(source), expected, "{source}");
+            assert_eq!(printed_type(expected), expected, "{expected} printed again");
+        }
+    }
+
+    #[test]
+    fn test_a_call_gives_exactly_the_declared_arguments() {
+        let definitions = "fn add(left: Int, right: Int) => left + right;\n\
+                           fn five() => 5;\n\
+                           fn identity(value) => value;\n\
+                           fn makeAdder(amount: Int) => fn (number: Int) => number + amount;\n\
+                           type Pair<a, b> = Pair(a, b);\n\
+                           type Signal = Off | On(Int);\n";
+        let accepted = [
+            "let sum: Int = add(1, 2);",
+            "let number: Int = five();",
+            "let function: () -> Int = five;",
+            "let increment: Int -> Int = add(1, _);",
+            "let adder: Int -> (Int -> Int) = makeAdder;",
+            "let six: Int = makeAdder(1)(5);",
+            "let six: Int = 5 |> (makeAdder(1));",
+            "let six: Int = 5 |> add(1);",
+            "let pair: Pair<Int, String> = Pair(1, \"one\");",
+            "let half: String -> Pair<Int, String> = Pair(1, _);",
+            "let signal: Signal = Off;",
+            "let thunk: () -> Int = fn () => 1;",
+            "fn apply(function) => function(1, 2);\nlet sum: Int = apply(add);",
+        ];
+        for code in accepted {
+            let checked = check_program(&format!("{definitions}{code}"));
+            assert!(checked.is_ok(), "{code}: {checked:?}");
+        }
+
+        let close = |code: &str| Span::new(code.len() - 2, code.len() - 1);
+        let short = [
+            (
+                "let increment = add(1);",
+                2,
+                1,
+                ArityNote::MissingLastArgument as fn(Span) -> ArityNote,
+            ),
+            ("let nothing = identity();", 1, 0, ArityNote::MissingOnlyArgument),
+            ("let half = Pair(1);", 2, 1, ArityNote::MissingLastArgument),
+        ];
+        for (code, expected_count, found_count, note) in short {
+            let code = format!("{definitions}{code}");
+            let error = check_program(&code).expect_err("an argument is missing");
+            assert!(
+                matches!(&error, TypeError::ArityMismatch { expected, found, note: Some(found_note), .. }
+                    if (*expected, *found, *found_note) == (expected_count, found_count, note(close(&code)))),
+                "{code}: {error:?}"
+            );
+        }
+        let wrong_count = [
+            ("let sum = add(1, 2, 3);", 2, 3, None),
+            ("let number = five(1);", 0, 1, None),
+            ("let partial = add(_);", 2, 1, None),
+            ("let increment = add();", 2, 0, None),
+            ("let six = makeAdder(1, 5);", 1, 2, None),
+            ("let six = 5 |> makeAdder(1);", 1, 2, Some("5")),
+            ("let sum = 5 |> add;", 2, 1, Some("5")),
+        ];
+        for (code, expected_count, found_count, piped) in wrong_count {
+            let code = format!("{definitions}{code}");
+            let error = check_program(&code).expect_err("the wrong number of arguments");
+            let expected_note = piped.map(|input| ArityNote::PipedLast(at(&code, input)));
+            assert!(
+                matches!(&error, TypeError::ArityMismatch { expected, found, note, .. }
+                    if (*expected, *found, *note) == (expected_count, found_count, expected_note)),
+                "{code}: {error:?}"
+            );
+        }
+        let not_this_type = ["let number: Int = five;", "let signal = Off();", "let on: Signal = On;"];
+        for code in not_this_type {
+            let checked = check_program(&format!("{definitions}{code}"));
+            assert!(
+                matches!(checked, Err(TypeError::Mismatch { .. } | TypeError::NotCallable { .. })),
+                "{code}: {checked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_function_types_of_different_parameter_counts_are_different_types() {
+        let definitions = "fn add(left: Int, right: Int) => left + right;\n\
+                           fn each(function: a -> b, value: a): b => function(value);\n\
+                           fn apply(function) => function(1, 2);\n";
+        let cases = [
+            ("let curried: Int -> (Int -> Int) = add;", 1, 2),
+            ("let first = each(fn (left, right) => left, 1);", 1, 2),
+            ("let result = apply(fn (number) => number);", 2, 1),
+            ("let thunk: () -> Int = fn (unit: ()) => 1;", 0, 1),
+        ];
+        for (code, expected, found) in cases {
+            let error = check_program(&format!("{definitions}{code}")).expect_err("the parameter counts differ");
+            assert!(
+                matches!(&error, TypeError::ParameterCountMismatch { expected_count, found_count, expected_span: Some(_), .. }
+                    if (*expected_count, *found_count) == (expected, found)),
+                "{code}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_clause_is_checked_against_what_its_function_is_expected_to_be() {
+        let code = "fn add :: (Int, Int) -> Int;\nfn add(left) => left;";
+        let error = check_program(code).expect_err("the signature has two parameters");
+        assert!(
+            matches!(&error, TypeError::ParameterCountMismatch { expected_count: 2, found_count: 1, span, expected_span, .. }
+                if *span == at(code, "add") && *expected_span == Some(at(code, "(Int, Int) -> Int"))),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().ends_with("expected (Int, Int) -> Int, found a -> a"),
+            "{error}"
+        );
+
+        let code = "fn five :: Int;\nfn five() => 5;";
+        let error = check_program(code).expect_err("the signature is not a function");
+        assert!(
+            matches!(&error, TypeError::Mismatch { expected: Type::Int, found: Type::Fun(_, _), span, expected_span, .. }
+                if *span == at(code, "five") && *expected_span == Some(at(code, "Int"))),
+            "{error:?}"
+        );
+
+        let code = "fn isEven(number) => if number == 0 then 1 else isOdd(number - 1, 0);\n\
+                    fn isOdd(number) => if number == 0 then 0 else isEven(number - 1);";
+        let error = check_program(code).expect_err("`isOdd` takes one argument");
+        assert!(
+            matches!(&error, TypeError::ArityMismatch { takes: Takes::CallArguments, expected: 1, found: 2, span, .. }
+                if *span == at(code, "isOdd(number - 1, 0)")),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), "`isOdd` takes 1 argument, but this call gives it 2");
+
+        let sentences = [
+            ("let sum = add(1);", "`add` takes 2 arguments, but this call gives it 1"),
+            (
+                "let sum = (add)(1);",
+                "this function takes 2 arguments, but this call gives it 1",
+            ),
+            (
+                "let sum = (fn (number) => number)();",
+                "this function takes 1 argument, but this call gives it 0",
+            ),
+        ];
+        for (code, sentence) in sentences {
+            let error = check_program(&format!("fn add(left, right) => left + right;\n{code}"))
+                .expect_err("an argument is missing");
+            assert_eq!(error.to_string(), sentence, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_a_mismatch_says_how_to_fix_what_it_can_tell() {
+        let help = |code: &str| {
+            let error = check_program(code).expect_err(code);
+            miette::Diagnostic::help(&error).map(|help| help.to_string())
+        };
+        let cases = [
+            ("fn five() => 5;\nlet six = five + 1;", Some(hints::UNCALLED)),
+            ("fn five() => 5;\nlet number: Int = five;", Some(hints::UNCALLED)),
+            ("fn five() => 5;\nlet number: String = five;", None),
+            ("fn add(left: Int, right: Int) => left + right;\nlet curried: Int -> (Int -> Int) = add;", Some(hints::FUNCTION_RESULT)),
+            ("let thunk: () -> Int = fn (unit) => 1;", Some(hints::NO_PARAMETERS)),
+            ("type Handler = { run: Int -> Int };\nfn add(left: Int, right: Int) => left + right;\nlet handler = Handler { run = add };", None),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(help(code), expected.map(str::to_string), "{code}");
+        }
+        let unlabelled = "type Handler = { run: Int -> Int };\nfn add(left: Int, right: Int) => left + right;\n\
+                          let handler = Handler { run = add };";
+        let error = check_program(unlabelled).expect_err("`run` takes one argument");
+        assert!(
+            error
+                .to_string()
+                .ends_with("expected Int -> Int, found (Int, Int) -> Int"),
+            "{error}"
         );
     }
 
@@ -1843,7 +2303,7 @@ mod tests {
     #[test]
     fn test_a_tuple_index_picks_its_element_type() {
         assert!(check_program("let second: String = (1, \"one\")[1];").is_ok());
-        let annotated = "let second: (Int, String) -> Int = fn (pair) => pair[1];";
+        let annotated = "let second: ((Int, String)) -> Int = fn (pair) => pair[1];";
         assert!(matches!(check_program(annotated), Err(TypeError::Mismatch { .. })));
         assert!(matches!(
             check_program("let missing = (1, 2)[5];"),
@@ -2185,8 +2645,8 @@ mod tests {
     #[test]
     fn test_forward_referenced_helper_generalizes() {
         let code = "fn myLen(xs: [a]): Int => myFold(fn (n, _) => n + 1, 0, xs); \
-                    fn myFold(f: b -> a -> b, acc: b, []): b => acc; \
-                    fn myFold(f: b -> a -> b, acc: b, [x, ..xs]): b => myFold(f, f(acc, x), xs); \
+                    fn myFold(f: (b, a) -> b, acc: b, []): b => acc; \
+                    fn myFold(f: (b, a) -> b, acc: b, [x, ..xs]): b => myFold(f, f(acc, x), xs); \
                     let p = myLen([1, 2, 3]); \
                     let q = myLen([[1], [2]]);";
         assert!(check_program(code).is_ok());
@@ -2377,12 +2837,10 @@ mod tests {
         for &builtin in Builtin::ALL {
             for name in builtin.names() {
                 let scheme = env.get(name).unwrap_or_else(|| panic!("`{name}` has no type"));
-                assert_eq!(
-                    arity_of(&scheme.ty).unwrap_or(0),
-                    builtin.arity(),
-                    "`{name}`: {}",
-                    builtin.signature()
-                );
+                let Type::Fun(params, _) = &scheme.ty else {
+                    panic!("`{name}` is not a function: {}", builtin.signature());
+                };
+                assert_eq!(params.len(), builtin.arity(), "`{name}`: {}", builtin.signature());
             }
         }
     }
@@ -2412,6 +2870,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_impl_method_takes_as_many_parameters_as_its_trait_declares() {
+        let traits = "trait Pair<a> { fn pair(left: a, right: a): Int; \
+                      fn both(left: a, right: a): Int => 0; }\n";
+        let cases = [
+            ("impl Pair for Int { fn pair(left) => 1; }", "pair", 2, 1),
+            ("impl Pair for Int { fn pair(left, middle, right) => 1; }", "pair", 2, 3),
+            ("impl Pair for Int { fn pair() => 1; }", "pair", 2, 0),
+            ("impl Pair for Int { fn both(left) => 1; }", "both", 2, 1),
+            (
+                "impl Pair for [b] { fn pair([]) => 1; fn pair(items) => 2; }",
+                "pair",
+                2,
+                1,
+            ),
+        ];
+        for (code, name, declared, written) in cases {
+            let first_clause = traits.len() + code.find(name).unwrap();
+            match check_program(&format!("{traits}{code}")) {
+                Err(TypeError::MethodArityMismatch {
+                    trait_name,
+                    method,
+                    expected,
+                    found,
+                    span,
+                }) => assert_eq!(
+                    (trait_name.as_str(), method.as_str(), expected, found, span),
+                    (
+                        "Pair",
+                        name,
+                        declared,
+                        written,
+                        Span::new(first_clause, first_clause + name.len())
+                    ),
+                    "{code}"
+                ),
+                other => panic!("{code}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2920,7 +3419,7 @@ mod tests {
             ),
             (
                 "import Geo;\nlet shape = Geo.Dot(1, 2);",
-                Err(("Geo.Dot expects 1 argument, but 2 were provided".to_string(), None)),
+                Err(("`Geo.Dot` takes 1 argument, but this call gives it 2".to_string(), None)),
             ),
             (
                 "import Geo;\nlet shape = Gep.Dot(1);",

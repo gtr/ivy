@@ -289,10 +289,10 @@ fn map(f: a -> b, xs: [a]): [b] => reverse(foldl(fn (acc, x) => [f(x), ..acc], [
 
 fn filter(pred: a -> Bool, xs: [a]): [a] => reverse(foldl(fn (acc, x) => if pred(x) then [x, ..acc] else acc, [], xs));
 
-fn foldl(f: b -> a -> b, acc: b, []): b => acc;
-fn foldl(f: b -> a -> b, acc: b, [x, ..xs]): b => foldl(f, f(acc, x), xs);
+fn foldl(f: (b, a) -> b, acc: b, []): b => acc;
+fn foldl(f: (b, a) -> b, acc: b, [x, ..xs]): b => foldl(f, f(acc, x), xs);
 
-fn foldr(f: a -> b -> b, acc: b, xs: [a]): b => foldl(fn (accum, x) => f(x, accum), acc, reverse(xs));
+fn foldr(f: (a, b) -> b, acc: b, xs: [a]): b => foldl(fn (accum, x) => f(x, accum), acc, reverse(xs));
 
 fn reverse(xs: [a]): [a] => foldl(fn (acc, x) => [x, ..acc], [], xs);
 
@@ -334,7 +334,7 @@ fn id(x: a): a => x;
 
 fn const(x: a, _: b): a => x;
 
-fn flip(f: a -> b -> c): b -> a -> c => fn (y, x) => f(x, y);
+fn flip(f: (a, b) -> c): (b, a) -> c => fn (y, x) => f(x, y);
 
 fn compose(f: b -> c, g: a -> b): a -> c => fn (x) => f(g(x));
 

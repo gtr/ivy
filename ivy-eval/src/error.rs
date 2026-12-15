@@ -20,7 +20,7 @@ pub struct CallSite {
     pub span: Span,
 }
 
-/// What a checked program can still fail with, then `IllTyped` for what the checker should have ruled out
+/// What a checked program can still fail with, then `IllTyped` for what the checker normally rules out
 #[derive(Error, Debug, Diagnostic)]
 pub enum EvalError {
     #[error("Division by zero")]
@@ -123,10 +123,13 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("Bug in ivy: expected {expected}, found {found}")]
+    /// Reached through the gaps its help names or a bug in the checker
+    // TODO(gtr): redefining a name in the REPL with another type doesn't check the functions that already use it. they
+    // run as they were checked and land here or give a wrong answer
+    #[error("Type mismatch at run time: expected {expected}, found {found}")]
     #[diagnostic(
         code(ivy::eval::ill_typed),
-        help("the checker accepted a program it shouldn't have. this is a bug in ivy, not in your program")
+        help("the checker accepted this program, and it still went wrong here. two known gaps do that: a name or type redefined in the REPL while older code or values still use the old one, and a trait with impls that differ only in their type arguments, such as `Option<Int>` and `Option<Bool>`. anything else is a bug in ivy, not in your program")
     )]
     IllTyped {
         expected: String,

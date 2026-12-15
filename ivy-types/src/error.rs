@@ -216,6 +216,48 @@ impl fmt::Display for Provider {
     }
 }
 
+/// What an arity error counts
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    CallArguments,
+    PatternArguments,
+    TypeArguments,
+}
+
+/// A second place an arity error points at
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArityNote {
+    PipedLast(Span),
+    PipedIntoHole(Span),
+    /// The `)` of a call one argument short, where a hole would make it a function of that argument
+    MissingOnlyArgument(Span),
+    MissingLastArgument(Span),
+}
+
+impl fmt::Display for ArityNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArityNote::PipedLast(_) => write!(f, "the pipe gives this as the last argument"),
+            ArityNote::PipedIntoHole(_) => write!(f, "the pipe gives this in place of `_`"),
+            ArityNote::MissingOnlyArgument(_) => write!(f, "for a function of the missing argument, write `_` here"),
+            ArityNote::MissingLastArgument(_) => {
+                write!(f, "for a function of the missing argument, write `, _` here")
+            }
+        }
+    }
+}
+
+impl From<ArityNote> for miette::SourceSpan {
+    fn from(note: ArityNote) -> Self {
+        match note {
+            ArityNote::PipedLast(span)
+            | ArityNote::PipedIntoHole(span)
+            | ArityNote::MissingOnlyArgument(span)
+            | ArityNote::MissingLastArgument(span) => span.into(),
+        }
+    }
+}
+
 #[derive(Error, Debug, Clone, Diagnostic)]
 pub enum TypeError {
     #[error("type mismatch: expected {expected}, found {found}")]
@@ -227,6 +269,8 @@ pub enum TypeError {
         span: Span,
         #[label("expected {expected} because of this")]
         expected_span: Option<Span>,
+        #[help]
+        help: Option<String>,
     },
 
     #[error("infinite type: {var} occurs in {ty}")]
@@ -277,14 +321,32 @@ pub enum TypeError {
         help: Option<String>,
     },
 
-    #[error("{name} expects {expected} argument{}, but {found} {} provided", plural(*expected), was_were(*found))]
+    #[error("{}", arity_sentence(*takes, name, *expected, *found))]
     #[diagnostic(code(ivy::types::arity_mismatch))]
     ArityMismatch {
+        takes: Takes,
         name: String,
         expected: usize,
         found: usize,
-        #[label("expected {expected} args, got {found}")]
+        #[label(primary, "expected {expected} args, got {found}")]
         span: Span,
+        #[label("{}", note.map_or_else(String::new, |note| note.to_string()))]
+        note: Option<ArityNote>,
+    },
+
+    #[error("these function types take different numbers of arguments: expected {expected}, found {found}")]
+    #[diagnostic(code(ivy::types::parameter_count_mismatch))]
+    ParameterCountMismatch {
+        expected: Type,
+        found: Type,
+        expected_count: usize,
+        found_count: usize,
+        #[label(primary, "this has type {found}")]
+        span: Span,
+        #[label("expected {expected} because of this")]
+        expected_span: Option<Span>,
+        #[help]
+        help: Option<String>,
     },
 
     #[error("the clauses of `{name}` take different numbers of parameters")]
@@ -299,6 +361,20 @@ pub enum TypeError {
         first_span: Span,
     },
 
+    #[error(
+        "`{method}` of trait `{trait_name}` takes {expected} parameter{}, but this clause takes {found}",
+        plural(*expected)
+    )]
+    #[diagnostic(code(ivy::types::method_arity_mismatch))]
+    MethodArityMismatch {
+        trait_name: String,
+        method: String,
+        expected: usize,
+        found: usize,
+        #[label(primary, "this clause takes {found} parameter{}", plural(*found))]
+        span: Span,
+    },
+
     #[error("type {ty} is not callable")]
     #[diagnostic(
         code(ivy::types::not_callable),
@@ -308,6 +384,18 @@ pub enum TypeError {
         ty: Type,
         #[label("cannot be called")]
         span: Span,
+    },
+
+    #[error("a call can have only one hole")]
+    #[diagnostic(
+        code(ivy::types::several_holes),
+        help("write a lambda that names each argument: `fn (first, second) => combine(first, second)`")
+    )]
+    SeveralHoles {
+        #[label(primary, "a second hole")]
+        span: Span,
+        #[label("the first hole")]
+        first: Span,
     },
 
     #[error("type {ty} is not a record")]
@@ -709,8 +797,11 @@ impl TypeError {
             | TypeError::CyclicAlias { span, .. }
             | TypeError::UndefinedConstructor { span, .. }
             | TypeError::ArityMismatch { span, .. }
+            | TypeError::ParameterCountMismatch { span, .. }
             | TypeError::ClauseArityMismatch { span, .. }
+            | TypeError::MethodArityMismatch { span, .. }
             | TypeError::NotCallable { span, .. }
+            | TypeError::SeveralHoles { span, .. }
             | TypeError::NotARecord { span, .. }
             | TypeError::UndefinedField { span, .. }
             | TypeError::AmbiguousField { span, .. }
@@ -833,7 +924,14 @@ impl TypeError {
     pub fn mismatch(expected: Type, found: Type, span: Span) -> TypeError {
         let (expected, found) = Type::qualify_clashes(expected, found);
         let [expected, found] = Type::normalize_together([expected, found]);
+        let uncalled = match (&expected, &found) {
+            (Type::Fun(params, result), value) | (value, Type::Fun(params, result)) => {
+                params.is_empty() && **result == *value
+            }
+            _ => false,
+        };
         TypeError::Mismatch {
+            help: uncalled.then(|| hints::UNCALLED.to_string()),
             expected,
             found,
             span,
@@ -841,14 +939,29 @@ impl TypeError {
         }
     }
 
-    pub fn mismatch_at(expected: Type, found: Type, span: Span, expected_span: Span) -> TypeError {
+    pub fn parameter_count_mismatch(
+        (expected, expected_count): (Type, usize),
+        (found, found_count): (Type, usize),
+        span: Span,
+    ) -> TypeError {
+        let returns_function = |ty: &Type| matches!(ty, Type::Fun(_, result) if matches!(**result, Type::Fun(_, _)));
+        let help = if returns_function(&expected) || returns_function(&found) {
+            Some(hints::FUNCTION_RESULT)
+        } else if expected_count.min(found_count) == 0 {
+            Some(hints::NO_PARAMETERS)
+        } else {
+            None
+        };
         let (expected, found) = Type::qualify_clashes(expected, found);
         let [expected, found] = Type::normalize_together([expected, found]);
-        TypeError::Mismatch {
+        TypeError::ParameterCountMismatch {
             expected,
             found,
+            expected_count,
+            found_count,
             span,
-            expected_span: Some(expected_span),
+            expected_span: None,
+            help: help.map(str::to_string),
         }
     }
 
@@ -897,12 +1010,14 @@ impl TypeError {
         }
     }
 
-    pub fn arity_mismatch(name: &str, expected: usize, found: usize, span: Span) -> TypeError {
+    pub fn arity_mismatch(takes: Takes, name: &str, expected: usize, found: usize, span: Span) -> TypeError {
         TypeError::ArityMismatch {
+            takes,
             name: name.to_string(),
             expected,
             found,
             span,
+            note: None,
         }
     }
 
@@ -1021,6 +1136,20 @@ impl TypeError {
             module_source: module_source.to_string(),
             inner: Box::new(inner),
         }
+    }
+}
+
+fn arity_sentence(takes: Takes, name: &str, expected: usize, found: usize) -> String {
+    match takes {
+        Takes::CallArguments => format!(
+            "{name} takes {expected} argument{}, but this call gives it {found}",
+            plural(expected)
+        ),
+        Takes::PatternArguments | Takes::TypeArguments => format!(
+            "{name} expects {expected} argument{}, but {found} {} provided",
+            plural(expected),
+            was_were(found)
+        ),
     }
 }
 

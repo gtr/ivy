@@ -70,6 +70,16 @@ pub enum ParseError {
         help: Option<String>,
     },
 
+    #[error("A trait method signature needs a type for each parameter")]
+    #[diagnostic(
+        code(ivy::parse::untyped_signature_parameter),
+        help("write the type after the name: `fn show(value: a): String;`")
+    )]
+    UntypedSignatureParameter {
+        #[label("this parameter has no type")]
+        span: Span,
+    },
+
     #[error("Invalid pattern in binding")]
     #[diagnostic(
         code(ivy::parse::invalid_pattern),

@@ -277,8 +277,11 @@ export default grammar({
 
     _type: ($) => choice($.function_type, $._type_app),
 
-    // right-associative: A -> B -> C is A -> (B -> C)
-    function_type: ($) => seq(field("parameter", $._type_app), "->", field("result", $._type)),
+    // The parameters come before one `->`: `A -> C`, `(A, B) -> C`, `() -> C`.
+    // A parenthesized parameter list is the same node as a unit, a
+    // parenthesized type or a tuple. A function as the result takes
+    // parentheses: `A -> (B -> C)`.
+    function_type: ($) => seq(field("parameters", $._type_app), "->", field("result", $._type_app)),
 
     // Type arguments are allowed only after a named type, not a type variable.
     _type_app: ($) => choice($.generic_type, $._type_atom),
@@ -430,7 +433,10 @@ export default grammar({
 
     call_expression: ($) => prec(EXTEND, seq(field("function", $._postfix_level), field("arguments", $.arguments))),
 
-    arguments: ($) => seq("(", commaSep($._expression), ")"),
+    arguments: ($) => seq("(", commaSep(choice($._expression, $.hole)), ")"),
+
+    // A call with a hole is a function of the missing argument.
+    hole: (_) => "_",
 
     field_expression: ($) => seq(field("value", $._postfix_level), ".", field("field", $.identifier)),
 

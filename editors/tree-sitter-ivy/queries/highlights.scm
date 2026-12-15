@@ -51,6 +51,7 @@
 (field_pattern name: (identifier) @variable.other.member)
 (parameter pattern: (identifier) @variable.parameter)
 (wildcard) @variable.builtin
+(hole) @variable.builtin
 
 ; Keywords
 ["if" "then" "else" "match" "with" "end"] @keyword.control.conditional

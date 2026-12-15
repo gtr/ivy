@@ -4,7 +4,7 @@ use miette::{Diagnostic, NamedSource, Report};
 
 use ivy_eval::{CallSite, EvalError, Origin};
 use ivy_parse::{ModuleLoader, ParseError};
-use ivy_types::{TypeChecker, TypeError};
+use ivy_types::{ArityNote, TypeChecker, TypeError};
 
 fn report<E: Diagnostic + Send + Sync + 'static>(diagnostic: E, source: &str, filename: &str) {
     let report = Report::new(diagnostic).with_source_code(NamedSource::new(filename, source.to_string()));
@@ -112,6 +112,18 @@ pub(crate) fn print_type_error(error: TypeError, source: &str, filename: &str) {
         let module_source = module_source.clone();
         print_type_error(inner, &module_source, &file_path);
         return;
+    }
+    let mut error = error;
+    if let TypeError::ArityMismatch {
+        span,
+        note: Some(ArityNote::MissingOnlyArgument(_) | ArityNote::MissingLastArgument(_)),
+        ..
+    } = &mut error
+    {
+        // miette draws a label of several lines over a label inside it: the call's label keeps to its first line
+        if let Some(first_line) = source.get(span.start..span.end).and_then(|call| call.lines().next()) {
+            span.end = span.start + first_line.trim_end().len();
+        }
     }
     report(error, source, filename);
 }

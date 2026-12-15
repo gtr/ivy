@@ -1,0 +1,14 @@
+--- stdout
+--- stderr
+ivy::parse::unexpected_token
+
+  × Unexpected token: expected expression, found '_'
+   ╭─[ivy/tests/run/hole_outside_call.ivy:1:16]
+ 1 │ let pair = (1, _);
+   ·                ┬
+   ·                ╰── found '_' here
+   ╰────
+  help: `_` is a hole: it stands for one whole argument of a call, as in
+        `add(1, _)`. anywhere else, write a lambda
+
+--- exit 1

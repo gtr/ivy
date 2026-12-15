@@ -65,8 +65,8 @@ pub enum Type {
     /// Type variable (unknown, to be solved during inference)
     Var(TypeVar),
 
-    /// Function type: a -> b
-    Fun(Box<Type>, Box<Type>),
+    /// Function type: `a -> c`, `(a, b) -> c`, `() -> c`
+    Fun(Vec<Type>, Box<Type>),
 
     /// Tuple type: (a, b, c)
     Tuple(Vec<Type>),
@@ -79,9 +79,8 @@ pub enum Type {
 }
 
 impl Type {
-    /// Create a function type.
-    pub fn fun(from: Type, to: Type) -> Type {
-        Type::Fun(Box::new(from), Box::new(to))
+    pub fn fun(params: Vec<Type>, result: Type) -> Type {
+        Type::Fun(params, Box::new(result))
     }
 
     /// Create a list type.
@@ -117,9 +116,9 @@ impl Type {
             Type::Var(v) => {
                 vars.insert(*v);
             }
-            Type::Fun(a, b) => {
-                a.collect_free_vars(vars);
-                b.collect_free_vars(vars);
+            Type::Fun(params, result) => {
+                params.iter().for_each(|param| param.collect_free_vars(vars));
+                result.collect_free_vars(vars);
             }
             Type::Tuple(elems) => {
                 for elem in elems {
@@ -142,7 +141,7 @@ impl Type {
         match self {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit => false,
             Type::Var(v2) => *v2 == v,
-            Type::Fun(a, b) => a.contains_var(v) || b.contains_var(v),
+            Type::Fun(params, result) => params.iter().any(|param| param.contains_var(v)) || result.contains_var(v),
             Type::Tuple(elems) => elems.iter().any(|e| e.contains_var(v)),
             Type::List(elem) => elem.contains_var(v),
             Type::Named(_, args) => args.iter().any(|a| a.contains_var(v)),
@@ -182,7 +181,9 @@ impl Type {
             | (Type::Char, Type::Char)
             | (Type::Unit, Type::Unit) => true,
             (Type::Fun(p1, r1), Type::Fun(p2, r2)) => {
-                Self::overlaps_walk(p1, p2, subst) && Self::overlaps_walk(r1, r2, subst)
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
+                    && Self::overlaps_walk(r1, r2, subst)
             }
             (Type::Tuple(xs), Type::Tuple(ys)) => {
                 xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
@@ -202,9 +203,9 @@ impl Type {
     fn named_refs<'a>(&'a self, refs: &mut Vec<&'a TypeRef>) {
         match self {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {}
-            Type::Fun(a, b) => {
-                a.named_refs(refs);
-                b.named_refs(refs);
+            Type::Fun(params, result) => {
+                params.iter().for_each(|param| param.named_refs(refs));
+                result.named_refs(refs);
             }
             Type::Tuple(elems) => elems.iter().for_each(|e| e.named_refs(refs)),
             Type::List(elem) => elem.named_refs(refs),
@@ -221,7 +222,7 @@ impl Type {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {
                 self.clone()
             }
-            Type::Fun(a, b) => Type::fun(qualify(a), qualify(b)),
+            Type::Fun(params, result) => Type::fun(params.iter().map(qualify).collect(), qualify(result)),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(qualify).collect()),
             Type::List(elem) => Type::list(qualify(elem)),
             Type::Named(r, args) => {
@@ -283,10 +284,12 @@ impl Type {
                 });
                 Type::Var(normalized)
             }
-            Type::Fun(a, b) => {
-                let a_norm = a.normalize_with_mapping(mapping, next_id);
-                let b_norm = b.normalize_with_mapping(mapping, next_id);
-                Type::fun(a_norm, b_norm)
+            Type::Fun(params, result) => {
+                let params_norm = params
+                    .iter()
+                    .map(|param| param.normalize_with_mapping(mapping, next_id))
+                    .collect();
+                Type::fun(params_norm, result.normalize_with_mapping(mapping, next_id))
             }
             Type::Tuple(elems) => {
                 let elems_norm: Vec<Type> = elems
@@ -317,10 +320,32 @@ impl fmt::Display for Type {
             Type::Char => write!(f, "Char"),
             Type::Unit => write!(f, "()"),
             Type::Var(v) => write!(f, "{}", v),
-            Type::Fun(a, b) => match a.as_ref() {
-                Type::Fun(_, _) => write!(f, "({}) -> {}", a, b),
-                _ => write!(f, "{} -> {}", a, b),
-            },
+            Type::Fun(params, result) => {
+                match &params[..] {
+                    [param @ (Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::String
+                    | Type::Char
+                    | Type::Var(_)
+                    | Type::List(_)
+                    | Type::Named(_, _))] => write!(f, "{param}")?,
+                    _ => {
+                        write!(f, "(")?;
+                        for (i, param) in params.iter().enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{param}")?;
+                        }
+                        write!(f, ")")?;
+                    }
+                }
+                match **result {
+                    Type::Fun(_, _) => write!(f, " -> ({result})"),
+                    _ => write!(f, " -> {result}"),
+                }
+            }
             Type::Tuple(elems) => {
                 write!(f, "(")?;
                 for (i, elem) in elems.iter().enumerate() {
@@ -370,7 +395,7 @@ impl fmt::Display for TraitConstraint {
     }
 }
 
-/// A type scheme (polymorphic type): forall a b. C => a -> b -> a
+/// A type scheme (polymorphic type): forall a b. C => (a, b) -> a
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheme {
     /// Bound (quantified) type variables
@@ -494,9 +519,9 @@ mod tests {
     #[test]
     fn test_type_display() {
         assert_eq!(Type::Int.to_string(), "Int");
-        assert_eq!(Type::fun(Type::Int, Type::Bool).to_string(), "Int -> Bool");
+        assert_eq!(Type::fun(vec![Type::Int], Type::Bool).to_string(), "Int -> Bool");
         assert_eq!(
-            Type::fun(Type::fun(Type::Int, Type::Int), Type::Bool).to_string(),
+            Type::fun(vec![Type::fun(vec![Type::Int], Type::Int)], Type::Bool).to_string(),
             "(Int -> Int) -> Bool"
         );
         assert_eq!(Type::list(Type::Int).to_string(), "[Int]");
@@ -514,7 +539,7 @@ mod tests {
         let a = TypeVar(0);
         let b = TypeVar(1);
 
-        let ty = Type::fun(Type::Var(a), Type::Var(b));
+        let ty = Type::fun(vec![Type::Var(a)], Type::Var(b));
         let vars = ty.free_vars();
         assert!(vars.contains(&a));
         assert!(vars.contains(&b));
@@ -526,7 +551,7 @@ mod tests {
         let a = TypeVar(0);
         let b = TypeVar(1);
 
-        let scheme = Scheme::poly(vec![a], Type::fun(Type::Var(a), Type::Var(b)));
+        let scheme = Scheme::poly(vec![a], Type::fun(vec![Type::Var(a)], Type::Var(b)));
         let vars = scheme.free_vars();
         assert!(!vars.contains(&a));
         assert!(vars.contains(&b));
@@ -538,7 +563,7 @@ mod tests {
         let a = TypeVar(0);
         let b = TypeVar(1);
 
-        let ty = Type::fun(Type::Var(a), Type::Int);
+        let ty = Type::fun(vec![Type::Var(a)], Type::Int);
         assert!(ty.contains_var(a));
         assert!(!ty.contains_var(b));
     }
@@ -553,12 +578,12 @@ mod tests {
             module: None,
         };
         let ty = Type::fun(
-            Type::Var(v100),
+            vec![Type::Var(v100)],
             Type::Named(result.clone(), vec![Type::Var(v100), Type::Var(v200)]),
         );
         let normalized = ty.normalize();
         let expected = Type::fun(
-            Type::Var(TypeVar(0)),
+            vec![Type::Var(TypeVar(0))],
             Type::Named(result, vec![Type::Var(TypeVar(0)), Type::Var(TypeVar(1))]),
         );
         assert_eq!(normalized, expected);
@@ -570,10 +595,10 @@ mod tests {
         let v50 = TypeVar(50);
         let v60 = TypeVar(60);
         let ty = Type::fun(
-            Type::Tuple(vec![Type::Var(v50), Type::Var(v60)]),
+            vec![Type::Tuple(vec![Type::Var(v50), Type::Var(v60)])],
             Type::Tuple(vec![Type::Var(v60), Type::Var(v50)]),
         );
         let normalized = ty.normalize();
-        assert_eq!(normalized.to_string(), "(a, b) -> (b, a)");
+        assert_eq!(normalized.to_string(), "((a, b)) -> (b, a)");
     }
 }

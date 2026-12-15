@@ -40,8 +40,17 @@ pub fn unify_with_subst(t1: &Type, t2: &Type, subst: &mut Subst, span: Span) -> 
         (ty, Type::Var(v)) => bind_var(*v, ty, subst, span),
 
         // Function types: unify parameter and return types
-        (Type::Fun(a1, r1), Type::Fun(a2, r2)) => {
-            unify_with_subst(a1, a2, subst, span)?;
+        (Type::Fun(params1, r1), Type::Fun(params2, r2)) => {
+            if params1.len() != params2.len() {
+                return Err(TypeError::parameter_count_mismatch(
+                    (t1.clone(), params1.len()),
+                    (t2.clone(), params2.len()),
+                    span,
+                ));
+            }
+            for (p1, p2) in params1.iter().zip(params2.iter()) {
+                unify_with_subst(p1, p2, subst, span)?;
+            }
             unify_with_subst(r1, r2, subst, span)
         }
 
@@ -150,8 +159,8 @@ mod tests {
         let a = TypeVar(0);
         let b = TypeVar(1);
 
-        let t1 = Type::fun(Type::Var(a), Type::Int);
-        let t2 = Type::fun(Type::Bool, Type::Var(b));
+        let t1 = Type::fun(vec![Type::Var(a)], Type::Int);
+        let t2 = Type::fun(vec![Type::Bool], Type::Var(b));
 
         let result = unify(&t1, &t2, span());
         assert!(result.is_ok());
@@ -231,18 +240,18 @@ mod tests {
 
     #[test]
     fn test_unify_complex() {
-        // (a -> b) -> [a] -> [b] unified with (Int -> Bool) -> [Int] -> c
+        // (a -> b, [a]) -> [b] unified with (Int -> Bool, [Int]) -> c
         let a = TypeVar(0);
         let b = TypeVar(1);
         let c = TypeVar(2);
 
         let t1 = Type::fun(
-            Type::fun(Type::Var(a), Type::Var(b)),
-            Type::fun(Type::list(Type::Var(a)), Type::list(Type::Var(b))),
+            vec![Type::fun(vec![Type::Var(a)], Type::Var(b)), Type::list(Type::Var(a))],
+            Type::list(Type::Var(b)),
         );
         let t2 = Type::fun(
-            Type::fun(Type::Int, Type::Bool),
-            Type::fun(Type::list(Type::Int), Type::Var(c)),
+            vec![Type::fun(vec![Type::Int], Type::Bool), Type::list(Type::Int)],
+            Type::Var(c),
         );
 
         let result = unify(&t1, &t2, span());

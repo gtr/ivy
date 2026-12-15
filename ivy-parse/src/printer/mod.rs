@@ -8,8 +8,8 @@ use std::ptr;
 
 use ivy_syntax::decl::{ImportKind, TraitItem, Variant};
 use ivy_syntax::{
-    BinOp, Decl, Expr, FieldInit, FnBody, FnDecl, Ident, Literal, MatchArm, Param, Pattern, Program, Span, Spanned,
-    TypeBody, TypeExpr, UnaryOp,
+    Arg, BinOp, Decl, Expr, FieldInit, FnBody, FnDecl, Ident, Literal, MatchArm, Param, Pattern, Program, Span,
+    Spanned, TypeBody, TypeExpr, UnaryOp,
 };
 
 use crate::error::ParseResult;
@@ -214,7 +214,6 @@ impl Printer<'_> {
     fn hang(&mut self, head: Doc, body: &Spanned<Expr>) -> Doc {
         let commented = self.has_comments_before(body.span.start);
         let let_in = self.is(body.span, Sugar::LetIn);
-        let pipe = self.is(body.span, Sugar::Pipe);
         let printed = shared(self.expr(body));
         let hugged = concat([text(" "), printed.clone()]);
         let hung = group(nest(concat([Doc::Line, printed.clone()])));
@@ -223,7 +222,7 @@ impl Printer<'_> {
             Expr::List { .. } | Expr::Tuple { .. } | Expr::Record { .. } => hugged,
             Expr::Match { .. } => Doc::Choice(Box::new(hugged), Box::new(hung)),
             Expr::Do { .. } if !let_in => Doc::Choice(Box::new(hugged), Box::new(hung)),
-            Expr::Call { .. } | Expr::RecordUpdate { .. } if !pipe => Doc::Hang(Box::new(printed)),
+            Expr::Call { .. } | Expr::RecordUpdate { .. } => Doc::Hang(Box::new(printed)),
             _ => hung,
         };
         concat([head, tail])
@@ -525,15 +524,12 @@ impl Printer<'_> {
                 ]);
                 self.hang(head, body)
             }
-            Expr::Call { .. } if self.is(expr.span, Sugar::Pipe) => {
+            Expr::Pipe { .. } => {
                 let mut stages = Vec::new();
                 let mut input = expr;
-                while let Expr::Call { callee, args } = &input.node {
-                    if !self.is(input.span, Sugar::Pipe) {
-                        break;
-                    }
-                    stages.push(&**callee);
-                    input = &args[0];
+                while let Expr::Pipe { input: earlier, stage } = &input.node {
+                    stages.push(&**stage);
+                    input = earlier;
                 }
                 let input = self.expr(input);
                 let mut docs = Vec::new();
@@ -543,17 +539,22 @@ impl Printer<'_> {
                 group(concat([input, nest(concat(docs))]))
             }
             Expr::Call { callee, args } => {
-                let breaks =
-                    self.breaks_after(self.token_after(callee.span.end, "("), args.first().map(|arg| arg.span));
+                let breaks = self.breaks_after(self.token_after(callee.span.end, "("), args.first().map(Arg::span));
                 let callee = self.expr(callee);
-                let printed: Vec<_> = args.iter().map(|arg| shared(self.expr(arg))).collect();
+                let printed: Vec<_> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Arg::Expr(arg) => shared(self.expr(arg)),
+                        Arg::Hole(span) => shared(concat([self.comments(span.start), text("_")])),
+                    })
+                    .collect();
                 let delimited = self.delimited(text("("), printed.clone(), Doc::SoftLine, expr.span.end, ")", breaks);
                 let hugs_lambda = matches!(
                     args.last(),
-                    Some(Spanned {
+                    Some(Arg::Expr(Spanned {
                         node: Expr::Lambda { .. },
                         ..
-                    })
+                    }))
                 );
                 if breaks == Break::Always || !hugs_lambda {
                     return concat([callee, delimited]);
@@ -714,8 +715,11 @@ impl Printer<'_> {
             match &part.node {
                 Expr::Lit(Literal::String(s)) => docs.push(text(escape(s, '"'))),
                 Expr::Call { args, .. } => {
+                    let [Arg::Expr(shown)] = &args[..] else {
+                        unreachable!("the parser wraps each interpolated expression in a call with one argument");
+                    };
                     let hole_end = parts.get(index + 1).map_or(expr.span.end, |next| next.span.start);
-                    docs.extend([text("{"), self.expr(&args[0])]);
+                    docs.extend([text("{"), self.expr(shown)]);
                     if self.has_comments_before(hole_end) {
                         docs.extend([text(" "), self.comments(hole_end)]);
                     }
@@ -911,10 +915,19 @@ fn type_text(ty: &Spanned<TypeExpr>) -> String {
     match &ty.node {
         TypeExpr::Named(name) => name.to_string(),
         TypeExpr::Var(name) => name.name.clone(),
-        TypeExpr::Function { param, result } => match param.node {
-            TypeExpr::Function { .. } => format!("({}) -> {}", type_text(param), type_text(result)),
-            _ => format!("{} -> {}", type_text(param), type_text(result)),
-        },
+        TypeExpr::Function { params, result } => {
+            let params = match &params[..] {
+                [Spanned {
+                    node: TypeExpr::Named(_) | TypeExpr::Var(_) | TypeExpr::Apply { .. } | TypeExpr::List { .. },
+                    ..
+                }] => types(params),
+                _ => format!("({})", types(params)),
+            };
+            match result.node {
+                TypeExpr::Function { .. } => format!("{params} -> ({})", type_text(result)),
+                _ => format!("{params} -> {}", type_text(result)),
+            }
+        }
         TypeExpr::Apply { base, args } => format!("{base}<{}>", types(args)),
         TypeExpr::Tuple { elements } => format!("({})", types(elements)),
         TypeExpr::List { element } => format!("[{}]", type_text(element)),

@@ -262,6 +262,124 @@ mod interpreter_tests {
     }
 
     #[test]
+    fn test_a_pipe_runs_its_input_before_its_stage() {
+        let code = "let mut order = \"\";\n\
+                    fn mark(label, value) => do { order = order ++ label; value };\n\
+                    fn subtract(left, right) => left - right;\n\
+                    let difference = mark(\"input \", 10) |> subtract(mark(\"argument \", 3));\n\
+                    let staged = mark(\"second input \", 1) |> (mark(\"stage\", fn (number) => number + 1));\n\
+                    (difference, staged, order);";
+        let Ok(Value::Tuple(values)) = run(code) else {
+            panic!("expected a tuple");
+        };
+        assert!(
+            matches!(&values[..], [Value::Int(-7), Value::Int(2), Value::String(order)]
+                if &**order == "input argument second input stage"),
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_failed_piped_call_points_at_the_stage() {
+        let code = "\"stop\" |> panic;";
+        let stage = code.find("panic").unwrap();
+        assert!(matches!(
+            run(code),
+            Err(Failure::Run(EvalError::Panic { span, .. })) if (span.start, span.end) == (stage, stage + "panic".len())
+        ));
+    }
+
+    #[test]
+    fn test_a_call_with_a_hole_runs_its_other_arguments_once() {
+        let code = "let mut order = \"\";\n\
+                    fn mark(label, value) => do { order = order ++ label; value };\n\
+                    fn subtract(left, right) => left - right;\n\
+                    let mut rate = 10;\n\
+                    let fromTen = subtract(mark(\"made \", rate), _);\n\
+                    rate = 20;\n\
+                    (fromTen(1), fromTen(2), order);";
+        let Ok(Value::Tuple(values)) = run(code) else {
+            panic!("expected a tuple");
+        };
+        assert!(
+            matches!(&values[..], [Value::Int(9), Value::Int(8), Value::String(order)] if &**order == "made "),
+            "{values:?}"
+        );
+        let reassigned = "let mut rate = 10;\nfn subtract(left, right) => left - right;\n\
+                     let fromRate = subtract(rate, _);\nrate = 20;\nfromRate(1);";
+        assert!(matches!(run(reassigned), Ok(Value::Int(9))));
+    }
+
+    #[test]
+    fn test_a_call_with_a_hole_reads_a_local_before_a_later_argument_assigns_it() {
+        let argument = "fn three(first, second, third) => (first, second, third);\n\
+                        let result = do {\n\
+                          let mut count = 1;\n\
+                          let build = three(count, do { count = 2; 10 }, _);\n\
+                          build(0)\n\
+                        };\n\
+                        result;";
+        assert_eq!(
+            run(argument).unwrap_or_else(|_| panic!("failed")).to_string(),
+            "(1, 10, 0)"
+        );
+        let callee = "fn add(left, right) => left + right;\n\
+                      fn subtract(left, right) => left - right;\n\
+                      let result = do {\n\
+                        let mut operation = add;\n\
+                        let build = operation(do { operation = subtract; 10 }, _);\n\
+                        build(1)\n\
+                      };\n\
+                      result;";
+        assert_eq!(run(callee).unwrap_or_else(|_| panic!("failed")).to_string(), "11");
+    }
+
+    #[test]
+    fn test_holes_in_calls_and_pipe_stages() {
+        let subtract = "fn subtract(left, right) => left - right;\n";
+        let cases = [
+            ("[1, 2, 3] |> map(subtract(_, 1));", "[0, 1, 2]"),
+            ("10 |> subtract(_, 3);", "7"),
+            ("10 |> subtract(3, _);", "-7"),
+            ("10 |> (subtract(_, 3));", "7"),
+            ("type Pair<a, b> = Pair(a, b);\nPair(_, 2)(1);", "Pair(1, 2)"),
+            ("[1, 2] |> map(Some(_));", "[Some(1), Some(2)]"),
+            ("show(_)(5);", "5"),
+            ("__intToString(_)(5);", "5"),
+        ];
+        for (code, expected) in cases {
+            let value = run(&format!("{subtract}{code}")).unwrap_or_else(|_| panic!("{code} failed"));
+            assert_eq!(value.to_string(), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn test_a_pipe_into_a_hole_runs_its_input_first() {
+        let code = "let mut order = \"\";\n\
+                    fn mark(label, value) => do { order = order ++ label; value };\n\
+                    fn subtract(left, right) => left - right;\n\
+                    let difference = mark(\"input \", 10) |> subtract(_, mark(\"argument\", 3));\n\
+                    (difference, order);";
+        let Ok(Value::Tuple(values)) = run(code) else {
+            panic!("expected a tuple");
+        };
+        assert!(
+            matches!(&values[..], [Value::Int(7), Value::String(order)] if &**order == "input argument"),
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_pipe_in_tail_position_is_a_tail_call() {
+        let named = "fn countdown(0) => 0;\nfn countdown(count) => count - 1 |> countdown;\ncountdown(1000000);";
+        assert!(matches!(run(named), Ok(Value::Int(0))));
+        let with_arguments = "fn count(0, total) => total;\n\
+                              fn count(remaining, total) => total + 1 |> count(remaining - 1);\n\
+                              count(1000000, 0);";
+        assert!(matches!(run(with_arguments), Ok(Value::Int(1000000))));
+    }
+
+    #[test]
     fn test_char_builtins() {
         assert!(matches!(
             run_without_prelude("__charIsDigit('7');"),
@@ -536,32 +654,38 @@ mod interpreter_tests {
     }
 
     #[test]
-    fn test_partial_application() {
-        assert!(matches!(
-            run("fn add(x, y) => x + y; let add5 = add(5); add5(3);"),
-            Ok(Value::Int(8))
-        ));
-        assert!(matches!(run("fn add(x, y) => x + y; add(1)(2);"), Ok(Value::Int(3))));
-        assert!(matches!(
-            run("fn foo(a, b, c) => a + b + c; foo(1)(2)(3);"),
-            Ok(Value::Int(6))
-        ));
-        assert!(matches!(
-            run("fn foo(a, b, c) => a + b + c; foo(1, 2)(3);"),
-            Ok(Value::Int(6))
-        ));
-        assert!(matches!(
-            run("fn foo(a, b, c) => a + b + c; foo(1)(2, 3);"),
-            Ok(Value::Int(6))
-        ));
-        assert!(matches!(
-            run("fn makeAdder(x) => fn (y) => x + y; makeAdder(10)(5);"),
-            Ok(Value::Int(15))
-        ));
-        assert!(matches!(
-            run("fn makeAdder(x) => fn (y) => x + y; makeAdder(10, 5);"),
-            Ok(Value::Int(15))
-        ));
+    fn test_a_hole_applies_a_function_in_two_steps() {
+        let cases = [
+            (
+                "fn add(left, right) => left + right; let addFive = add(5, _); addFive(3);",
+                8,
+            ),
+            ("fn add(left, right) => left + right; add(1, _)(2);", 3),
+            (
+                "fn total(first, second, third) => first + second * third; total(1, _, 3)(2);",
+                7,
+            ),
+            (
+                "fn makeAdder(amount) => fn (number) => number + amount; makeAdder(10)(5);",
+                15,
+            ),
+            ("fn five() => 5; five() + 1;", 6),
+        ];
+        for (code, expected) in cases {
+            assert!(
+                matches!(run(code), Ok(Value::Int(value)) if value == expected),
+                "{code}"
+            );
+        }
+        let rejected = [
+            "fn add(left, right) => left + right; let addFive = add(5); addFive(3);",
+            "fn add(left, right) => left + right; add(1)(2);",
+            "fn makeAdder(amount) => fn (number) => number + amount; makeAdder(10, 5);",
+            "fn five() => 5; five + 1;",
+        ];
+        for code in rejected {
+            assert!(matches!(run(code), Err(Failure::Check)), "{code}");
+        }
     }
 
     #[test]
@@ -571,7 +695,7 @@ mod interpreter_tests {
 
     #[test]
     fn test_a_constructor_applied_in_two_steps() {
-        let code = "type Pair = Pair(Int, String); let half = Pair(1); half(\"x\");";
+        let code = "type Pair = Pair(Int, String); let half = Pair(1, _); half(\"x\");";
         assert_eq!(run(code).unwrap().to_string(), "Pair(1, x)");
     }
 
@@ -899,7 +1023,7 @@ mod interpreter_tests {
                     type Wrap = Wrap(Int); \
                     fn double(number: Int): Int => number * 2; \
                     fn add(first: Int, second: Int): Int => first + second; \
-                    [describe(fn (number: Int) => number + 1), describe(double), describe(add(1)), describe(__abs)];";
+                    [describe(fn (number: Int) => number + 1), describe(double), describe(add(1, _)), describe(__abs)];";
         assert_eq!(
             run(code).unwrap().to_string(),
             "[callable, callable, callable, callable]"
@@ -1011,6 +1135,39 @@ mod interpreter_tests {
         run("fn twice(number) => step(step(number));");
         run("fn step(number) => number * 10;");
         assert!(matches!(run("twice(2);"), Value::Int(200)));
+    }
+
+    #[test]
+    fn test_a_caller_of_a_function_redefined_with_other_parameters_stops() {
+        // (redefinition, what the older caller's `add(number, 1)` fails with)
+        let cases = [
+            ("fn add(left) => left * 100;", Some(("1 argument", "2"))),
+            ("fn add(left) => fn (right) => left * right;", Some(("1 argument", "2"))),
+            ("fn add(first, second, third) => first;", Some(("3 arguments", "2"))),
+            ("fn add() => 1;", Some(("0 arguments", "2"))),
+            ("type Sum = Sum(Int); let add = Sum;", Some(("1 argument", "2"))),
+            ("let add = show;", Some(("1 argument", "2"))),
+            ("let add = fn (number) => number;", Some(("1 argument", "2"))),
+            ("fn add(left, right) => left - right;", None),
+        ];
+        for (redefinition, expected_error) in cases {
+            let mut repl = Repl::with_prelude(vec![]);
+            repl.run("fn add(left, right) => left + right; fn useAdd(number) => add(number, 1);")
+                .unwrap();
+            repl.run(redefinition).unwrap();
+            let failure = match anywhere(repl.run("useAdd(1);")) {
+                Ok(value) => {
+                    assert!(matches!(value, Value::Int(0)), "{redefinition}: {value:?}");
+                    None
+                }
+                Err(Failure::Run(EvalError::IllTyped { expected, found, .. })) => Some((expected, found)),
+                Err(other) => panic!("{redefinition}: {other:?}"),
+            };
+            let failure = failure
+                .as_ref()
+                .map(|(expected, found)| (expected.as_str(), found.as_str()));
+            assert_eq!(failure, expected_error, "{redefinition}");
+        }
     }
 
     #[test]
