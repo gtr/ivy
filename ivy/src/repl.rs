@@ -9,10 +9,14 @@ use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
-use rustyline::validate::Validator;
-use rustyline::{Context, Editor, Helper};
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{
+    Cmd, ConditionalEventHandler, Config, Context, Editor, Event, EventContext, EventHandler, Helper, KeyCode,
+    KeyEvent, Modifiers, Movement, RepeatCount,
+};
 
 use ivy_eval::{Interpreter, Value};
+use ivy_parse::token::TokenKind;
 use ivy_parse::{ModuleLoader, ParseError};
 use ivy_syntax::{collect_pattern_idents, Decl, Program};
 use ivy_types::{Binding, MissingIn, TypeChecker, TypeEnv, TypeError};
@@ -126,10 +130,35 @@ fn clause_group(program: &Program) -> Option<String> {
     names.all(|name| name == Some(first)).then(|| first.to_string())
 }
 
+fn parse_input(input: &str) -> Result<(Program, String), ParseError> {
+    match ivy_parse::parse(input) {
+        Ok(program) => Ok((program, input.to_string())),
+        Err(error) => {
+            let source = format!("{input};");
+            ivy_parse::parse(&source)
+                .map(|program| (program, source))
+                .map_err(|_| error)
+        }
+    }
+}
+
+fn is_unfinished(input: &str) -> bool {
+    if input.trim_start().starts_with(':') {
+        return false;
+    }
+    match parse_input(input) {
+        Ok(_) => false,
+        Err(error) => is_incomplete_input(input, &error),
+    }
+}
+
 /// Check if input is incomplete (has unclosed delimiters or ends with continuation).
 /// TODO(gtr): this can def be done better
 fn is_incomplete_input(input: &str, error: &ParseError) -> bool {
     match error {
+        ParseError::UnexpectedToken {
+            found: TokenKind::Eof, ..
+        } => true,
         ParseError::UnexpectedEof { .. } => true,
         ParseError::Unterminated { .. } => true,
         _ => {
@@ -163,6 +192,10 @@ fn is_incomplete_input(input: &str, error: &ParseError) -> bool {
         }
     }
 }
+
+const PROMPT: &str = "ivy> ";
+const CONTINUATION_PROMPT: &str = "...> ";
+const _: () = assert!(PROMPT.len() == CONTINUATION_PROMPT.len());
 
 fn print_greeting() {
     print!("{}", GREEN);
@@ -389,7 +422,8 @@ fn print_env(type_env: &TypeEnv) {
 pub(crate) fn repl(no_prelude: bool) {
     print_greeting();
 
-    let mut rl: Editor<IvyHelper, DefaultHistory> = match Editor::new() {
+    let config = Config::builder().indent_size(INDENT).build();
+    let mut rl: Editor<IvyHelper, DefaultHistory> = match Editor::with_config(config) {
         Ok(rl) => rl,
         Err(e) => {
             eprintln!("Failed to initialize REPL: {}", e);
@@ -397,6 +431,14 @@ pub(crate) fn repl(no_prelude: bool) {
         }
     };
     rl.set_helper(Some(IvyHelper::new()));
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Enter, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(IndentOnEnter)),
+    );
+    rl.bind_sequence(
+        KeyEvent(KeyCode::Backspace, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(DedentOnBackspace)),
+    );
 
     let history_path = env::var_os("HOME").map(|home| Path::new(&home).join(".ivy_history"));
     if let Some(path) = &history_path {
@@ -417,9 +459,9 @@ pub(crate) fn repl(no_prelude: bool) {
         }
 
         let prompt = if continuation || block.is_some() {
-            format!("{}...>{} ", GREEN, RESET)
+            format!("{GREEN}{CONTINUATION_PROMPT}{RESET}")
         } else {
-            format!("{}ivy>{} ", GREEN, RESET)
+            format!("{GREEN}{PROMPT}{RESET}")
         };
 
         match rl.readline(&prompt) {
@@ -579,12 +621,7 @@ pub(crate) fn repl(no_prelude: bool) {
                 }
 
                 let _ = rl.add_history_entry(&input_buffer);
-                let result = ivy_parse::parse(&input_buffer)
-                    .map(|program| (program, input_buffer.clone()))
-                    .or_else(|_| {
-                        let source = format!("{};", input_buffer);
-                        ivy_parse::parse(&source).map(|program| (program, source))
-                    });
+                let result = parse_input(&input_buffer);
                 let source_for_errors = input_buffer.clone();
 
                 match result {
@@ -773,9 +810,82 @@ impl Hinter for IvyHelper {
 }
 
 impl Highlighter for IvyHelper {}
-impl Validator for IvyHelper {}
+impl Validator for IvyHelper {
+    fn validate(&self, ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        Ok(if is_unfinished(ctx.input()) {
+            ValidationResult::Incomplete
+        } else {
+            ValidationResult::Valid(None)
+        })
+    }
+}
 
 impl Helper for IvyHelper {}
+
+const INDENT: usize = 4;
+
+const OPENING_WORDS: &[&str] = &["with", "then", "else", "in"];
+const OPENING_SYMBOLS: &[&str] = &["=>", "=", "{", "(", "["];
+
+fn last_line(text: &str) -> &str {
+    &text[text.rfind('\n').map_or(0, |newline| newline + 1)..]
+}
+
+const BLOCK_KEYWORDS: &[&str] = &["match", "if", "do"];
+
+fn next_indent(before: &str, prompt_width: usize) -> usize {
+    let line = last_line(before);
+    let offset = if before.contains('\n') { 0 } else { prompt_width };
+    let indent = offset + line.len() - line.trim_start_matches(' ').len();
+    let last_word = line.split_whitespace().last().unwrap_or_default();
+    let opens = OPENING_WORDS.contains(&last_word) || OPENING_SYMBOLS.iter().any(|symbol| last_word.ends_with(symbol));
+    if !opens {
+        return indent;
+    }
+    match last_block_keyword(line) {
+        Some(at) => offset + line[..at].chars().count(),
+        None => indent + INDENT,
+    }
+}
+
+fn last_block_keyword(line: &str) -> Option<usize> {
+    let is_word = |at: usize, len: usize| {
+        !line[..at].chars().next_back().is_some_and(is_ident_char)
+            && !line[at + len..].chars().next().is_some_and(is_ident_char)
+    };
+    BLOCK_KEYWORDS
+        .iter()
+        .flat_map(|keyword| {
+            line.match_indices(keyword)
+                .filter(|&(at, _)| is_word(at, keyword.len()))
+                .map(|(at, _)| at)
+        })
+        .max()
+}
+
+fn backspace_dedents(before_cursor: &str, after_cursor: &str) -> bool {
+    let line = last_line(before_cursor);
+    !line.is_empty() && line.bytes().all(|byte| byte == b' ') && !after_cursor.contains('\n')
+}
+
+struct IndentOnEnter;
+
+impl ConditionalEventHandler for IndentOnEnter {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
+        let before = &ctx.line()[..ctx.pos()];
+        let indent = next_indent(before, PROMPT.len());
+        is_unfinished(ctx.line()).then(|| Cmd::Insert(1, format!("\n{}", " ".repeat(indent))))
+    }
+}
+
+struct DedentOnBackspace;
+
+impl ConditionalEventHandler for DedentOnBackspace {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
+        let (before, after) = ctx.line().split_at(ctx.pos());
+        backspace_dedents(before, after).then_some(Cmd::Dedent(Movement::WholeLine))
+    }
+}
 
 #[cfg(test)]
 mod tests {
