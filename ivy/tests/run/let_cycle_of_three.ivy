@@ -1,0 +1,7 @@
+let table = buildTable(10);
+fn buildTable(size) => fillTable(size, []);
+fn fillTable(0, rows) => rows;
+fn fillTable(size, rows) => do {
+  let longer = [size, ..table];
+  fillTable(size - 1, longer)
+};

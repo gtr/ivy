@@ -1,0 +1,66 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn double(0) => 0;
+fn double(number) => number * 2;
+double(4);
+let between = 1;
+fn double(number) => number + number + between;
+double(4);
+fn double(0) => 0; let again = 2; fn double(number) => number * again;
+double(4);
+fn add(left, right) => left + right; fn useAdd(number) => add(number, 1);
+useAdd(1);
+fn add(left) => left * 100;
+useAdd(1);
+1 + 1;
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+`double` needs a clause that takes any value: waiting for its other clauses
+8
+1
+9
+9
+2
+2
+--- stderr
+ivy::types::duplicate_definition
+
+  × duplicate definition: double
+   ╭─[<repl:7>:1:38]
+ 1 │ fn double(0) => 0; let again = 2; fn double(number) => number * again;
+   ·    ───┬──                            ───┬──
+   ·       │                                 ╰── `double` is defined again here
+   ·       ╰── first defined here
+   ╰────
+  help: the clauses of `double` must be together, with nothing else between
+        them. move this one up to the others, or give it a new name
+
+ivy::eval::ill_typed
+
+  × Type mismatch at run time: expected 1 argument, found 2
+   ╭─[<repl:9>:1:59]
+ 1 │ fn add(left, right) => left + right; fn useAdd(number) => add(number, 1);
+   ·                                                           ───────┬──────
+   ·                                                                  ╰── expected 1 argument
+   ╰────
+  help: the checker accepted this program, and it still went wrong here. two
+        known gaps do that: a name or type redefined in the REPL while older
+        code or values still use the old one, and a trait with impls that
+        differ only in their type arguments, such as `Option<Int>` and
+        `Option<Bool>`. anything else is a bug in ivy, not in your program
+
+  called from <repl:12>:1:1
+
+--- exit 0

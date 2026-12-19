@@ -55,12 +55,12 @@ pub enum EvalError {
         span: Span,
     },
 
-    // TODO(gtr): a trait whose own type isn't its methods' first parameter is dispatched on the first argument. a
-    // method then gets values of another type and lands here, from a file too
+    // TODO(gtr): impls for `Option<Int>` and `Option<Bool>` share one slot at run time and the later one wins. its
+    // methods then get the other's values and land here, from a file too
     #[error("Pattern match failed: no matching clause")]
     #[diagnostic(
         code(ivy::eval::match_failed),
-        help("the checker saw these patterns cover every case, and this value still matched none. two known gaps do that: a value made before its type was redeclared, and a method of a trait whose own type isn't its first parameter")
+        help("the checker saw these patterns cover every case, and this value still matched none. two known gaps do that: a value made before its type was redeclared, and a trait with impls that differ only in their type arguments, such as `Option<Int>` and `Option<Bool>`")
     )]
     MatchFailed {
         #[label("no pattern matched this value")]

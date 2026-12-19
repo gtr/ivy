@@ -1,0 +1,22 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let total = total + 1;
+println(total);
+
+--- stdout
+--- stderr
+ivy::types::cyclic_definition
+
+  × cyclic definition: total -> total
+   ╭─[ivy/tests/run/let_uses_itself.ivy:1:13]
+ 1 │ let total = total + 1;
+   ·             ──┬──
+   ·               ╰── `total` is used in its own definition
+ 2 │ println(total);
+   ╰────
+  help: a top-level `let` can't use its own value. give this one a new name,
+        or rebind `total` with a local `let` inside a `do`
+
+--- exit 1

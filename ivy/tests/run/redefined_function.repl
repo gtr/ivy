@@ -1,0 +1,13 @@
+fn double(0) => 0;
+fn double(number) => number * 2;
+double(4);
+let between = 1;
+fn double(number) => number + number + between;
+double(4);
+fn double(0) => 0; let again = 2; fn double(number) => number * again;
+double(4);
+fn add(left, right) => left + right; fn useAdd(number) => add(number, 1);
+useAdd(1);
+fn add(left) => left * 100;
+useAdd(1);
+1 + 1;

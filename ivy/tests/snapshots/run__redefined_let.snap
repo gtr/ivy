@@ -1,0 +1,38 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let total = 1;
+let total = total + 1;
+total;
+let total = do { let total = 1; total + 1 };
+total;
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+1
+1
+2
+2
+--- stderr
+ivy::types::cyclic_definition
+
+  × cyclic definition: total -> total
+   ╭─[<repl:2>:1:13]
+ 1 │ let total = total + 1;
+   ·             ──┬──
+   ·               ╰── `total` is used in its own definition
+   ╰────
+  help: a top-level `let` can't use its own value. give this one a new name,
+        or rebind `total` with a local `let` inside a `do`
+
+--- exit 0

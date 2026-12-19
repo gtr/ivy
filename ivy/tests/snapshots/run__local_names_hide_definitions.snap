@@ -1,0 +1,23 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn twoTypes() => (wrap(1, 0), wrap("a", 0));
+fn wrap(value, twoTypes) => do { let ignored = twoTypes; value };
+println(twoTypes());
+
+let size = do { let size = 3; size + 1 };
+let apply = fn (apply) => apply;
+let width = match Some(size) with | Some(width) if width > 2 => width | _ => 0 end;
+println((size, apply(5), width));
+
+let base = grow(1);
+fn grow(base) => base + 1;
+println(base);
+
+--- stdout
+(1, a)
+(4, 5, 4)
+2
+--- stderr
+--- exit 0

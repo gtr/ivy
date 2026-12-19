@@ -1,0 +1,35 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let table = buildTable(10);
+fn buildTable(size) => fillTable(size, []);
+fn fillTable(0, rows) => rows;
+fn fillTable(size, rows) => do {
+  let longer = [size, ..table];
+  fillTable(size - 1, longer)
+};
+
+--- stdout
+--- stderr
+ivy::types::cyclic_definition
+
+  × cyclic definition: table -> buildTable -> fillTable -> table
+   ╭─[ivy/tests/run/let_cycle_of_three.ivy:1:13]
+ 1 │ let table = buildTable(10);
+   ·             ─────┬────
+   ·                  ╰── `table` uses `buildTable` here
+ 2 │ fn buildTable(size) => fillTable(size, []);
+   ·                        ────┬────
+   ·                            ╰── `buildTable` uses `fillTable` here
+ 3 │ fn fillTable(0, rows) => rows;
+ 4 │ fn fillTable(size, rows) => do {
+ 5 │   let longer = [size, ..table];
+   ·                         ──┬──
+   ·                           ╰── `fillTable` uses `table` here
+ 6 │   fillTable(size - 1, longer)
+   ╰────
+  help: the value of `table` would depend on itself. only functions declared
+        with `fn` can use each other in a cycle: remove one of these uses
+
+--- exit 1

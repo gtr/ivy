@@ -321,10 +321,6 @@ mod tests {
                 &[("fn step(s: Int, ']') => s;", Some("fn step(s: Int, _: Char) => s;"))],
             ),
             (
-                "fn f(_: Char) => 0;\nfn g(n: Int) => n;\nfn f('x') => 1;",
-                &[("fn f('x') => 1;", Some("fn f(_: Char) => 0;"))],
-            ),
-            (
                 "fn f(True) => 1;\nfn f(False) => 2;\nfn f(_) => 3;",
                 &[("fn f(_) => 3;", None)],
             ),

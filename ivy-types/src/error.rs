@@ -1,6 +1,6 @@
 use crate::types::{TraitConstraint, Type, TypeVar};
 use ivy_syntax::{hints, Span};
-use miette::Diagnostic;
+use miette::{Diagnostic, LabeledSpan};
 use std::fmt;
 use thiserror::Error;
 
@@ -311,6 +311,17 @@ pub enum TypeError {
         span: Span,
     },
 
+    #[error("cyclic definition: {}", cycle.join(" -> "))]
+    #[diagnostic(code(ivy::types::cyclic_definition), help("{fix}"))]
+    CyclicDefinition {
+        /// Each name's definition uses the next name; the last is the first again
+        cycle: Vec<String>,
+        fix: CycleFix,
+        span: Span,
+        #[label(collection)]
+        uses: Vec<LabeledSpan>,
+    },
+
     #[error("undefined constructor: {name}")]
     #[diagnostic(code(ivy::types::undefined_constructor))]
     UndefinedConstructor {
@@ -576,10 +587,11 @@ pub enum TypeError {
     #[error("duplicate definition: {name}")]
     #[diagnostic(
         code(ivy::types::duplicate_definition),
-        help("a name has one top-level definition. give this one a new name, or rebind `{name}` with a local `let` inside a `do`")
+        help("{}", duplicate.help(name))
     )]
     DuplicateValue {
         name: String,
+        duplicate: Duplicate,
         #[label(primary, "`{name}` is defined again here")]
         span: Span,
         #[label("first defined here")]
@@ -680,6 +692,19 @@ pub enum TypeError {
         method: String,
         needed: String,
         #[label("this needs `{needed}`")]
+        span: Span,
+    },
+
+    #[error("method `{method}` of trait `{trait_name}` doesn't take the trait's type first")]
+    #[diagnostic(
+        code(ivy::types::trait_type_not_first),
+        help("for now a call picks its impl by the first argument. give `{method}` a first parameter such as `value: {param}`")
+    )]
+    TraitTypeNotFirst {
+        trait_name: String,
+        method: String,
+        param: String,
+        #[label("the first parameter has to have type `{param}`")]
         span: Span,
     },
 
@@ -786,6 +811,61 @@ pub enum TypeError {
     },
 }
 
+/// What a second definition of a name repeats
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Duplicate {
+    /// A top-level name, with a `let` on at least one side
+    Name,
+    /// A function or method whose clauses were ended by something between them
+    Clauses,
+}
+
+impl Duplicate {
+    fn help(self, name: &str) -> String {
+        match self {
+            Duplicate::Name => format!("a name has one top-level definition. give this one a new name, or rebind `{name}` with a local `let` inside a `do`"),
+            Duplicate::Clauses => format!("the clauses of `{name}` must be together, with nothing else between them. move this one up to the others, or give it a new name"),
+        }
+    }
+}
+
+/// What takes a `let` out of a cycle of definitions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CycleFix {
+    /// The value of `name` uses `name`, as if an earlier one existed
+    LocalLet { name: String },
+    /// The value of a pattern `let` uses a name the pattern binds
+    LetPerName,
+    /// Each `let` in the cycle is bound to a lambda
+    DeclareFn { names: Vec<String> },
+    /// The value of `name` depends on itself through other definitions
+    DropUse { name: String },
+}
+
+impl fmt::Display for CycleFix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CycleFix::LocalLet { name } => write!(
+                f,
+                "a top-level `let` can't use its own value. give this one a new name, or rebind `{name}` with a local `let` inside a `do`"
+            ),
+            CycleFix::LetPerName => write!(
+                f,
+                "a pattern `let` defines its names all at once, from a value that can't use them. give each name its own `let`"
+            ),
+            CycleFix::DeclareFn { names } => write!(
+                f,
+                "only functions declared with `fn` can be recursive. declare `{}` with `fn` instead of `let`",
+                names.join("` and `")
+            ),
+            CycleFix::DropUse { name } => write!(
+                f,
+                "the value of `{name}` would depend on itself. only functions declared with `fn` can use each other in a cycle: remove one of these uses"
+            ),
+        }
+    }
+}
+
 impl TypeError {
     /// Get the primary span associated with this error (for callers that need it).
     pub fn span(&self) -> Span {
@@ -795,6 +875,7 @@ impl TypeError {
             | TypeError::UndefinedVariable { span, .. }
             | TypeError::UndefinedType { span, .. }
             | TypeError::CyclicAlias { span, .. }
+            | TypeError::CyclicDefinition { span, .. }
             | TypeError::UndefinedConstructor { span, .. }
             | TypeError::ArityMismatch { span, .. }
             | TypeError::ParameterCountMismatch { span, .. }
@@ -830,6 +911,7 @@ impl TypeError {
             | TypeError::ModuleParseError { span, .. }
             | TypeError::NoImplFound { span, .. }
             | TypeError::DefaultNeedsAnotherTrait { span, .. }
+            | TypeError::TraitTypeNotFirst { span, .. }
             | TypeError::MethodNarrows { span, .. }
             | TypeError::ImplNeedsWhere { span, .. }
             | TypeError::OverlappingImpls { span, .. }
@@ -1102,6 +1184,26 @@ impl TypeError {
         TypeError::ModuleNotFound {
             module: module.to_string(),
             span,
+        }
+    }
+
+    /// `uses` holds where each name of `cycle` uses the next
+    pub fn cyclic_definition(cycle: Vec<String>, uses: &[Span], fix: CycleFix) -> TypeError {
+        let labels = cycle.windows(2).zip(uses).enumerate().map(|(i, (names, &span))| {
+            let label = match uses.len() {
+                1 => format!("`{}` is used in its own definition", names[0]),
+                _ => format!("`{}` uses `{}` here", names[0], names[1]),
+            };
+            match i {
+                0 => LabeledSpan::new_primary_with_span(Some(label), span),
+                _ => LabeledSpan::new_with_span(Some(label), span),
+            }
+        });
+        TypeError::CyclicDefinition {
+            uses: labels.collect(),
+            span: uses[0],
+            cycle,
+            fix,
         }
     }
 

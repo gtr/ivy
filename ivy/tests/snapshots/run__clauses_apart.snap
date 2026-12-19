@@ -1,0 +1,28 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn countdown(0) => "liftoff";
+let start = 3;
+fn countdown(number) => countdown(number - 1);
+println(countdown(start));
+
+--- stdout
+--- stderr
+ivy::types::duplicate_definition
+
+  × duplicate definition: countdown
+   ╭─[ivy/tests/run/clauses_apart.ivy:3:4]
+ 1 │ fn countdown(0) => "liftoff";
+   ·    ────┬────
+   ·        ╰── first defined here
+ 2 │ let start = 3;
+ 3 │ fn countdown(number) => countdown(number - 1);
+   ·    ────┬────
+   ·        ╰── `countdown` is defined again here
+ 4 │ println(countdown(start));
+   ╰────
+  help: the clauses of `countdown` must be together, with nothing else between
+        them. move this one up to the others, or give it a new name
+
+--- exit 1

@@ -1,0 +1,2 @@
+let countdown = fn (number) => if number == 0 then "done" else countdown(number - 1);
+println(countdown(3));

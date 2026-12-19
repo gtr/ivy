@@ -1,0 +1,22 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let (width, height) = (3, width * 2);
+println(height);
+
+--- stdout
+--- stderr
+ivy::types::cyclic_definition
+
+  × cyclic definition: width -> width
+   ╭─[ivy/tests/run/pattern_let_uses_itself.ivy:1:27]
+ 1 │ let (width, height) = (3, width * 2);
+   ·                           ──┬──
+   ·                             ╰── `width` is used in its own definition
+ 2 │ println(height);
+   ╰────
+  help: a pattern `let` defines its names all at once, from a value that can't
+        use them. give each name its own `let`
+
+--- exit 1

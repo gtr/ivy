@@ -1733,6 +1733,7 @@ fn callee_name(callee: &Spanned<Expr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{CycleFix, Duplicate};
     use ivy_syntax::decl::Decl;
     use ivy_syntax::hints;
     use ivy_syntax::Builtin;
@@ -2449,7 +2450,7 @@ mod tests {
             assert!(result.is_ok(), "{source}: {result:?}");
         }
         type Rejects = fn(&TypeError) -> bool;
-        let rejected: [(&str, Rejects); 7] = [
+        let rejected: [(&str, Rejects); 6] = [
             (
                 "let (first, second) = (1, \"one\");\nlet total: Int = second;",
                 |error| matches!(error, TypeError::Mismatch { .. }),
@@ -2462,18 +2463,11 @@ mod tests {
                 matches!(error, TypeError::DuplicateValue { .. })
             }),
             ("let (first, second) = (first, 2);", |error| {
-                matches!(error, TypeError::UndefinedVariable { .. })
+                matches!(error, TypeError::CyclicDefinition { .. })
             }),
             ("let first :: String;\nlet (first, second) = (1, 2);", |error| {
                 matches!(error, TypeError::Mismatch { .. })
             }),
-            (
-                "let first :: String;\n\
-                 fn shout() => first ++ \"!\";\n\
-                 let (first, second) = (1, size());\n\
-                 fn size() => do { let unused = shout; 2 };",
-                |error| matches!(error, TypeError::Mismatch { .. }),
-            ),
             ("let (add, zero) = (fn (left, right) => left + right, 0);", |error| {
                 matches!(error, TypeError::AmbiguousConstraint { .. })
             }),
@@ -2553,6 +2547,45 @@ mod tests {
     fn test_multi_param_trait_rejected() {
         let code = "trait Bad<a, b> { fn x(a: a, b: b): a; }";
         assert!(check_program(code).is_err());
+    }
+
+    #[test]
+    fn a_trait_method_takes_the_trait_type_first() {
+        let rejected = [
+            ("fn pick(tag: Int, value: a): String;", "tag: Int"),
+            ("fn total(items: [a]): Int;", "items: [a]"),
+            ("fn inside(value: Option<a>): Int;", "value: Option<a>"),
+            ("fn run(action: a -> Int): Int;", "action: a -> Int"),
+            ("fn other(value: b, same: a): Int;", "value: b"),
+            ("fn pick: (Int, a) -> String;", "Int"),
+            ("fn default(): a;", "default"),
+            ("fn zero: a;", "zero"),
+            ("fn first(value: a): Int; fn total(items: [a]): Int;", "items: [a]"),
+            ("fn total(items: [a]): Int => 0;", "items: [a]"),
+            ("fn describe(value): String => \"any\";", "value"),
+            ("fn default(): a => todo(\"a default\");", "default"),
+        ];
+        for (methods, pointed_at) in rejected {
+            let code = format!("trait Sample<a> {{ {methods} }}");
+            match check_with_prelude(&code) {
+                Err(TypeError::TraitTypeNotFirst { span, .. }) => {
+                    assert_eq!(&code[span.start..span.end], pointed_at, "{methods}");
+                }
+                other => panic!("{methods}: {other:?}"),
+            }
+        }
+        let accepted = [
+            "fn describe(value: a): String;",
+            "fn describe: a -> String;",
+            "fn scale: (a, Int) -> a;",
+            "fn equal(first: a, second: a): Bool;",
+            "fn describe(value: a): String => \"any\";",
+            "fn repeat(_: a, 0: Int): Int => 0; fn repeat(_, count) => count;",
+        ];
+        for methods in accepted {
+            let result = check_with_prelude(&format!("trait Sample<a> {{ {methods} }}"));
+            assert!(result.is_ok(), "{methods}: {result:?}");
+        }
     }
 
     #[test]
@@ -2916,8 +2949,8 @@ mod tests {
     #[test]
     fn mutually_recursive_functions_are_generalised_together() {
         let size_first = "fn size([]) => 0;\n\
-                          fn helper(items) => size(items);\n\
                           fn size([head, ..tail]) => 1 + helper(tail);\n\
+                          fn helper(items) => size(items);\n\
                           let counts = (size([1, 2, 3]), size([\"a\"]));";
         let helper_first = "fn helper(items) => size(items);\n\
                             fn size([]) => 0;\n\
@@ -3083,14 +3116,73 @@ mod tests {
     }
 
     #[test]
-    fn a_let_defined_in_terms_of_itself_is_rejected() {
-        let cycles = [
-            "let total = total + 1;",
-            "fn grow(number) => base + number;\nlet base = grow(1);",
-            "fn step(0) => 0;\nlet base = step(0);\nfn step(number) => base + number;",
+    fn a_let_in_a_cycle_is_rejected() {
+        let local = |name: &str| CycleFix::LocalLet { name: name.into() };
+        let declare = |names: &[&str]| CycleFix::DeclareFn {
+            names: names.iter().map(ToString::to_string).collect(),
+        };
+        let drop_use = |name: &str| CycleFix::DropUse { name: name.into() };
+        let cases = [
+            ("let total = total + 1;", "total -> total", local("total")),
+            (
+                "let total :: Int;\nlet total = total + 1;",
+                "total -> total",
+                local("total"),
+            ),
+            ("let length = length([1]);", "length -> length", local("length")),
+            (
+                "let (first, second) = (1, first + 1);",
+                "first -> first",
+                CycleFix::LetPerName,
+            ),
+            (
+                "let countdown = (fn (number) => countdown(number - 1));",
+                "countdown -> countdown",
+                declare(&["countdown"]),
+            ),
+            (
+                "fn grow(number) => base + number;\nlet base = grow(1);",
+                "base -> grow -> base",
+                drop_use("base"),
+            ),
+            (
+                "let low = high;\nlet high = low;",
+                "low -> high -> low",
+                drop_use("low"),
+            ),
+            (
+                "let ping = fn (number) => pong(number);\nlet pong = fn (number) => ping(number);",
+                "ping -> pong -> ping",
+                declare(&["ping", "pong"]),
+            ),
+            (
+                "let ping = fn (number) => pong(number);\nfn pong(number) => ping(number);",
+                "ping -> pong -> ping",
+                declare(&["ping"]),
+            ),
+            (
+                "let step = fn (number) => base + number;\nlet base = step(1);",
+                "step -> base -> step",
+                drop_use("base"),
+            ),
+            (
+                "fn widen(size) => high + size;\nfn bounds(size) => (0, widen(size));\nlet (low, high) = bounds(3);",
+                "high -> bounds -> widen -> high",
+                drop_use("high"),
+            ),
+            (
+                "let table = build(3);\nfn build(0) => table;\nfn build(size) => fill(size);\nfn fill(size) => build(size - 1);",
+                "table -> build -> table",
+                drop_use("table"),
+            ),
         ];
-        for code in cycles {
-            assert!(check_program(code).is_err(), "{code}");
+        for (code, expected, expected_fix) in cases {
+            match check_with_prelude(code) {
+                Err(TypeError::CyclicDefinition { cycle, fix, .. }) => {
+                    assert_eq!((cycle.join(" -> ").as_str(), fix), (expected, expected_fix), "{code}");
+                }
+                other => panic!("{code}: {other:?}"),
+            }
         }
     }
 
@@ -3166,6 +3258,7 @@ mod tests {
         let duplicate = |code: &str| match check_with_prelude(code) {
             Err(TypeError::DuplicateValue {
                 name,
+                duplicate: Duplicate::Name,
                 span,
                 earlier_span,
             }) => Some((name, earlier_span.start, span.start)),
@@ -3177,8 +3270,6 @@ mod tests {
         assert_eq!(duplicate("fn total() => 2;\nlet total = 1;"), total(3, 21));
         assert_eq!(duplicate("let (total, rest) = (1, 2);\nlet total = 3;"), total(5, 32));
 
-        let clauses = "fn total(0) => 0;\nlet base = 1;\nfn total(number) => number + base;";
-        assert!(check_with_prelude(clauses).is_ok());
         assert!(check_with_prelude("fn pick() => do { let total = 1; let total = total + 1; total };").is_ok());
 
         let (mut checker, mut env, mut loader) = with_prelude();
@@ -3186,6 +3277,58 @@ mod tests {
             let program = ivy_parse::parse(input).expect("parse failed");
             let checked = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
             assert!(checked.is_ok(), "{input}");
+        }
+    }
+
+    #[test]
+    fn anything_between_two_clauses_ends_the_function() {
+        let apart = [
+            "fn step(0) => 0; let base = 1; fn step(number) => number;",
+            "fn step(0) => 0; 1 + 1; fn step(number) => number;",
+            "fn step(0) => 0; fn other() => 1; fn step(number) => number;",
+            "fn step(0) => 0; type Light = Red | Green; fn step(number) => number;",
+            "fn step(0) => 0; fn other :: Int -> Int; fn step(number) => number; fn other(number) => number;",
+            "fn step(0) => 0; fn step :: Int -> Int; fn step(number) => number;",
+            "fn step(number) => number; let base = 1; fn step(number) => number;",
+            "trait Sample<a> { fn describe(value: a): String; fn label(value: a): String; }\n\
+             impl Sample for Bool {\n\
+             fn describe(True) => \"on\"; fn label(flag) => \"flag\"; fn describe(False) => \"off\";\n\
+             }",
+            "trait Sample<a> {\n\
+             fn scale(value: a, 0: Int): Int => 0; fn label(value: a): String; fn scale(_, factor) => factor;\n\
+             }",
+            "trait Sample<a> {\n\
+             fn scale(value: a, 0: Int): Int => 0; fn label(value: a): Int => 1; fn scale(_, factor) => factor;\n\
+             }",
+        ];
+        for code in apart {
+            match check_with_prelude(code) {
+                Err(TypeError::DuplicateValue {
+                    name,
+                    duplicate: Duplicate::Clauses,
+                    span,
+                    earlier_span,
+                }) => {
+                    let defined =
+                        |span: Span| code[..span.start].ends_with("fn ") && code[span.start..].starts_with(&name);
+                    assert!(
+                        defined(earlier_span) && defined(span) && earlier_span.start < span.start,
+                        "{code}"
+                    );
+                }
+                other => panic!("{code}: {other:?}"),
+            }
+        }
+        let together = [
+            "fn step :: Int -> Int; fn step(0) => 0; fn step(number) => number;",
+            "fn step(0) => 0; fn step(number) => number; fn step :: Int -> Int;",
+            "fn step(0) => 0; -- the base case\n\nfn step(number) => number;",
+            "fn even(0) => True; fn even(number) => odd(number - 1);\n\
+             fn odd(0) => False; fn odd(number) => even(number - 1);",
+        ];
+        for code in together {
+            let result = check_with_prelude(code);
+            assert!(result.is_ok(), "{code}: {result:?}");
         }
     }
 

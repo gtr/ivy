@@ -1,0 +1,5 @@
+let total = 1;
+let total = total + 1;
+total;
+let total = do { let total = 1; total + 1 };
+total;

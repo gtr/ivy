@@ -100,11 +100,12 @@ macro_rules! programs {
 #[rustfmt::skip]
 programs![
     arity_error, arity_error_over_lines, arity_error_unnamed, branch_let_scope, calculator, clauses_and_recursion,
-    convert_module, conway, deep_recursion, derivative, destructuring_let, duplicate_definition, failed_import,
-    failed_module, file_module, fixed_arity, guards_need_a_last_clause, held_clauses, hole_outside_call, huffman,
-    impl_method_arity, json, list_module, math_module, missing_clause, missing_record_case, module_alias_hidden,
-    module_closure_error, module_function_error, module_run_error, panic, panic_session, parameter_count_error,
-    pipe_arity_error, pipes, qualified_modules, redeclared_type, refutable_let, refutable_parameter, rejected_input,
-    repl_session, robot, runtime_error, several_holes, string_module, todo, trait_dispatch, type_error, unreachable_arm,
-    unwrap_none,
+    clauses_apart, convert_module, conway, deep_recursion, derivative, destructuring_let, duplicate_definition,
+    failed_import, failed_module, file_module, fixed_arity, guards_need_a_last_clause, held_clauses, hole_outside_call,
+    huffman, impl_method_arity, json, let_cycle_of_three, let_uses_itself, list_module, local_names_hide_definitions,
+    math_module, missing_clause, missing_record_case, module_alias_hidden, module_closure_error, module_function_error,
+    module_run_error, panic, panic_session, parameter_count_error, pattern_let_uses_itself, pipe_arity_error, pipes,
+    qualified_modules, recursive_lambda, redeclared_type, redefined_function, redefined_let, refutable_let,
+    refutable_parameter, rejected_input, repl_session, robot, runtime_error, several_holes, string_module, todo,
+    trait_dispatch, trait_type_not_first, type_error, unreachable_arm, unwrap_none,
 ];

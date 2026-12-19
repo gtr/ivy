@@ -1,0 +1,4 @@
+fn countdown(0) => "liftoff";
+let start = 3;
+fn countdown(number) => countdown(number - 1);
+println(countdown(start));

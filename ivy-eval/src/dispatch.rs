@@ -10,8 +10,8 @@ use ivy_types::registry::TypeId;
 use ivy_types::{TraitId, Type};
 use ivy_utils::{Span, EQ_METHOD, EQ_TRAIT, ORD_METHOD, ORD_TRAIT, SHOW_METHOD, SHOW_TRAIT};
 
-// TODO(gtr): trait dispatch moves to dictionaries. until then a trait whose type isn't its methods' first argument
-// dispatches on the wrong value
+// TODO(gtr): move this to dictionaries. for now a method has to take the trait's type first and impls for
+// `Option<Int>` and `Option<Bool>` overwrite each other
 #[derive(Default)]
 pub(crate) struct TraitMethods {
     impls: HashMap<(TraitId, DispatchKey), HashMap<Arc<str>, Value>>,

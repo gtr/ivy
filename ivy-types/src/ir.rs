@@ -1316,25 +1316,6 @@ mod tests {
     }
 
     #[test]
-    fn clauses_apart_from_each_other_are_one_function() {
-        let source = "fn step(0) => 0;\n\
-                      let base = double(2);\n\
-                      fn step(number) => number - 1;\n\
-                      fn double(number) => number * 2;";
-        similar_asserts::assert_eq!(
-            printed("", &[], source),
-            [
-                "fn step: Int -> Int",
-                "  (0) => 0",
-                "  (number#0: Int) => number#0 - 1",
-                "fn double: Int -> Int",
-                "  (number#0: Int) => number#0 * 2",
-                "let base: Int = double(2)",
-            ]
-        );
-    }
-
-    #[test]
     fn an_impl_method_with_several_clauses_is_one_method() {
         let source = "trait Describe<a> { fn describe(value: a): String; }\n\
                       impl Describe for Bool {\n\
@@ -1370,8 +1351,8 @@ mod tests {
     fn a_recursive_group_stays_together_in_source_order() {
         let source = "let answer = isEven(4);\n\
                       fn isEven(0) => True;\n\
-                      fn isOdd(0) => False;\n\
                       fn isEven(number) => isOdd(number - 1);\n\
+                      fn isOdd(0) => False;\n\
                       fn isOdd(number) => isEven(number - 1);";
         similar_asserts::assert_eq!(
             printed("", &[], source),

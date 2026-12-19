@@ -14,7 +14,8 @@ pub mod unify;
 use bindgroups::TypeDecl;
 pub use env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen};
 pub use error::{
-    ArityNote, Cause, Missing, MissingIn, Provider, Rest, TypeError, TypeErrorKind, TypeResult, TypeWarning,
+    ArityNote, Cause, CycleFix, Duplicate, Missing, MissingIn, Provider, Rest, TypeError, TypeErrorKind, TypeResult,
+    TypeWarning,
 };
 pub use infer::TypeChecker;
 use infer::{Definition, Expected, ModuleNames};
@@ -86,6 +87,12 @@ fn check_declarations(
         define_type(checker, id, params, body, env)?;
     }
 
+    let clauses: HashMap<&str, Vec<&FnDecl>> = clauses_by_name(decls.iter().map(|decl| match &decl.node {
+        Decl::Fn(fn_decl) => Some(fn_decl),
+        _ => None,
+    }))?
+    .into_iter()
+    .collect();
     let mut functions: HashMap<&str, Span> = HashMap::new();
     let mut lets: HashMap<&str, Span> = HashMap::new();
     for decl in decls {
@@ -94,6 +101,7 @@ fn check_declarations(
                 if let Some(&earlier_span) = lets.get(name.name.as_str()) {
                     return Err(TypeError::DuplicateValue {
                         name: name.name.clone(),
+                        duplicate: Duplicate::Name,
                         span: name.span,
                         earlier_span,
                     });
@@ -115,6 +123,7 @@ fn check_declarations(
                     if let Some(earlier_span) = earlier {
                         return Err(TypeError::DuplicateValue {
                             name: ident.name.clone(),
+                            duplicate: Duplicate::Name,
                             span: ident.span,
                             earlier_span,
                         });
@@ -169,7 +178,7 @@ fn check_declarations(
         .collect();
     let mut items: Vec<ir::Item> = Vec::new();
     let mut checked_fns: HashSet<&str> = HashSet::new();
-    for group in bindgroups::order_value_bindings(decls, &value_idx) {
+    for group in bindgroups::order_value_bindings(decls, &value_idx)? {
         for &i in &group {
             if let Decl::Fn(fn_decl) = &decls[i].node {
                 if bound.insert(&fn_decl.name.name) {
@@ -183,26 +192,17 @@ fn check_declarations(
             }
         }
 
-        // TODO(gtr): a let that reaches itself through a function is a cycle and should say so, not "undefined
-        // variable". needs exact dependency edges first
         let mut functions: Vec<ir::Function> = Vec::new();
         for &i in &group {
             let Decl::Fn(fn_decl) = &decls[i].node else {
                 continue;
             };
             if checked_fns.insert(&fn_decl.name.name) {
-                let clauses: Vec<&FnDecl> = group
-                    .iter()
-                    .filter_map(|&j| match &decls[j].node {
-                        Decl::Fn(clause) if clause.name.name == fn_decl.name.name => Some(clause),
-                        _ => None,
-                    })
-                    .collect();
                 let signature = decls.iter().find_map(|decl| match &decl.node {
                     Decl::TypeSig { name, ty, .. } if name.name == fn_decl.name.name => Some(ty.span),
                     _ => None,
                 });
-                functions.push(check_fn(checker, &clauses, signature, env)?);
+                functions.push(check_fn(checker, &clauses[fn_decl.name.name.as_str()], signature, env)?);
             }
         }
         if !functions.is_empty() {
@@ -564,13 +564,22 @@ fn check_trait_decl(
     let mut defaults: HashSet<String> = HashSet::new();
 
     for item in items {
-        match item {
-            TraitItem::Signature { name: m_name, ty, .. } => {
+        let (m_name, method_ty, first_param) = match item {
+            TraitItem::Signature {
+                name: m_name,
+                ty,
+                as_written,
+                span: _,
+            } => {
                 let mut scope: HashMap<String, Type> = HashMap::new();
                 scope.insert(param_name.clone(), param_ty.clone());
                 let method_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope))?;
-                let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
-                method_schemes.insert(m_name.name.clone(), scheme);
+                let first_param = match (as_written, &ty.node) {
+                    (Some((params, _)), _) => params.first().map(|param| param.span),
+                    (None, TypeExpr::Function { params, result: _ }) => params.first().map(|param| param.span),
+                    (None, _) => None,
+                };
+                (m_name, method_ty, first_param)
             }
             TraitItem::DefaultImpl(fn_decl) => {
                 // A default's signature comes from its first clause; the others are checked against it
@@ -579,7 +588,7 @@ fn check_trait_decl(
                 }
                 let mut scope: HashMap<String, Type> = HashMap::new();
                 scope.insert(param_name.clone(), param_ty.clone());
-                let mut method_ty = match &fn_decl.return_ty {
+                let result_ty = match &fn_decl.return_ty {
                     Some(rt) => checker.type_expr_to_type_scoped(&rt.node, env, Some(&mut scope))?,
                     None => checker.fresh_type(),
                 };
@@ -590,11 +599,21 @@ fn check_trait_decl(
                         None => checker.fresh_type(),
                     });
                 }
-                method_ty = Type::fun(param_tys, method_ty);
-                let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
-                method_schemes.insert(fn_decl.name.name.clone(), scheme);
+                let first_param = fn_decl.params.first().map(|param| param.span);
+                (&fn_decl.name, Type::fun(param_tys, result_ty), first_param)
             }
+        };
+        // TODO(gtr): this should go away once the checker picks the impl. today the evaluator picks it by the first argument
+        if !matches!(&method_ty, Type::Fun(params, _) if params.first() == Some(&param_ty)) {
+            return Err(TypeError::TraitTypeNotFirst {
+                trait_name: name.name.clone(),
+                method: m_name.name.clone(),
+                param: param_name,
+                span: first_param.unwrap_or(m_name.span),
+            });
         }
+        let scheme = Scheme::poly_with_constraints(vec![param_var], vec![trait_constraint.clone()], method_ty);
+        method_schemes.insert(m_name.name.clone(), scheme);
     }
 
     let info = TraitInfo {
@@ -700,7 +719,7 @@ fn check_impl_methods(
         span,
     } = impl_info;
     let trait_info = checker.registry.trait_info(*trait_id).clone();
-    let by_name = clauses_by_name(methods.iter().map(|method| &method.node));
+    let by_name = clauses_by_name(methods.iter().map(|method| Some(&method.node)))?;
     let mut provided: HashSet<String> = HashSet::new();
     let mut method_irs = Vec::with_capacity(by_name.len());
     for (m_name, clauses) in by_name {
@@ -766,16 +785,34 @@ fn check_impl_methods(
     })
 }
 
-fn clauses_by_name<'a>(clauses: impl IntoIterator<Item = &'a FnDecl>) -> Vec<(&'a str, Vec<&'a FnDecl>)> {
+/// Clauses grouped by name, in the order they are written
+/// `None` stands for anything else between two clauses, and ends the group
+fn clauses_by_name<'a>(
+    clauses: impl IntoIterator<Item = Option<&'a FnDecl>>,
+) -> TypeResult<Vec<(&'a str, Vec<&'a FnDecl>)>> {
     let mut by_name: Vec<(&str, Vec<&FnDecl>)> = Vec::new();
+    let mut first_spans: HashMap<&str, Span> = HashMap::new();
+    let mut open = None;
     for clause in clauses {
-        let name = clause.name.name.as_str();
-        match by_name.iter_mut().find(|(existing, _)| *existing == name) {
-            Some((_, same_name)) => same_name.push(clause),
-            None => by_name.push((name, vec![clause])),
+        let previous = mem::replace(&mut open, clause.map(|clause| clause.name.name.as_str()));
+        let Some(clause) = clause else { continue };
+        let Ident { name, span } = &clause.name;
+        match by_name.last_mut() {
+            Some((_, group)) if previous == Some(name.as_str()) => group.push(clause),
+            _ => {
+                if let Some(earlier_span) = first_spans.insert(name, *span) {
+                    return Err(TypeError::DuplicateValue {
+                        name: name.clone(),
+                        duplicate: Duplicate::Clauses,
+                        span: *span,
+                        earlier_span,
+                    });
+                }
+                by_name.push((name, vec![clause]));
+            }
         }
     }
-    by_name
+    Ok(by_name)
 }
 
 fn check_trait_defaults(
@@ -785,10 +822,10 @@ fn check_trait_defaults(
     params: &[Ident],
     trait_items: &[TraitItem],
 ) -> TypeResult<Option<ir::Item>> {
-    let defaults = clauses_by_name(trait_items.iter().filter_map(|item| match item {
+    let defaults = clauses_by_name(trait_items.iter().map(|item| match item {
         TraitItem::DefaultImpl(fn_decl) => Some(fn_decl),
         TraitItem::Signature { .. } => None,
-    }));
+    }))?;
     if defaults.is_empty() {
         return Ok(None);
     }

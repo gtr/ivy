@@ -1,0 +1,22 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let countdown = fn (number) => if number == 0 then "done" else countdown(number - 1);
+println(countdown(3));
+
+--- stdout
+--- stderr
+ivy::types::cyclic_definition
+
+  × cyclic definition: countdown -> countdown
+   ╭─[ivy/tests/run/recursive_lambda.ivy:1:64]
+ 1 │ let countdown = fn (number) => if number == 0 then "done" else countdown(number - 1);
+   ·                                                                ────┬────
+   ·                                                                    ╰── `countdown` is used in its own definition
+ 2 │ println(countdown(3));
+   ╰────
+  help: only functions declared with `fn` can be recursive. declare
+        `countdown` with `fn` instead of `let`
+
+--- exit 1
