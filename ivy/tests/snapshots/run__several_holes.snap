@@ -1,0 +1,24 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn turn(heading, angle) => heading + angle;
+
+let both = turn(_, _);
+
+--- stdout
+--- stderr
+ivy::types::several_holes
+
+  × a call can have only one hole
+   ╭─[ivy/tests/run/several_holes.ivy:3:20]
+ 2 │ 
+ 3 │ let both = turn(_, _);
+   ·                 ┬  ┬
+   ·                 │  ╰── a second hole
+   ·                 ╰── the first hole
+   ╰────
+  help: write a lambda that names each argument: `fn (first, second) =>
+        combine(first, second)`
+
+--- exit 1

@@ -1,0 +1,38 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+type Point = { x: Int, y: Int };
+
+fn describe(point) => match point with
+    | Point { x = 0, y = 0 } => "origin"
+    | Point { x = 0 } => "on the vertical axis"
+    | Point { y = 0, x = 0 } => "never"
+    | _ => "elsewhere"
+end;
+
+println(describe(Point { x = 0, y = 0 }));
+println(describe(Point { x = 0, y = 2 }));
+println(describe(Point { x = 1, y = 2 }));
+
+--- stdout
+origin
+on the vertical axis
+elsewhere
+--- stderr
+ivy::types::unreachable_pattern
+
+  ⚠ unreachable pattern in `match`
+   ╭─[ivy/tests/run/unreachable_arm.ivy:6:7]
+ 4 │     | Point { x = 0, y = 0 } => "origin"
+ 5 │     | Point { x = 0 } => "on the vertical axis"
+   ·       ───────┬───────
+   ·              ╰── already covered here
+ 6 │     | Point { y = 0, x = 0 } => "never"
+   ·       ───────────┬──────────
+   ·                  ╰── this arm can never match
+ 7 │     | _ => "elsewhere"
+   ╰────
+  help: the arms above already match every value this one does: it never runs
+
+--- exit 0

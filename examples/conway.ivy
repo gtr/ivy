@@ -1,8 +1,6 @@
 --------------------------------------------------------------------------------
 ---
 --- Module       : conway
---- Author       : Gerardo Torres Castro
---- Date         : September 6, 2026
 ---
 --- Conway's Game of Life in Ivy
 --- A grid is of type [[Int]] where 1 = alive and 0 = dead. edges are dead (no wrap)

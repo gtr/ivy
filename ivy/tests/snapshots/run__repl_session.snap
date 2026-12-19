@@ -1,0 +1,45 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn factorial(0) => 1;
+fn factorial(number) => number * factorial(number - 1);
+let five = factorial(5);
+five + 1;
+"text";
+:t factorial
+fn combine(first) => fn (second) => first + second;
+fn combine(first, second) => first * second;
+combine(2)(3);
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+`factorial` needs a clause that takes any value: waiting for its other clauses
+120
+121
+"text"
+factorial :: Int -> Int
+5
+--- stderr
+ivy::types::clause_arity_mismatch
+
+  × the clauses of `combine` take different numbers of parameters
+   ╭─[<repl:7>:2:4]
+ 1 │ fn combine(first) => fn (second) => first + second;
+   ·    ───┬───
+   ·       ╰── the first clause takes 1
+ 2 │ fn combine(first, second) => first * second;
+   ·    ───┬───
+   ·       ╰── this clause takes 2 parameters
+   ╰────
+
+--- exit 0

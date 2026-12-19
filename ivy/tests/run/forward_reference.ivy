@@ -1,9 +1,0 @@
-let answer = double(21);
-let total = base + 1;
-
-fn double(number) => number * 2;
-
-let base = 2;
-
-println(answer);
-println(total);

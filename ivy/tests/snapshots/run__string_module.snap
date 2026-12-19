@@ -1,0 +1,15 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import String;
+
+let letters = String.chars("ivy");
+println(letters);
+println(length(letters));
+
+--- stdout
+[i, v, y]
+3
+--- stderr
+--- exit 0

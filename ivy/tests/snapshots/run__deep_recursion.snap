@@ -1,0 +1,13 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn depth(0) => 0;
+fn depth(remaining) => 1 + depth(remaining - 1);
+
+println(depth(5000));
+
+--- stdout
+5000
+--- stderr
+--- exit 0

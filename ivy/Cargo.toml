@@ -23,4 +23,4 @@ rustyline.workspace = true
 miette.workspace = true
 
 [dev-dependencies]
-similar-asserts.workspace = true
+insta.workspace = true

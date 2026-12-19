@@ -1,0 +1,126 @@
+--------------------------------------------------------------------------------
+---
+--- Module       : calculator
+---
+--- A calculator in Ivy: tokenizer, recursive descent parser, evaluator
+--- Supports + - * /, unary minus and parentheses over Int. errors are Result values
+---
+-------------------------------------------------------------------------------
+
+import String;
+
+type Token = Number(Int) | Operator(Char) | Open | Close;
+
+type Expression = Literal(Int) | Negate(Expression) | Binary(Char, Expression, Expression);
+
+type Parsed = { tree: Expression, rest: [Token] };
+
+type Problem = UnexpectedCharacter(Char) | UnexpectedToken(Token) | UnexpectedEnd | DivisionByZero;
+
+impl Show for Token {
+    fn show(Number(value)) => show(value);
+    fn show(Operator(symbol)) => charToString(symbol);
+    fn show(Open) => "(";
+    fn show(Close) => ")";
+}
+
+impl Show for Problem {
+    fn show(UnexpectedCharacter(character)) => "unexpected character {character}";
+    fn show(UnexpectedToken(token)) => "unexpected {token}";
+    fn show(UnexpectedEnd) => "the expression ends too early";
+    fn show(DivisionByZero) => "division by zero";
+}
+
+fn andThen :: (a -> Result<b, e>, Result<a, e>) -> Result<b, e>;
+fn andThen(next, Ok(value)) => next(value);
+fn andThen(next, Err(problem)) => Err(problem);
+
+fn digits :: ([Char], Int) -> (Int, [Char]);
+fn digits([digit, ..rest], total) if isDigit(digit) => digits(rest, total * 10 + digitToInt(digit));
+fn digits(rest, total) => (total, rest);
+
+fn isOperator :: Char -> Bool;
+fn isOperator('+' | '-' | '*' | '/') => True;
+fn isOperator(_) => False;
+
+fn tokens :: ([Char], [Token]) -> Result<[Token], Problem>;
+fn tokens([], found) => Ok(reverse(found));
+fn tokens([' ', ..rest], found) => tokens(rest, found);
+fn tokens(['(', ..rest], found) => tokens(rest, [Open, ..found]);
+fn tokens([')', ..rest], found) => tokens(rest, [Close, ..found]);
+fn tokens([symbol, ..rest], found) if isOperator(symbol) => tokens(rest, [Operator(symbol), ..found]);
+fn tokens([digit, ..rest], found) if isDigit(digit) =>
+    let (value, after) = digits([digit, ..rest], 0) in tokens(after, [Number(value), ..found]);
+fn tokens([character, ..], _) => Err(UnexpectedCharacter(character));
+
+fn combine :: (Char, Expression, Parsed) -> Parsed;
+fn combine(symbol, left, right) => { right | tree = Binary(symbol, left, right.tree) };
+
+fn negate :: Parsed -> Parsed;
+fn negate(operand) => { operand | tree = Negate(operand.tree) };
+
+fn expression :: [Token] -> Result<Parsed, Problem>;
+fn expression(input) => term(input) |> andThen(sums);
+
+fn sums :: Parsed -> Result<Parsed, Problem>;
+fn sums(Parsed { tree = left, rest = [Operator(symbol), ..rest] }) if symbol == '+' or symbol == '-' =>
+    term(rest) |> mapOk(combine(symbol, left, _)) |> andThen(sums);
+fn sums(parsed) => Ok(parsed);
+
+fn term :: [Token] -> Result<Parsed, Problem>;
+fn term(input) => factor(input) |> andThen(products);
+
+fn products :: Parsed -> Result<Parsed, Problem>;
+fn products(Parsed { tree = left, rest = [Operator(symbol), ..rest] }) if symbol == '*' or symbol == '/' =>
+    factor(rest) |> mapOk(combine(symbol, left, _)) |> andThen(products);
+fn products(parsed) => Ok(parsed);
+
+fn factor :: [Token] -> Result<Parsed, Problem>;
+fn factor([Number(value), ..rest]) => Ok(Parsed { tree = Literal(value), rest = rest });
+fn factor([Operator('-'), ..rest]) => factor(rest) |> mapOk(negate);
+fn factor([Open, ..rest]) => expression(rest) |> andThen(closing);
+fn factor([token, ..]) => Err(UnexpectedToken(token));
+fn factor([]) => Err(UnexpectedEnd);
+
+fn closing :: Parsed -> Result<Parsed, Problem>;
+fn closing(parsed) => match parsed.rest with
+    | [Close, ..rest] => Ok({ parsed | rest = rest })
+    | [token, ..] => Err(UnexpectedToken(token))
+    | [] => Err(UnexpectedEnd)
+end;
+
+fn finished :: Parsed -> Result<Expression, Problem>;
+fn finished(Parsed { tree, rest = [] }) => Ok(tree);
+fn finished(Parsed { rest = [token, ..] }) => Err(UnexpectedToken(token));
+
+fn parse :: String -> Result<Expression, Problem>;
+fn parse(text) => String.chars(text) |> tokens(_, []) |> andThen(expression) |> andThen(finished);
+
+fn evaluate :: Expression -> Result<Int, Problem>;
+fn evaluate(Literal(value)) => Ok(value);
+fn evaluate(Negate(operand)) => evaluate(operand) |> mapOk(fn (value) => -value);
+fn evaluate(Binary(symbol, left, right)) => match (evaluate(left), evaluate(right)) with
+    | (Ok(first), Ok(second)) => apply(symbol, first, second)
+    | (Err(problem), _) | (_, Err(problem)) => Err(problem)
+end;
+
+fn apply :: (Char, Int, Int) -> Result<Int, Problem>;
+fn apply('+', first, second) => Ok(first + second);
+fn apply('-', first, second) => Ok(first - second);
+fn apply('*', first, second) => Ok(first * second);
+fn apply(_, _, 0) => Err(DivisionByZero);
+fn apply(_, first, second) => Ok(first / second);
+
+fn calculate :: String -> String;
+fn calculate(text) => match parse(text) |> andThen(evaluate) with
+    | Ok(value) => "{text} = {value}"
+    | Err(problem) => "{text}: {problem}"
+end;
+
+println(calculate("1 + 2 * 3"));
+println(calculate("(1 + 2) * 3"));
+println(calculate("-(4 - 10) / 2"));
+println(calculate("2 * (3 + "));
+println(calculate("7 / (3 - 3)"));
+println(calculate("2 $ 2"));
+println(calculate("1 2"));

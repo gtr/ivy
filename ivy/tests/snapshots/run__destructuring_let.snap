@@ -1,0 +1,20 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+type Point = { x: Int, y: Int };
+type Box = Full(Int);
+
+println(show(width * height + content));
+
+let (width, label) = (3, "wide");
+let Point { x, y = height } = Point { x = 1, y = 4 };
+let Full(content) = Full(x);
+
+println(label);
+
+--- stdout
+13
+wide
+--- stderr
+--- exit 0

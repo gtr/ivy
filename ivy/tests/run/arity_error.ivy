@@ -1,3 +1,3 @@
-fn add(left: Int, right: Int) => left + right;
+fn scale(factor: Int, length: Int) => factor * length;
 
-println(map(add(1), [1, 2, 3]));
+println(map(scale(2), [10, 20, 30]));

@@ -1,0 +1,75 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn half(number: Int): Int => if number % 2 == 0 then number / 2 else panic("half of an odd number");
+half(4);
+half(3);
+1 + 1;
+let nothing: Option<Int> = None;
+unwrap(nothing);
+let later: Int = todo("pick a number");
+later;
+2 + 2;
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+2
+2
+None
+4
+--- stderr
+ivy::eval::panic
+
+  × panic: half of an odd number
+   ╭─[<repl:1>:1:70]
+ 1 │ fn half(number: Int): Int => if number % 2 == 0 then number / 2 else panic("half of an odd number");
+   ·                                                                      ───────────────┬──────────────
+   ·                                                                                     ╰── panicked here
+   ╰────
+
+  called from <repl:3>:1:1
+
+ivy::eval::panic
+
+  × panic: unwrap called on None
+     ╭─[lib/prelude.ivy:241:20]
+ 240 │ fn unwrap(Some(x)) => x;
+ 241 │ fn unwrap(None) => panic("unwrap called on None");
+     ·                    ───────────────┬──────────────
+     ·                                   ╰── panicked here
+ 242 │ 
+     ╰────
+
+  called from <repl:6>:1:1
+
+ivy::eval::todo
+
+  × not written yet: pick a number
+   ╭─[<repl:7>:1:18]
+ 1 │ let later: Int = todo("pick a number");
+   ·                  ──────────┬──────────
+   ·                            ╰── this `todo` was reached
+   ╰────
+  help: this code path ends in a `todo`; write it to go on
+
+ivy::eval::undefined_variable
+
+  × Undefined variable: later
+   ╭─[<repl:8>:1:1]
+ 1 │ later;
+   · ──┬──
+   ·   ╰── has no value yet
+   ╰────
+  help: `later` has no value: its `let` failed or hasn't run yet
+
+--- exit 0

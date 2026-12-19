@@ -1,0 +1,22 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn scale(factor: Int, length: Int) => factor * length;
+
+println((scale)(2));
+
+--- stdout
+--- stderr
+ivy::types::arity_mismatch
+
+  × this function takes 2 arguments, but this call gives it 1
+   ╭─[ivy/tests/run/arity_error_unnamed.ivy:3:9]
+ 2 │ 
+ 3 │ println((scale)(2));
+   ·         ─────┬────┬
+   ·              │    ╰── for a function of the missing argument, write `, _` here
+   ·              ╰── expected 2 args, got 1
+   ╰────
+
+--- exit 1

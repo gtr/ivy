@@ -1,0 +1,25 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+trait Distance<a> { fn distance(from: a, to: a): Int; }
+
+impl Distance for Option<b> {
+  fn distance(Some(from)) => 1;
+  fn distance(None) => 2;
+}
+
+--- stdout
+--- stderr
+ivy::parse::unexpected_token
+
+  × Unexpected token: expected pattern, found 'from'
+   ╭─[ivy/tests/run/impl_method_arity.ivy:1:33]
+ 1 │ trait Distance<a> { fn distance(from: a, to: a): Int; }
+   ·                                 ──┬─
+   ·                                   ╰── found 'from' here
+ 2 │ 
+   ╰────
+  help: `from` is a keyword, so it can't be used as a name
+
+--- exit 1

@@ -1,3 +1,3 @@
-fn subtract(left, right) => left - right;
+fn turn(heading, angle) => heading + angle;
 
-let both = subtract(_, _);
+let both = turn(_, _);

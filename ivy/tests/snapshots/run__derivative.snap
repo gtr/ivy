@@ -1,0 +1,95 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+--------------------------------------------------------------------------------
+---
+--- Module       : derivative
+---
+--- Symbolic differentiation in Ivy
+--- A term is a tree over one variable, x. derive it, simplify it, print it
+---
+-------------------------------------------------------------------------------
+
+import Math;
+
+type Term = Number(Int) | Variable | Sum(Term, Term) | Product(Term, Term) | Power(Term, Int);
+
+fn derive :: Term -> Term;
+fn derive(Number(_)) => Number(0);
+fn derive(Variable) => Number(1);
+fn derive(Sum(left, right)) => Sum(derive(left), derive(right));
+fn derive(Product(left, right)) => Sum(Product(derive(left), right), Product(left, derive(right)));
+fn derive(Power(base, exponent)) => Product(Product(Number(exponent), Power(base, exponent - 1)), derive(base));
+
+fn simplify :: Term -> Term;
+fn simplify(Sum(left, right)) => add(simplify(left), simplify(right));
+fn simplify(Product(left, right)) => multiply(simplify(left), simplify(right));
+fn simplify(Power(base, exponent)) => raise(simplify(base), exponent);
+fn simplify(term) => term;
+
+fn add :: (Term, Term) -> Term;
+fn add(left, right) => match (left, right) with
+    | (Number(0), term) | (term, Number(0)) => term
+    | (Number(first), Number(second)) => Number(first + second)
+    | _ => Sum(left, right)
+end;
+
+fn multiply :: (Term, Term) -> Term;
+fn multiply(left, right) => match (left, right) with
+    | (Number(0), _) | (_, Number(0)) => Number(0)
+    | (Number(1), term) | (term, Number(1)) => term
+    | (Number(first), Number(second)) => Number(first * second)
+    | (Number(first), Product(Number(second), term)) => multiply(Number(first * second), term)
+    | (term, Number(scale)) => Product(Number(scale), term)
+    | _ => Product(left, right)
+end;
+
+fn raise :: (Term, Int) -> Term;
+fn raise(_, 0) => Number(1);
+fn raise(base, 1) => base;
+fn raise(base, exponent) => Power(base, exponent);
+
+fn evaluate :: (Int, Term) -> Int;
+fn evaluate(_, Number(value)) => value;
+fn evaluate(x, Variable) => x;
+fn evaluate(x, Sum(left, right)) => evaluate(x, left) + evaluate(x, right);
+fn evaluate(x, Product(left, right)) => evaluate(x, left) * evaluate(x, right);
+fn evaluate(x, Power(base, exponent)) => Math.powInt(evaluate(x, base), exponent);
+
+impl Show for Term {
+    fn show(Number(value)) => show(value);
+    fn show(Variable) => "x";
+    fn show(Sum(left, right)) => "{left} + {right}";
+    fn show(Product(Number(scale), term)) => "{scale}{asFactor(term)}";
+    fn show(Product(left, right)) => "{asFactor(left)} * {asFactor(right)}";
+    fn show(Power(base, exponent)) => "{asBase(base)}^{exponent}";
+}
+
+fn asFactor :: Term -> String;
+fn asFactor(Sum(left, right)) => "({Sum(left, right)})";
+fn asFactor(term) => show(term);
+
+fn asBase :: Term -> String;
+fn asBase(Product(left, right)) => "({Product(left, right)})";
+fn asBase(term) => asFactor(term);
+
+fn report :: Term -> String;
+fn report(term) =>
+    let slope = term |> derive |> simplify in "d/dx  {term}  =  {slope}, which is {evaluate(2, slope)} at x = 2";
+
+let cubic = Sum(Power(Variable, 3), Sum(Product(Number(2), Variable), Number(7)));
+let nested = Power(Sum(Power(Variable, 2), Number(1)), 3);
+
+println(report(Number(5)));
+println(report(cubic));
+println(report(nested));
+println(report(Product(cubic, Variable)));
+
+--- stdout
+d/dx  5  =  0, which is 0 at x = 2
+d/dx  x^3 + 2x + 7  =  3x^2 + 2, which is 14 at x = 2
+d/dx  (x^2 + 1)^3  =  3(x^2 + 1)^2 * 2x, which is 300 at x = 2
+d/dx  (x^3 + 2x + 7) * x  =  (3x^2 + 2) * x + x^3 + 2x + 7, which is 47 at x = 2
+--- stderr
+--- exit 0

@@ -1,0 +1,23 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn branch(depth: Int): String => if depth == 0 then "F" else "F[+" ++ branch(depth - 1) ++ "]";
+
+println(branch(2));
+println(branch("two"));
+
+--- stdout
+--- stderr
+ivy::types::mismatch
+
+  × type mismatch: expected Int, found String
+   ╭─[ivy/tests/run/type_error.ivy:4:16]
+ 3 │ println(branch(2));
+ 4 │ println(branch("two"));
+   ·         ───┬── ──┬──
+   ·            │     ╰── this has type String
+   ·            ╰── expected Int because of this
+   ╰────
+
+--- exit 1

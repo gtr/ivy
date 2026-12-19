@@ -1,0 +1,28 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let angle = 25;
+println(angle);
+let angle = angle + 5;
+println(angle);
+
+--- stdout
+--- stderr
+ivy::types::duplicate_definition
+
+  × duplicate definition: angle
+   ╭─[ivy/tests/run/duplicate_definition.ivy:3:5]
+ 1 │ let angle = 25;
+   ·     ──┬──
+   ·       ╰── first defined here
+ 2 │ println(angle);
+ 3 │ let angle = angle + 5;
+   ·     ──┬──
+   ·       ╰── `angle` is defined again here
+ 4 │ println(angle);
+   ╰────
+  help: a name has one top-level definition. give this one a new name, or
+        rebind `angle` with a local `let` inside a `do`
+
+--- exit 1

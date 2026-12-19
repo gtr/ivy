@@ -1,0 +1,31 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn scale(factor: Int, length: Int) => factor * length;
+
+println(map(
+  scale(
+    2
+  ),
+  [10, 20, 30]
+));
+
+--- stdout
+--- stderr
+ivy::types::arity_mismatch
+
+  × `scale` takes 2 arguments, but this call gives it 1
+   ╭─[ivy/tests/run/arity_error_over_lines.ivy:4:3]
+ 3 │ println(map(
+ 4 │   scale(
+   ·   ───┬──
+   ·      ╰── expected 2 args, got 1
+ 5 │     2
+ 6 │   ),
+   ·   ┬
+   ·   ╰── for a function of the missing argument, write `, _` here
+ 7 │   [10, 20, 30]
+   ╰────
+
+--- exit 1

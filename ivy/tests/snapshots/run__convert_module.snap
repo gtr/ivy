@@ -1,0 +1,20 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import Convert;
+
+println(Convert.intToString(42) ++ "!");
+println(Convert.floatFromInt(3));
+println(Convert.tryStringToInt("12"));
+println(Convert.tryStringToInt("twelve"));
+println(Convert.boolToInt(True));
+
+--- stdout
+42!
+3
+Some(12)
+None
+1
+--- stderr
+--- exit 0

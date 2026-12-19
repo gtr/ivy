@@ -1,4 +1,4 @@
-fn first([head, ..]) => head;
+fn firstSymbol([symbol, ..]) => symbol;
 
-let empty: [Int] = [];
-println(show(first(empty)));
+let word: [Char] = [];
+println(show(firstSymbol(word)));

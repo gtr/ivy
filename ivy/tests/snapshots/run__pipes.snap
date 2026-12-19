@@ -1,0 +1,37 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import List;
+
+type Scale = { apply: Int -> Int };
+
+fn traced(label, value) => do {
+  println(label);
+  value
+};
+fn subtract(left, right) => left - right;
+fn countTo(limit, count) => if count == limit then count else count + 1 |> countTo(limit);
+
+let double = Scale { apply = fn (number) => number * 2 };
+
+println(traced("input", 10) |> subtract(traced("argument", 3)));
+println(traced("second input", 1) |> (traced("stage", fn (number) => number + 1)));
+println([1, 2, 3, 4] |> List.takeWhile(fn (number) => number < 3) |> List.sum);
+println(5 |> double.apply);
+println(5 |> (fn (number) => number + 1));
+println(0 |> countTo(1000000));
+
+--- stdout
+input
+argument
+-7
+second input
+stage
+2
+3
+10
+6
+1000000
+--- stderr
+--- exit 0

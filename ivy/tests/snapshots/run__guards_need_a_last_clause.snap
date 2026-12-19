@@ -1,0 +1,24 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn classify(temperature) if temperature > 30 => "hot";
+fn classify(temperature) if temperature <= 30 => "not hot";
+
+println(classify(40));
+
+--- stdout
+--- stderr
+ivy::types::non_exhaustive
+
+  × `classify` needs a last clause without a guard
+   ╭─[ivy/tests/run/guards_need_a_last_clause.ivy:1:4]
+ 1 │ fn classify(temperature) if temperature > 30 => "hot";
+   ·    ────┬───
+   ·        ╰── its clauses don't take every value
+ 2 │ fn classify(temperature) if temperature <= 30 => "not hot";
+   ╰────
+  help: a guard can be false, and then the next clause is tried: end with a
+        clause that has no guard
+
+--- exit 1

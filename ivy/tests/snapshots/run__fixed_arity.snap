@@ -1,0 +1,32 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import Math;
+
+type Pair<a, b> = Pair(a, b);
+
+fn add(left: Int, right: Int) => left + right;
+fn five() => 5;
+fn makeAdder(amount: Int) => fn (number: Int) => number + amount;
+
+println([1, 2, 3] |> map(add(1, _)));
+println([1, 2, 3, 4] |> filter(Math.isEven));
+println(five());
+println(makeAdder(1)(5));
+println(5 |> (makeAdder(1)));
+println(flip(fn (left, right) => left - right)(1, 10));
+println(compose(add(1, _), add(_, 10))(5));
+println(Pair(1, _)("one"));
+
+--- stdout
+[2, 3, 4]
+[2, 4]
+5
+6
+6
+9
+16
+Pair(1, one)
+--- stderr
+--- exit 0

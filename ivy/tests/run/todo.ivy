@@ -1,5 +1,5 @@
-fn describe(number: Int): String => todo("describe a number");
+fn draw(word: String): String => todo("draw the word as svg");
 
 println("before");
-println(describe(1));
+println(draw("F+F"));
 println("not reached");

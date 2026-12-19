@@ -1,0 +1,155 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn factorial(0) => 1;
+fn factorial(number) => number * factorial(number - 1);
+factorial(5);
+fn first([head, ..]) => head;
+1 + 1;
+first([1]);
+fn label(number) => "text";
+2 + 2;
+fn label(Some(value)) => value;
+label(3);
+fn sign(number) if number > 0 => 1;
+fn sign(number) if number < 0 => 0 - 1;
+fn sign(number) => "zero";
+fn sign(number) => 0;
+sign(0 - 4);
+fn pick(Some(value)) => value;
+fn pick(None) => 0; pick(Some(7));
+fn even(0) => True;
+fn even(number) => odd(number - 1);
+fn odd(0) => False;
+:{
+fn even(0) => True;
+fn even(number) => odd(number - 1);
+fn odd(0) => False;
+fn odd(number) => even(number - 1);
+:}
+even(10);
+fn dup(True) => 1;
+fn dup(True) => 2;
+3 + 3;
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+`factorial` needs a clause that takes any value: waiting for its other clauses
+120
+`first` is missing a case for `[]`: waiting for its other clauses
+2
+4
+`label` is missing a case for `None`: waiting for its other clauses
+"text"
+`sign` needs a last clause without a guard: waiting for its other clauses
+`sign` needs a last clause without a guard: waiting for its other clauses
+`sign` is still waiting for its other clauses
+-1
+`pick` is missing a case for `None`: waiting for its other clauses
+7
+`even` needs a clause that takes any value: waiting for its other clauses
+`even` is still waiting for its other clauses. functions that call each other go in together, between :{ and :}
+`odd` needs a clause that takes any value: waiting for its other clauses
+True
+`dup` is missing a case for `False`: waiting for its other clauses
+`dup` is missing a case for `False`: waiting for its other clauses
+6
+--- stderr
+ivy::types::non_exhaustive
+
+  × `first` is missing a case for `[]`
+   ╭─[<repl:4>:1:4]
+ 1 │ fn first([head, ..]) => head;
+   ·    ──┬──
+   ·      ╰── no clause takes `[]`
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+ivy::types::undefined_variable
+
+  × undefined variable: first
+   ╭─[<repl:6>:1:1]
+ 1 │ first([1]);
+   · ──┬──
+   ·   ╰── 'first' not found
+   ╰────
+  help: is `first` defined in scope? check imports and spelling
+
+ivy::types::non_exhaustive
+
+  × `label` is missing a case for `None`
+   ╭─[<repl:9>:1:4]
+ 1 │ fn label(Some(value)) => value;
+   ·    ──┬──
+   ·      ╰── no clause takes `None`
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+ivy::types::mismatch
+
+  × type mismatch: expected Int, found String
+   ╭─[<repl:13>:3:20]
+ 2 │ fn sign(number) if number < 0 => 0 - 1;
+ 3 │ fn sign(number) => "zero";
+   ·                    ───┬──
+   ·                       ╰── this has type String
+   ╰────
+
+ivy::types::undefined_variable
+
+  × undefined variable: odd
+   ╭─[<repl:19>:2:20]
+ 1 │ fn even(0) => True;
+ 2 │ fn even(number) => odd(number - 1);
+   ·                    ─┬─
+   ·                     ╰── 'odd' not found
+   ╰────
+  help: is `odd` defined in scope? check imports and spelling
+
+ivy::types::non_exhaustive
+
+  × `even` needs a clause that takes any value
+   ╭─[<repl:18>:1:4]
+ 1 │ fn even(0) => True;
+   ·    ──┬─
+   ·      ╰── its clauses don't take every value
+   ╰────
+  help: end with a clause whose patterns are names or `_`. if the values it
+        would take should never happen, say so: call `panic` there
+
+ivy::types::non_exhaustive
+
+  × `odd` needs a clause that takes any value
+   ╭─[<repl:20>:1:4]
+ 1 │ fn odd(0) => False;
+   ·    ─┬─
+   ·     ╰── its clauses don't take every value
+   ╰────
+  help: end with a clause whose patterns are names or `_`. if the values it
+        would take should never happen, say so: call `panic` there
+
+ivy::types::non_exhaustive
+
+  × `dup` is missing a case for `False`
+   ╭─[<repl:24>:1:4]
+ 1 │ fn dup(True) => 1;
+   ·    ─┬─
+   ·     ╰── no clause takes `False`
+ 2 │ fn dup(True) => 2;
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+--- exit 0

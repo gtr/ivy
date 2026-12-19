@@ -1,0 +1,15 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import File;
+
+let path = "ivy/tests/run/data/greeting.txt";
+println(File.exists(path));
+println(File.readLines(path));
+
+--- stdout
+True
+[hello from a fixture, second line, ]
+--- stderr
+--- exit 0

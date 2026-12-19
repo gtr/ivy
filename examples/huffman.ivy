@@ -1,0 +1,86 @@
+--------------------------------------------------------------------------------
+---
+--- Module       : huffman
+---
+--- Huffman coding in Ivy
+--- Builds the tree from character counts, then encodes and decodes a string.
+--- bits are a String of '0' and '1'
+---
+-------------------------------------------------------------------------------
+
+import String;
+
+type Tree = Leaf(Char, Int) | Node(Tree, Tree, Int);
+
+fn weight :: Tree -> Int;
+fn weight(Leaf(_, count)) => count;
+fn weight(Node(_, _, count)) => count;
+
+fn tally :: ([Tree], Char) -> [Tree];
+fn tally([], character) => [Leaf(character, 1)];
+fn tally([Leaf(seen, total), ..rest], character) if seen == character => [Leaf(seen, total + 1), ..rest];
+fn tally([first, ..rest], character) => [first, ..tally(rest, character)];
+
+-- Lightest first
+fn insert :: ([Tree], Tree) -> [Tree];
+fn insert([], tree) => [tree];
+fn insert([first, ..rest], tree) =>
+    if weight(tree) <= weight(first) then [tree, first, ..rest] else [first, ..insert(rest, tree)];
+
+fn grow :: [Tree] -> Tree;
+fn grow([]) => panic("no text to grow a tree from");
+fn grow([tree]) => tree;
+fn grow([first, second, ..rest]) => grow(insert(rest, Node(first, second, weight(first) + weight(second))));
+
+fn treeOf :: String -> Tree;
+fn treeOf(text) => String.chars(text) |> foldl(tally, []) |> foldl(insert, []) |> grow;
+
+fn codes :: (Tree, String) -> [(Char, String)];
+fn codes(Leaf(character, _), path) => [(character, path)];
+fn codes(Node(left, right, _), path) => concat(codes(left, path ++ "0"), codes(right, path ++ "1"));
+
+fn codeOf :: ([(Char, String)], Char) -> String;
+fn codeOf([], character) => panic("no code for {character}");
+fn codeOf([(known, code), ..rest], character) => if known == character then code else codeOf(rest, character);
+
+fn append :: (String, String) -> String;
+fn append(text, more) => text ++ more;
+
+fn encode :: ([(Char, String)], String) -> String;
+fn encode(table, text) => String.chars(text) |> map(codeOf(table, _)) |> foldl(append, "");
+
+-- The character the bits lead to, and the bits after it
+fn readCharacter :: (Tree, [Char]) -> Option<(Char, [Char])>;
+fn readCharacter(Leaf(character, _), bits) => Some((character, bits));
+fn readCharacter(Node(left, _, _), ['0', ..bits]) => readCharacter(left, bits);
+fn readCharacter(Node(_, right, _), ['1', ..bits]) => readCharacter(right, bits);
+fn readCharacter(_, _) => None;
+
+fn decode :: (Tree, [Char]) -> String;
+fn decode(tree, bits) => match readCharacter(tree, bits) with
+    | Some((character, rest)) => charToString(character) ++ decode(tree, rest)
+    | None => ""
+end;
+
+fn codeLine :: ((Char, String)) -> String;
+fn codeLine((character, code)) => "'{character}' {code}";
+
+fn size :: String -> Int;
+fn size(text) => length(String.chars(text));
+
+fn printEach :: [String] -> ();
+fn printEach([]) => ();
+fn printEach([line, ..rest]) => do {
+    println(line);
+    printEach(rest)
+};
+
+let text = "abracadabra alakazam";
+let tree = treeOf(text);
+let table = codes(tree, "");
+let bits = encode(table, text);
+
+printEach(table |> map(codeLine));
+println(bits);
+println("{size(bits)} bits instead of {8 * size(text)}");
+println(decode(tree, String.chars(bits)));

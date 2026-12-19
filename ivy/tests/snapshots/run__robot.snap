@@ -1,0 +1,114 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+--------------------------------------------------------------------------------
+---
+--- Module       : robot
+---
+--- A robot walking a grid in Ivy
+--- Commands are F (forward), L and R (turn). it stops at a wall, a crate or a
+--- command it doesn't know
+---
+-------------------------------------------------------------------------------
+
+import Math;
+import String;
+
+type Heading = North | East | South | West;
+
+type Robot = { x: Int, y: Int, heading: Heading };
+
+type Room = { width: Int, height: Int, crates: [(Int, Int)] };
+
+type Stop = HitWall(Robot) | HitCrate(Robot, (Int, Int)) | UnknownCommand(Char);
+
+impl Show for Heading {
+    fn show(North) => "north";
+    fn show(East) => "east";
+    fn show(South) => "south";
+    fn show(West) => "west";
+}
+
+impl Show for Robot {
+    fn show(robot: Robot) => "({robot.x}, {robot.y}) facing {robot.heading}";
+}
+
+fn left :: Heading -> Heading;
+fn left(heading) => match heading with
+    | North => West
+    | West => South
+    | South => East
+    | East => North
+end;
+
+fn right :: Heading -> Heading;
+fn right(heading) => heading |> left |> left |> left;
+
+fn ahead :: Robot -> (Int, Int);
+fn ahead(robot) => match robot.heading with
+    | North => (robot.x, robot.y + 1)
+    | East => (robot.x + 1, robot.y)
+    | South => (robot.x, robot.y - 1)
+    | West => (robot.x - 1, robot.y)
+end;
+
+fn inside :: (Room, (Int, Int)) -> Bool;
+fn inside(room, (x, y)) => x >= 0 and y >= 0 and x < room.width and y < room.height;
+
+fn samePlace :: ((Int, Int), (Int, Int)) -> Bool;
+fn samePlace((firstX, firstY), (secondX, secondY)) => firstX == secondX and firstY == secondY;
+
+fn forward :: (Room, Robot) -> Result<Robot, Stop>;
+fn forward(room, robot) => match ahead(robot) with
+    | spot if not inside(room, spot) => Err(HitWall(robot))
+    | spot if room.crates |> any(samePlace(spot, _)) => Err(HitCrate(robot, spot))
+    | (x, y) => Ok({ robot | x = x, y = y })
+end;
+
+fn step :: (Room, Robot, Char) -> Result<Robot, Stop>;
+fn step(room, robot, command) => match command with
+    | 'F' => forward(room, robot)
+    | 'L' => Ok({ robot | heading = left(robot.heading) })
+    | 'R' => Ok({ robot | heading = right(robot.heading) })
+    | _ => Err(UnknownCommand(command))
+end;
+
+fn follow :: (Room, Robot, [Char]) -> Result<Robot, Stop>;
+fn follow(room, robot, []) => Ok(robot);
+fn follow(room, robot, [command, ..rest]) => match step(room, robot, command) with
+    | Ok(moved) => follow(room, moved, rest)
+    | Err(stop) => Err(stop)
+end;
+
+fn distance :: Robot -> Int;
+fn distance(robot) => Math.abs(robot.x) + Math.abs(robot.y);
+
+fn report :: (String, Result<Robot, Stop>) -> String;
+fn report(commands, Ok(robot)) => "{commands}: ends at {robot}, {distance(robot)} steps from the start";
+fn report(commands, Err(HitWall(robot))) => "{commands}: hit the wall at {robot}";
+fn report(commands, Err(HitCrate(robot, (x, y)))) => "{commands}: a crate at ({x}, {y}) blocks {robot}";
+fn report(commands, Err(UnknownCommand(command))) => "{commands}: no command is called {command}";
+
+let room = Room { width = 5, height = 4, crates = [(2, 2), (4, 0)] };
+let start = Robot { x = 0, y = 0, heading = North };
+
+fn run :: String -> String;
+fn run(commands) => String.chars(commands) |> follow(room, start) |> report(commands);
+
+println(run("FFRFF"));
+println(run("RFFLFFLF"));
+println(run("FFFFF"));
+println(run("RFFFF"));
+println(run("FRFLF"));
+println(run("FLXF"));
+
+--- stdout
+FFRFF: a crate at (2, 2) blocks (1, 2) facing east
+RFFLFFLF: a crate at (2, 2) blocks (2, 1) facing north
+FFFFF: hit the wall at (0, 3) facing north
+RFFFF: a crate at (4, 0) blocks (3, 0) facing east
+FRFLF: ends at (1, 2) facing north, 3 steps from the start
+FLXF: no command is called X
+--- stderr
+--- exit 0

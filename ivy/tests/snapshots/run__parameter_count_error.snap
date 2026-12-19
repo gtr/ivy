@@ -1,0 +1,20 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+println(map(fn (symbol, depth) => symbol, ["F", "G"]));
+
+--- stdout
+--- stderr
+ivy::types::parameter_count_mismatch
+
+  × these function types take different numbers of arguments: expected a -> b,
+  │ found (c, d) -> c
+   ╭─[ivy/tests/run/parameter_count_error.ivy:1:13]
+ 1 │ println(map(fn (symbol, depth) => symbol, ["F", "G"]));
+   ·         ─┬─ ──────────────┬─────────────
+   ·          │                ╰── this has type (c, d) -> c
+   ·          ╰── expected a -> b because of this
+   ╰────
+
+--- exit 1

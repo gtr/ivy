@@ -1,8 +1,6 @@
 --------------------------------------------------------------------------------
 ---
 --- Module       : json
---- Author       : Gerardo Torres Castro
---- Date         : September 6, 2026
 ---
 --- A small JSON parser in Ivy: recursive descent over [Char]
 --- Supports null, booleans, integers, strings (no escapes), arrays, objects.

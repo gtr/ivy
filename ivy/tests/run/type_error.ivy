@@ -1,4 +1,4 @@
-fn greet(name: String): String => "hello " ++ name;
+fn branch(depth: Int): String => if depth == 0 then "F" else "F[+" ++ branch(depth - 1) ++ "]";
 
-println(greet("ivy"));
-println(greet(42));
+println(branch(2));
+println(branch("two"));

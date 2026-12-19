@@ -1,0 +1,26 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn pickLabel(useDefault) => do {
+    let label = "custom";
+    if useDefault then let label = "default" else ();
+    label
+};
+
+fn nextCount(reset) => do {
+    let count = 1;
+    if reset then let count = "none" else ();
+    count + 1
+};
+
+println(pickLabel(True));
+println(pickLabel(False));
+println(nextCount(True));
+
+--- stdout
+custom
+custom
+2
+--- stderr
+--- exit 0

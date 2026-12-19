@@ -1,0 +1,28 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+import Ratio;
+
+let halve = Ratio.divider(2);
+let broken = Ratio.divider(0);
+println(show(halve(10)));
+println(show(broken(10)));
+println("not reached");
+
+--- stdout
+5
+--- stderr
+ivy::eval::division_by_zero
+
+  × Division by zero
+   ╭─[ivy/tests/run/ratio.ivy:5:45]
+ 4 │ 
+ 5 │ pub fn divider(count: Int) => fn (total) => total / count;
+   ·                                             ──────┬──────
+   ·                                                   ╰── division by zero
+   ╰────
+
+  called from ivy/tests/run/module_closure_error.ivy:6:14
+
+--- exit 1

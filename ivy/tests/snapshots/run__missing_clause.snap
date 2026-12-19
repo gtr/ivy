@@ -1,0 +1,24 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn firstSymbol([symbol, ..]) => symbol;
+
+let word: [Char] = [];
+println(show(firstSymbol(word)));
+
+--- stdout
+--- stderr
+ivy::types::non_exhaustive
+
+  × `firstSymbol` is missing a case for `[]`
+   ╭─[ivy/tests/run/missing_clause.ivy:1:4]
+ 1 │ fn firstSymbol([symbol, ..]) => symbol;
+   ·    ─────┬─────
+   ·         ╰── no clause takes `[]`
+ 2 │ 
+   ╰────
+  help: add a clause for each. if a case should never happen, say so: end with
+        a clause that calls `panic`
+
+--- exit 1

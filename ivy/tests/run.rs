@@ -1,89 +1,110 @@
+//! Runs the `ivy` binary on each program and compares what it prints to its snapshot. For what the user sees: errors,
+//! REPL sessions, whole programs. Anything else is a unit test
+//!
+//! `INSTA_UPDATE=always cargo test -p ivy --test run` rewrites the snapshots
+
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::{env, fs, process};
+use std::{env, fs};
 
-#[test]
-fn programs_print_their_expected_output() {
-    fn strip_ansi(text: &[u8]) -> String {
-        let text = String::from_utf8_lossy(text);
-        let mut plain = String::with_capacity(text.len());
-        let mut chars = text.chars();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                chars.by_ref().find(char::is_ascii_alphabetic);
-            } else {
-                plain.push(c);
-            }
+const DIRS: [&str; 2] = ["ivy/tests/run", "examples"];
+
+fn strip_ansi(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
         }
-        plain
     }
+    plain
+}
 
+fn check(name: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let fixtures = root.join("ivy/tests/run");
-    let mut programs: Vec<PathBuf> = [&fixtures, &root.join("examples")]
+    let program = DIRS
         .iter()
-        .flat_map(|dir| fs::read_dir(dir).unwrap())
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| match path.extension().and_then(|ext| ext.to_str()) {
-            Some("repl") => true,
-            Some("ivy") => !fs::read_to_string(path).unwrap().starts_with("module "),
-            _ => false,
-        })
-        .collect();
-    programs.sort();
+        .flat_map(|dir| ["ivy", "repl"].map(|extension| format!("{dir}/{name}.{extension}")))
+        .find(|program| root.join(program).exists())
+        .unwrap_or_else(|| panic!("no program named {name}"));
+    let source = fs::read_to_string(root.join(&program)).unwrap();
+    let is_repl = program.ends_with(".repl");
 
     // the REPL saves its history under $HOME
-    let home = env::temp_dir().join(format!("ivy-run-test-{}", process::id()));
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ivy"));
+    command
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !is_repl {
+        command.arg(&program);
+    }
+    let mut child = command.spawn().unwrap();
+    let input = if is_repl { source.as_bytes() } else { &[] };
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+
     // an imported module's diagnostics name its file by absolute path
     let checkout = format!("{}/", fs::canonicalize(root).unwrap().display());
-    let bless = env::var_os("IVY_BLESS").is_some();
-    let (mut expected_all, mut actual_all) = (String::new(), String::new());
-    for program in &programs {
-        let relative = program.strip_prefix(root).unwrap();
-        let is_repl = program.extension().is_some_and(|ext| ext == "repl");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ivy"));
-        command
-            .current_dir(root)
-            .env("NO_COLOR", "1")
-            .env("HOME", &home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !is_repl {
-            command.arg(relative);
-        }
-        let mut child = command.spawn().unwrap();
-        let input = if is_repl {
-            fs::read(program).unwrap()
-        } else {
-            Vec::new()
-        };
-        child.stdin.take().unwrap().write_all(&input).unwrap();
-        let output = child.wait_with_output().unwrap();
-        let actual = format!(
-            "--- stdout\n{}--- stderr\n{}--- exit {}\n",
-            strip_ansi(&output.stdout),
-            strip_ansi(&output.stderr),
-            output
-                .status
-                .code()
-                .map_or_else(|| "by signal".to_string(), |code| code.to_string()),
-        )
-        .replace(&checkout, "");
-
-        let expected_path = fixtures.join(program.file_stem().unwrap()).with_extension("out");
-        if bless {
-            fs::write(&expected_path, &actual).unwrap();
-        }
-        let expected = fs::read_to_string(&expected_path).unwrap_or_default();
-        let header = format!("=== {}\n", relative.display());
-        expected_all.push_str(&header);
-        expected_all.push_str(&expected);
-        actual_all.push_str(&header);
-        actual_all.push_str(&actual);
-    }
-    fs::remove_dir_all(&home).unwrap();
-    similar_asserts::assert_eq!(expected: expected_all, actual: actual_all);
+    let printed = format!(
+        "{source}\n--- stdout\n{}--- stderr\n{}--- exit {}\n",
+        strip_ansi(&output.stdout),
+        strip_ansi(&output.stderr),
+        output
+            .status
+            .code()
+            .map_or_else(|| "by signal".to_string(), |code| code.to_string()),
+    )
+    .replace(&checkout, "");
+    insta::assert_snapshot!(name, printed);
 }
+
+macro_rules! programs {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check(stringify!($name));
+            }
+        )*
+
+        #[test]
+        fn every_program_is_listed() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let mut found: Vec<String> = DIRS
+                .iter()
+                .flat_map(|dir| fs::read_dir(root.join(dir)).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| match path.extension().and_then(|extension| extension.to_str()) {
+                    Some("repl") => true,
+                    Some("ivy") => !fs::read_to_string(path).unwrap().starts_with("module "),
+                    _ => false,
+                })
+                .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect();
+            found.sort();
+            assert_eq!(found, [$(stringify!($name)),*]);
+        }
+    };
+}
+
+#[rustfmt::skip]
+programs![
+    arity_error, arity_error_over_lines, arity_error_unnamed, branch_let_scope, calculator, clauses_and_recursion,
+    convert_module, conway, deep_recursion, derivative, destructuring_let, duplicate_definition, failed_import,
+    failed_module, file_module, fixed_arity, guards_need_a_last_clause, held_clauses, hole_outside_call, huffman,
+    impl_method_arity, json, list_module, math_module, missing_clause, missing_record_case, module_alias_hidden,
+    module_closure_error, module_function_error, module_run_error, panic, panic_session, parameter_count_error,
+    pipe_arity_error, pipes, qualified_modules, redeclared_type, refutable_let, refutable_parameter, rejected_input,
+    repl_session, robot, runtime_error, several_holes, string_module, todo, trait_dispatch, type_error, unreachable_arm,
+    unwrap_none,
+];

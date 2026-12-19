@@ -1,6 +1,6 @@
-trait Pair<a> { fn pair(left: a, right: a): Int; }
+trait Distance<a> { fn distance(from: a, to: a): Int; }
 
-impl Pair for Option<b> {
-  fn pair(Some(left)) => 1;
-  fn pair(None) => 2;
+impl Distance for Option<b> {
+  fn distance(Some(from)) => 1;
+  fn distance(None) => 2;
 }

@@ -1,1 +1,1 @@
-println(map(fn (left, right) => left, [1, 2, 3]));
+println(map(fn (symbol, depth) => symbol, ["F", "G"]));

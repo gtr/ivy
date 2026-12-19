@@ -1,0 +1,22 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn turn(heading, angle) => heading + angle;
+
+println(90 |> turn(25, 5));
+
+--- stdout
+--- stderr
+ivy::types::arity_mismatch
+
+  × `turn` takes 2 arguments, but this call gives it 3
+   ╭─[ivy/tests/run/pipe_arity_error.ivy:3:15]
+ 2 │ 
+ 3 │ println(90 |> turn(25, 5));
+   ·         ─┬    ─────┬─────
+   ·          │         ╰── expected 2 args, got 3
+   ·          ╰── the pipe gives this as the last argument
+   ╰────
+
+--- exit 1

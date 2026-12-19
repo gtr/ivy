@@ -1,0 +1,31 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+type Color = Red | Green;
+let favourite = Red;
+fn isRed(Red) => True; fn isRed(_) => False;
+type Color = Blue | Red;
+isRed(Red);
+isRed(favourite);
+favourite == Red;
+isRed(Blue);
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+Red
+True
+True
+True
+False
+--- stderr
+--- exit 0

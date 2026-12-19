@@ -1,0 +1,25 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn draw(word: String): String => todo("draw the word as svg");
+
+println("before");
+println(draw("F+F"));
+println("not reached");
+
+--- stdout
+before
+--- stderr
+ivy::eval::todo
+
+  × not written yet: draw the word as svg
+   ╭─[ivy/tests/run/todo.ivy:1:34]
+ 1 │ fn draw(word: String): String => todo("draw the word as svg");
+   ·                                  ──────────────┬─────────────
+   ·                                                ╰── this `todo` was reached
+ 2 │ 
+   ╰────
+  help: this code path ends in a `todo`; write it to go on
+
+--- exit 1
