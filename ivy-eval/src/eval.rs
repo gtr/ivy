@@ -5,15 +5,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::builtins::{self, PreludeCtors};
-use crate::dispatch::TraitMethods;
+use crate::dictionary::{Dictionaries, Dictionary, ImplMethods, TupleMethod};
 use crate::error::{CallSite, EvalError, EvalResult, Origin};
 use crate::eval_ops::literal_to_value;
 use crate::frame::{Frame, Slot};
 use crate::pattern::match_pattern;
 use crate::value::{vec_to_list, Closure, CtorInfo, Function, RecordShape, Value};
-use ivy_types::ir::{Arm, Clause, Expr, ExprKind, Item, LetBinder, LetDef, Module, Mutability, PatternDef, Stmt};
+use ivy_types::ir::{
+    Arm, Clause, Evidence, Expr, ExprKind, Item, Lambda, LetBinder, LetDef, Module, Mutability, PatternDef, Stmt,
+};
 use ivy_types::registry::TypeId;
-use ivy_types::{CtorId, DefId, ModuleId, Target, TypeChecker, TypeRegistry};
+use ivy_types::{CtorId, DefId, ModuleId, Passes, Target, TraitId, TypeChecker, TypeRegistry};
 use ivy_utils::{Builtin, Span};
 
 /// A module's functions, impls and trait defaults are installed before any of its `let`s runs: a `let` can call
@@ -21,7 +23,7 @@ use ivy_utils::{Builtin, Span};
 #[derive(Default)]
 pub struct Interpreter {
     globals: Globals,
-    traits: TraitMethods,
+    impls: ImplMethods,
     modules: HashMap<ModuleId, ModuleState>,
 }
 
@@ -34,8 +36,29 @@ enum ModuleState {
 struct Globals(Vec<Option<Global>>);
 
 struct Global {
-    value: Value,
+    value: GlobalValue,
     mutability: Mutability,
+}
+
+enum GlobalValue {
+    Ready(Value),
+    TakesImpls(Box<TakesImpls>),
+}
+
+struct TakesImpls {
+    value: PerUse,
+    /// What a use has to pass, and from which input on: a REPL redefinition that changes it adds one
+    expects: Vec<(Origin, Option<Passes>)>,
+}
+
+#[derive(Clone)]
+enum PerUse {
+    Stored(Value),
+    /// A `let` whose constraints pass impls: each use makes the function with its impls
+    Lambda {
+        lambda: Rc<Lambda>,
+        origin: Origin,
+    },
 }
 
 impl Globals {
@@ -47,11 +70,22 @@ impl Globals {
         self.0.get_mut(def.0 as usize)?.as_mut()
     }
 
-    fn define(&mut self, def: DefId, value: Value, mutability: Mutability) {
+    fn define(&mut self, def: DefId, value: PerUse, mutability: Mutability, passes: Option<Passes>, input: Origin) {
         let index = def.0 as usize;
         if self.0.len() <= index {
             self.0.resize_with(index + 1, || None);
         }
+        let mut expects = match self.0[index].take().map(|earlier| earlier.value) {
+            Some(GlobalValue::TakesImpls(earlier)) => earlier.expects,
+            Some(GlobalValue::Ready(_)) | None => Vec::new(),
+        };
+        if expects.last().and_then(|(_, scheme)| scheme.as_ref()) != passes.as_ref() {
+            expects.push((input, passes));
+        }
+        let value = match value {
+            PerUse::Stored(value) if expects.is_empty() => GlobalValue::Ready(value),
+            value => GlobalValue::TakesImpls(Box::new(TakesImpls { value, expects })),
+        };
         self.0[index] = Some(Global { value, mutability });
     }
 }
@@ -69,7 +103,8 @@ enum Reduction {
 #[derive(Clone, Copy)]
 enum Callable<'v> {
     Closure(&'v Closure),
-    Function(&'v Function),
+    Function(&'v Function, Option<&'v Rc<[Dictionary]>>),
+    TupleMethod(TupleMethod, &'v [Dictionary]),
     Builtin(Builtin),
     Constructor(&'v Rc<CtorInfo>),
 }
@@ -147,6 +182,9 @@ pub(crate) struct Evaluator<'r> {
     ctors: HashMap<CtorId, Rc<CtorInfo>>,
     records: HashMap<TypeId, Rc<RecordShape>>,
     frame: Frame,
+    /// What the constraints of the definition being run are met with. A call that passes none leaves the caller's here:
+    /// a definition without constraints never asks for them
+    dictionaries: Dictionaries,
     // Shared by the frame of every function call, which would otherwise allocate an empty one
     no_captures: Rc<[Slot]>,
     /// The code being run was written in `origin`; the run itself started from `input`
@@ -163,6 +201,7 @@ impl<'r> Evaluator<'r> {
             ctors: HashMap::new(),
             records: HashMap::new(),
             frame: Frame::default(),
+            dictionaries: None,
             no_captures: Rc::new([]),
             origin: input,
             input,
@@ -215,13 +254,17 @@ impl<'r> Evaluator<'r> {
             match item {
                 Item::Fn(function) => {
                     let name = self.registry.def(function.def).name.clone();
-                    let value = Function::value(name, function.arity, &function.clauses, self.origin);
-                    self.interpreter
-                        .globals
-                        .define(function.def, value, Mutability::Immutable);
+                    let value = Function::new(name, function.arity, &function.clauses, self.origin);
+                    let value = PerUse::Stored(Value::Function(value));
+                    self.define(
+                        function.def,
+                        value,
+                        Mutability::Immutable,
+                        self.registry.passes(&function.scheme),
+                    );
                 }
-                Item::Impl(impl_def) => self.interpreter.traits.install_impl(impl_def, self.origin),
-                Item::Trait(trait_def) => self.interpreter.traits.install_defaults(trait_def, self.origin),
+                Item::Impl(impl_def) => self.interpreter.impls.install_impl(impl_def, self.origin),
+                Item::Trait(trait_def) => self.interpreter.impls.install_defaults(trait_def, self.origin),
                 Item::Let(_) => {}
             }
         }
@@ -244,24 +287,49 @@ impl<'r> Evaluator<'r> {
             value,
             span: _,
         } = definition;
+        if let LetBinder::Def(def, scheme) = binder {
+            let passes = self.registry.passes(scheme);
+            if let (ExprKind::Lambda(lambda), true) = (&value.kind, passes.is_some()) {
+                let per_use = PerUse::Lambda {
+                    lambda: lambda.clone(),
+                    origin: self.origin,
+                };
+                self.define(*def, per_use, *mutability, passes);
+                return self.eval(value);
+            }
+        }
         let value = self.eval(value)?;
         match binder {
-            LetBinder::Def(def, _) => self.interpreter.globals.define(*def, value.clone(), *mutability),
+            LetBinder::Def(def, scheme) => {
+                self.define(
+                    *def,
+                    PerUse::Stored(value.clone()),
+                    *mutability,
+                    self.registry.passes(scheme),
+                );
+            }
             LetBinder::Pattern { pattern, defs } => {
                 if !match_pattern(pattern, &value, *mutability, &mut self.frame) {
                     return Err(EvalError::MatchFailed { span: pattern.span });
                 }
-                for PatternDef { local, def, scheme: _ } in defs {
+                for PatternDef { local, def, scheme } in defs {
                     let bound = self.frame.get(*local).ok_or_else(|| EvalError::IllTyped {
                         expected: "a value for each name the pattern binds".to_string(),
                         found: "none".to_string(),
                         span: pattern.span,
                     })?;
-                    self.interpreter.globals.define(*def, bound.clone(), *mutability);
+                    let bound = PerUse::Stored(bound.clone());
+                    self.define(*def, bound, *mutability, self.registry.passes(scheme));
                 }
             }
         }
         Ok(value)
+    }
+
+    fn define(&mut self, def: DefId, value: PerUse, mutability: Mutability, passes: Option<Passes>) {
+        self.interpreter
+            .globals
+            .define(def, value, mutability, passes, self.input);
     }
 
     pub(crate) fn eval(&mut self, expr: &Expr) -> EvalResult<Value> {
@@ -269,7 +337,7 @@ impl<'r> Evaluator<'r> {
         match kind {
             // The commonest kinds skip the `Reduction` round trip, which costs 20 to 45% on the benchmarks
             ExprKind::Lit(lit) => Ok(literal_to_value(lit)),
-            ExprKind::Var { target, name } => self.eval_var(target, name, *span),
+            ExprKind::Var { target, name, evidence } => self.eval_var(target, name, evidence, *span),
             ExprKind::Binary { op, left, right } => self.eval_binary(left, *op, right, *span),
 
             ExprKind::Unary { op: _, operand: _ }
@@ -377,7 +445,7 @@ impl<'r> Evaluator<'r> {
 
             ExprKind::Lit(lit) => literal_to_value(lit),
 
-            ExprKind::Var { target, name } => self.eval_var(target, name, span)?,
+            ExprKind::Var { target, name, evidence } => self.eval_var(target, name, evidence, span)?,
 
             ExprKind::Binary { op, left, right } => self.eval_binary(left, *op, right, span)?,
 
@@ -391,6 +459,7 @@ impl<'r> Evaluator<'r> {
             ExprKind::Lambda(lambda) => Value::Closure(Rc::new(Closure {
                 lambda: lambda.clone(),
                 captured: self.frame.captures(),
+                dictionaries: self.dictionaries.clone(),
                 origin: self.origin,
             })),
 
@@ -449,7 +518,7 @@ impl<'r> Evaluator<'r> {
         Ok(Reduction::Value(value))
     }
 
-    fn eval_var(&mut self, target: &Target, name: &Arc<str>, span: Span) -> EvalResult<Value> {
+    fn eval_var(&mut self, target: &Target, name: &Arc<str>, evidence: &[Evidence], span: Span) -> EvalResult<Value> {
         match target {
             Target::Local(local) => self.frame.get(*local).cloned().ok_or_else(|| EvalError::IllTyped {
                 expected: format!("a local `{name}`"),
@@ -457,7 +526,21 @@ impl<'r> Evaluator<'r> {
                 span,
             }),
             Target::Def(def) => match self.interpreter.globals.get(*def) {
-                Some(global) => Ok(global.value.clone()),
+                Some(Global {
+                    value: GlobalValue::Ready(value),
+                    mutability: _,
+                }) => Ok(value.clone()),
+                Some(Global {
+                    value: GlobalValue::TakesImpls(takes_impls),
+                    mutability: _,
+                }) => {
+                    let TakesImpls { value, expects } = &**takes_impls;
+                    if self.is_outdated(expects) {
+                        return Err(self.outdated_use(*def, span));
+                    }
+                    let value = value.clone();
+                    self.eval_per_use(value, evidence, span)
+                }
                 None => {
                     let cause = match self.interpreter.modules.get(&self.registry.def(*def).module) {
                         Some(ModuleState::Failed { cause }) => self.registry.module_name(*cause),
@@ -484,17 +567,80 @@ impl<'r> Evaluator<'r> {
                     Ok(Value::Constructor(ctor))
                 }
             }
-            Target::Method(trait_id, name) => Ok(Value::TraitMethod {
-                trait_id: *trait_id,
-                name: name.clone(),
-            }),
+            Target::Method(trait_id, name) => self.method(*trait_id, name, evidence, span),
             Target::Builtin(builtin) => Ok(Value::Builtin(*builtin)),
+        }
+    }
+
+    fn is_outdated(&self, expects: &[(Origin, Option<Passes>)]) -> bool {
+        let (Origin::Input(here), Some(((since, now), earlier))) = (self.origin, expects.split_last()) else {
+            return false;
+        };
+        let is_past = |since: &Origin| matches!(since, Origin::Input(since) if *since <= here);
+        if is_past(since) {
+            return false;
+        }
+        let at_check = earlier.iter().rfind(|(since, _)| is_past(since));
+        at_check.and_then(|(_, scheme)| scheme.as_ref()) != now.as_ref()
+    }
+
+    // Out of line for the same reason as `method`
+    #[inline(never)]
+    fn eval_per_use(&mut self, value: PerUse, evidence: &[Evidence], span: Span) -> EvalResult<Value> {
+        let dictionaries = self.dictionaries_for(evidence, span)?;
+        Ok(match value {
+            PerUse::Stored(Value::Function(function)) => Value::of_function(&function, &dictionaries),
+            PerUse::Stored(value) => value,
+            PerUse::Lambda { lambda, origin } => Value::Closure(Rc::new(Closure {
+                lambda,
+                captured: self.no_captures.clone(),
+                dictionaries,
+                origin,
+            })),
+        })
+    }
+
+    #[cold]
+    fn outdated_use(&self, def: DefId, span: Span) -> EvalError {
+        let holds =
+            |code: Span, origin: Origin| origin == self.origin && code.start <= span.start && span.end <= code.end;
+        let holds_use = |value: &Value| match value {
+            Value::Function(function) => function
+                .clauses
+                .iter()
+                .any(|clause| holds(clause.span, function.origin)),
+            Value::Closure(closure) => holds(closure.lambda.body.span, closure.origin),
+            _ => false,
+        };
+        let user = self.interpreter.globals.0.iter().position(|global| match global {
+            Some(Global { value, mutability: _ }) => match value {
+                GlobalValue::Ready(value) => holds_use(value),
+                GlobalValue::TakesImpls(takes_impls) => match &takes_impls.value {
+                    PerUse::Stored(value) => holds_use(value),
+                    PerUse::Lambda { lambda, origin } => holds(lambda.body.span, *origin),
+                },
+            },
+            None => false,
+        });
+        let name_of = |def: DefId| self.registry.def(def).name.to_string();
+        EvalError::OutdatedUse {
+            name: name_of(def),
+            user: user.map_or_else(
+                || "the definition this is in".to_string(),
+                |index| format!("`{}`", name_of(DefId(index as u32))),
+            ),
+            span,
         }
     }
 
     fn assign(&mut self, target: &Expr, value: &Expr) -> EvalResult<()> {
         let value = self.eval(value)?;
-        let ExprKind::Var { target: resolved, name } = &target.kind else {
+        let ExprKind::Var {
+            target: resolved,
+            name,
+            evidence: _,
+        } = &target.kind
+        else {
             return Err(EvalError::IllTyped {
                 expected: "a name to assign to".to_string(),
                 found: "another expression".to_string(),
@@ -505,7 +651,7 @@ impl<'r> Evaluator<'r> {
             Target::Local(local) => self.frame.assign(*local, value),
             Target::Def(def) => self.interpreter.globals.get_mut(*def).map(|global| {
                 if global.mutability == Mutability::Mutable {
-                    global.value = value;
+                    global.value = GlobalValue::Ready(value);
                 }
                 global.mutability
             }),
@@ -590,25 +736,13 @@ impl<'r> Evaluator<'r> {
         };
         let mut site = self.origin;
         loop {
-            if let Value::TraitMethod { trait_id, name } = &callee {
-                let traits = &self.interpreter.traits;
-                match args
-                    .first()
-                    .and_then(|receiver| traits.lookup_method(*trait_id, name, receiver))
-                {
-                    Some(method) => callee = method,
-                    None => {
-                        let caller = self.enter(site);
-                        let mut result = self.structural_tuple_method(*trait_id, name, &args, span);
-                        self.leave(caller, entry, &mut result);
-                        return result;
-                    }
-                }
-            }
-
             let (callable, arity) = match &callee {
                 Value::Closure(closure) => (Callable::Closure(closure), closure.lambda.params.len()),
-                Value::Function(function) => (Callable::Function(function), function.arity),
+                Value::Function(function) => (Callable::Function(function, None), function.arity),
+                Value::Instance { function, dictionaries } => {
+                    (Callable::Function(function, Some(dictionaries)), function.arity)
+                }
+                Value::TupleMethod { method, elements } => (Callable::TupleMethod(*method, elements), method.arity()),
                 Value::Builtin(builtin) => (Callable::Builtin(*builtin), builtin.arity()),
                 Value::Constructor(ctor) => (Callable::Constructor(ctor), ctor.arity),
                 Value::Unit
@@ -620,8 +754,7 @@ impl<'r> Evaluator<'r> {
                 | Value::Tuple(_)
                 | Value::List(_)
                 | Value::Record { shape: _, values: _ }
-                | Value::Variant { ctor: _, fields: _ }
-                | Value::TraitMethod { trait_id: _, name: _ } => {
+                | Value::Variant { ctor: _, fields: _ } => {
                     let caller = self.enter(site);
                     let mut not_a_function = Err(EvalError::IllTyped {
                         expected: "a function".to_string(),
@@ -634,8 +767,8 @@ impl<'r> Evaluator<'r> {
             };
             let tail_site = match callable {
                 Callable::Closure(closure) => closure.origin,
-                Callable::Function(function) => function.origin,
-                Callable::Builtin(_) | Callable::Constructor(_) => site,
+                Callable::Function(function, _) => function.origin,
+                Callable::TupleMethod(_, _) | Callable::Builtin(_) | Callable::Constructor(_) => site,
             };
             let caller = self.enter(site);
             if args.len() != arity {
@@ -717,18 +850,30 @@ impl<'r> Evaluator<'r> {
             Callable::Closure(closure) => {
                 let saved = mem::replace(&mut self.frame, Frame::new(closure.captured.clone()));
                 let caller = self.enter(closure.origin);
+                let outer = self.pass(closure.dictionaries.as_ref());
                 let mut result = self.run_closure(closure, &args);
+                if let Some(outer) = outer {
+                    self.dictionaries = outer;
+                }
                 self.frame = saved;
                 self.leave(caller, CallSite { origin: caller, span }, &mut result);
                 result
             }
-            Callable::Function(function) => {
+            Callable::Function(function, dictionaries) => {
                 let saved = mem::replace(&mut self.frame, Frame::new(self.no_captures.clone()));
                 let caller = self.enter(function.origin);
+                let outer = self.pass(dictionaries);
                 let mut result = self.run_function(function, &args);
+                if let Some(outer) = outer {
+                    self.dictionaries = outer;
+                }
                 self.frame = saved;
                 self.leave(caller, CallSite { origin: caller, span }, &mut result);
                 result
+            }
+            Callable::TupleMethod(method, elements) => {
+                let value = self.call_tuple_method(method, elements, &args, span)?;
+                Ok(Some(Reduction::Value(value)))
             }
             Callable::Builtin(builtin) => {
                 let value = builtins::call(builtin, &args, span, &self.prelude)?;
@@ -739,6 +884,137 @@ impl<'r> Evaluator<'r> {
                 fields: args,
             }))),
         }
+    }
+
+    fn passed(&self, position: usize) -> Option<&Dictionary> {
+        self.dictionaries.as_ref()?.get(position)
+    }
+
+    fn dictionaries_for(&self, evidence: &[Evidence], span: Span) -> EvalResult<Dictionaries> {
+        if evidence.is_empty() {
+            return Ok(None);
+        }
+        let passed_on = self.dictionaries.as_ref().filter(|passed| {
+            let mut positions = evidence.iter().enumerate();
+            passed.len() == evidence.len()
+                && positions.all(|(i, evidence)| matches!(evidence, Evidence::Param(position) if *position == i))
+        });
+        if let Some(passed) = passed_on {
+            return Ok(Some(passed.clone()));
+        }
+        let dictionaries: EvalResult<Rc<[Dictionary]>> = evidence
+            .iter()
+            .map(|evidence| self.dictionary(evidence, span))
+            .collect();
+        dictionaries.map(Some)
+    }
+
+    fn dictionary(&self, evidence: &Evidence, span: Span) -> EvalResult<Dictionary> {
+        let passed = match evidence {
+            Evidence::Impl { id, args } => {
+                let args = self.dictionaries_for(args, span)?;
+                return Ok(Dictionary::Impl { id: *id, args });
+            }
+            Evidence::Tuple { trait_id, elements } => {
+                let elements = elements.iter().map(|element| self.dictionary(element, span));
+                return Ok(Dictionary::Tuple {
+                    trait_id: *trait_id,
+                    elements: elements.collect::<EvalResult<_>>()?,
+                });
+            }
+            Evidence::Param(position) => self.passed(*position),
+            Evidence::Wanted(_) => None,
+        };
+        passed.cloned().ok_or_else(|| EvalError::IllTyped {
+            expected: "an impl for each constraint".to_string(),
+            found: "none".to_string(),
+            span,
+        })
+    }
+
+    // Out of line: inlined where names are evaluated, it slows code without traits by up to 10%
+    #[inline(never)]
+    fn method(&self, trait_id: TraitId, name: &str, evidence: &[Evidence], span: Span) -> EvalResult<Value> {
+        let found = match evidence {
+            [Evidence::Param(position)] => self.passed(*position).and_then(|passed| self.method_of(passed, name)),
+            [evidence] => self.method_of(&self.dictionary(evidence, span)?, name),
+            [] | [_, _, ..] => None,
+        };
+        found.ok_or_else(|| EvalError::IllTyped {
+            expected: format!("an impl of {} with `{name}`", self.registry.trait_info(trait_id).name),
+            found: "none".to_string(),
+            span,
+        })
+    }
+
+    fn method_of(&self, dictionary: &Dictionary, name: &str) -> Option<Value> {
+        self.interpreter.impls.find(self.registry, dictionary, name)
+    }
+
+    // Out of line: the stack it needs would count against every ivy call
+    #[inline(never)]
+    fn call_tuple_method(
+        &mut self,
+        method: TupleMethod,
+        elements: &[Dictionary],
+        args: &[Value],
+        span: Span,
+    ) -> EvalResult<Value> {
+        let name = method.name();
+        let mut call = |dictionary: &Dictionary, args: Vec<Value>| match self.method_of(dictionary, name) {
+            Some(method) => self.apply(method, args, span),
+            None => Err(EvalError::IllTyped {
+                expected: format!("an impl with `{name}`"),
+                found: "none".to_string(),
+                span,
+            }),
+        };
+        match (method, args) {
+            (TupleMethod::Show, [Value::Tuple(values)]) => {
+                let mut shown = Vec::with_capacity(values.len());
+                for (dictionary, value) in elements.iter().zip(values) {
+                    shown.push(match call(dictionary, vec![value.clone()])? {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    });
+                }
+                Ok(Value::String(format!("({})", shown.join(", "))))
+            }
+            (TupleMethod::Eq, [Value::Tuple(first), Value::Tuple(second)]) => {
+                for (dictionary, (left, right)) in elements.iter().zip(first.iter().zip(second)) {
+                    let equal = call(dictionary, vec![left.clone(), right.clone()])?;
+                    if matches!(equal, Value::Bool(false)) {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            (TupleMethod::Compare, [Value::Tuple(first), Value::Tuple(second)]) => {
+                // `Equal` is read off what `compare` returned: without the prelude, `Ordering` is the program's own type
+                let mut equal = None;
+                for (dictionary, (left, right)) in elements.iter().zip(first.iter().zip(second)) {
+                    let ordering = call(dictionary, vec![left.clone(), right.clone()])?;
+                    if !matches!(&ordering, Value::Variant { ctor, fields: _ } if &*ctor.name == builtins::EQUAL) {
+                        return Ok(ordering);
+                    }
+                    equal = Some(ordering);
+                }
+                equal.ok_or_else(|| EvalError::IllTyped {
+                    expected: "a tuple with elements to compare".to_string(),
+                    found: args[0].type_name(),
+                    span,
+                })
+            }
+            _ => Err(EvalError::IllTyped {
+                expected: "a tuple".to_string(),
+                found: args.first().map_or_else(|| "no argument".to_string(), Value::type_name),
+                span,
+            }),
+        }
+    }
+
+    fn pass(&mut self, dictionaries: Option<&Rc<[Dictionary]>>) -> Option<Dictionaries> {
+        Some(self.dictionaries.replace(dictionaries?.clone()))
     }
 
     fn run_closure(&mut self, closure: &Closure, args: &[Value]) -> EvalResult<Option<Reduction>> {

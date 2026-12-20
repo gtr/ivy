@@ -1,0 +1,4 @@
+trait Default<a> { fn default(): a; }
+impl Default for Int { fn default() => 0; }
+let smallest = default();
+println(smallest + 1);

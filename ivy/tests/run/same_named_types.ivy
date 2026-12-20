@@ -1,0 +1,14 @@
+import Geometry;
+
+type Shape = Triangle(Float);
+
+trait Label<a> { fn label(value: a): String; }
+impl Label for Shape { fn label(Triangle(_)) => "a triangle"; }
+impl Label for Geometry.Shape {
+    fn label(Geometry.Circle(_)) => "a circle";
+    fn label(Geometry.Square(_)) => "a square";
+}
+
+println(label(Triangle(1.0)));
+println(label(Geometry.Circle(1.0)));
+println(label(Geometry.Square(1.0)));

@@ -55,11 +55,10 @@ ivy::eval::ill_typed
    ·                                                           ───────┬──────
    ·                                                                  ╰── expected 1 argument
    ╰────
-  help: the checker accepted this program, and it still went wrong here. two
-        known gaps do that: a name or type redefined in the REPL while older
-        code or values still use the old one, and a trait with impls that
-        differ only in their type arguments, such as `Option<Int>` and
-        `Option<Bool>`. anything else is a bug in ivy, not in your program
+  help: the checker accepted this program, and it still went wrong here. one
+        known gap does that: a name or type redefined in the REPL while older
+        code or values still use the old one. anything else is a bug in ivy,
+        not in your program
 
   called from <repl:12>:1:1
 

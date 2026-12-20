@@ -8,7 +8,8 @@
 //! Reference: <https://smunix.github.io/dev.stephendiehl.com/fun/006_hindley_milner.html>
 use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
 use crate::error::{ArityNote, MissingIn, Provider, Takes, TypeError, TypeResult, TypeWarning};
-use crate::ir;
+use crate::evidence::Wanted;
+use crate::ir::{self, Evidence, WantedId};
 use crate::patterns::{self, Unreachable};
 use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeKind, TypeRegistry};
 use crate::subst::Subst;
@@ -112,6 +113,14 @@ struct FieldObligation {
     span: Span,
 }
 
+/// What the checker knows while it works. One checker lasts a whole REPL session; an input that is rejected is undone
+/// by going back to a clone taken before it.
+///
+/// - Inference: `gen` makes type variables and `subst` records what each turned out to be
+/// - The program: `registry` holds every type, trait, impl and definition by ID, and `module` is the one being checked
+/// - Traits: using a name with constraints adds to `constraints`. `evidence.rs` chooses an impl for each and keeps
+///   the choice in `evidence` until it is written into the IR
+/// - Modules: `checked_modules` and `modules` keep what each imported module exports, and its IR
 #[derive(Clone)]
 pub struct TypeChecker {
     gen: TypeVarGen,
@@ -122,10 +131,13 @@ pub struct TypeChecker {
     pub loaded_modules: HashSet<String>,
     /// Each module is checked once, so every importer sees the same type IDs
     pub(crate) checked_modules: HashMap<String, ModuleExports>,
-    /// Pending trait constraints (with introduction span), partitioned at decl boundaries
-    pub constraints: Vec<(TraitConstraint, Span)>,
-    /// Constraints assumed in the current context (where-clauses, signatures)
-    pub assumed_constraints: Vec<TraitConstraint>,
+    /// Uses still waiting for an impl. Each definition settles its own when it has been checked
+    pub constraints: Vec<Wanted>,
+    /// What each wanted impl was solved to, until the IR that wants it is zonked
+    pub(crate) evidence: HashMap<WantedId, Evidence>,
+    pub(crate) next_wanted: u32,
+    /// The type variables each `let mut` left open for its first use to fix, with its name
+    pub(crate) open_muts: Vec<(TypeVar, Ident)>,
     /// Deferred field accesses on not-yet-known record types
     field_obligations: Vec<FieldObligation>,
     /// Imported modules start from this: a program's own definitions never reach them
@@ -155,7 +167,9 @@ impl TypeChecker {
             loaded_modules: HashSet::new(),
             checked_modules: HashMap::new(),
             constraints: Vec::new(),
-            assumed_constraints: Vec::new(),
+            evidence: HashMap::new(),
+            next_wanted: 0,
+            open_muts: Vec::new(),
             field_obligations: Vec::new(),
             prelude: None,
             names: ModuleNames::default(),
@@ -192,7 +206,6 @@ impl TypeChecker {
                 module: self.module,
                 trait_id: num,
                 head: ty,
-                head_vars: vec![],
                 where_constraints: vec![],
                 span: Span::default(),
             });
@@ -209,7 +222,6 @@ impl TypeChecker {
             module: self.module,
             trait_id: concat,
             head: Type::String,
-            head_vars: vec![],
             where_constraints: vec![],
             span: Span::default(),
         });
@@ -218,7 +230,6 @@ impl TypeChecker {
             module: self.module,
             trait_id: concat,
             head: Type::list(Type::Var(elem)),
-            head_vars: vec![elem],
             where_constraints: vec![],
             span: Span::default(),
         });
@@ -245,6 +256,29 @@ impl TypeChecker {
         let local = LocalId(self.next_local);
         self.next_local += 1;
         local
+    }
+
+    pub(crate) fn fresh_parameter(&mut self, name: &str, ty: Type, span: Span) -> (ir::Pattern, ir::Expr) {
+        let local = self.fresh_local();
+        let name: Arc<str> = name.into();
+        let parameter = ir::Pattern {
+            kind: ir::PatternKind::Bind {
+                local,
+                name: name.clone(),
+            },
+            ty: ty.clone(),
+            span,
+        };
+        let argument = ir::Expr {
+            kind: ir::ExprKind::Var {
+                target: Target::Local(local),
+                name,
+                evidence: vec![],
+            },
+            ty,
+            span,
+        };
+        (parameter, argument)
     }
 
     fn bind(&mut self, name: &str, ty: &Type, bindings: &mut Vec<(String, Binding)>) -> ir::PatternKind {
@@ -390,9 +424,9 @@ impl TypeChecker {
                     Some(Binding { target, scheme }) => {
                         let target = target.clone();
                         let scheme = scheme.clone();
-                        let ty = self.instantiate(&scheme, span);
+                        let (ty, evidence) = self.instantiate(&scheme, span);
                         let name = name.as_str().into();
-                        (ir::ExprKind::Var { target, name }, ty)
+                        (ir::ExprKind::Var { target, name, evidence }, ty)
                     }
                     None => {
                         let suggestion = did_you_mean(name, env.binding_names().filter(|n| !n.starts_with("__")));
@@ -863,24 +897,9 @@ impl TypeChecker {
         let mut callee_ir = self.infer(callee, env)?;
         let mut hole_parameter = None;
         let mut hole_expr = |checker: &mut TypeChecker, ty: Type, hole_span: Span| {
-            let local = checker.fresh_local();
-            let name: Arc<str> = "hole".into();
-            hole_parameter = Some(ir::Pattern {
-                kind: ir::PatternKind::Bind {
-                    local,
-                    name: name.clone(),
-                },
-                ty: ty.clone(),
-                span: hole_span,
-            });
-            ir::Expr {
-                kind: ir::ExprKind::Var {
-                    target: Target::Local(local),
-                    name,
-                },
-                ty,
-                span: hole_span,
-            }
+            let (parameter, argument) = checker.fresh_parameter("hole", ty, hole_span);
+            hole_parameter = Some(parameter);
+            argument
         };
         let mut arg_irs = Vec::with_capacity(given.len());
         let current = match self.subst.apply(&callee_ir.ty) {
@@ -979,7 +998,11 @@ impl TypeChecker {
             .map(|(expr, _)| match &expr.kind {
                 ir::ExprKind::Lit(_) => Bind::Never,
                 ir::ExprKind::Lambda(_) => Bind::BeforeALaterOne,
-                ir::ExprKind::Var { target, name: _ } => match target {
+                ir::ExprKind::Var {
+                    target,
+                    name: _,
+                    evidence: _,
+                } => match target {
                     Target::Def(def) if self.mutable_defs.contains(def) => Bind::Always,
                     Target::Def(_) | Target::Ctor(_) | Target::Method(_, _) | Target::Builtin(_) => Bind::Never,
                     Target::Local(_) => Bind::BeforeALaterOne,
@@ -1004,6 +1027,7 @@ impl TypeChecker {
                 kind: ir::ExprKind::Var {
                     target: Target::Local(local),
                     name: name.clone(),
+                    evidence: vec![],
                 },
                 ty: expr.ty.clone(),
                 span: expr.span,
@@ -1059,9 +1083,9 @@ impl TypeChecker {
             if let Some(Binding { target, scheme }) = env.get_module_export(module_name, field) {
                 let target = target.clone();
                 let scheme = scheme.clone();
-                let ty = self.instantiate(&scheme, span);
+                let (ty, evidence) = self.instantiate(&scheme, span);
                 let name = format!("{module_name}.{field}").into();
-                return Ok((ir::ExprKind::Var { target, name }, ty));
+                return Ok((ir::ExprKind::Var { target, name, evidence }, ty));
             }
             if env.is_module(module_name) {
                 let suggestion = did_you_mean(field, env.module_export_names(module_name));
@@ -1380,7 +1404,7 @@ impl TypeChecker {
                         suggestion,
                     ));
                 };
-                let ctor_ty = self.instantiate(&scheme, span);
+                let (ctor_ty, _) = self.instantiate(&scheme, span);
                 let declared = self.registry.constructor(ctor);
                 let (owner, arity) = (declared.owner, declared.arity);
                 // TODO(gtr): the name outlives the constructor when the repl redeclares its type without it. it
@@ -1502,13 +1526,11 @@ impl TypeChecker {
         let resolved = self.subst.apply(ty);
         match &resolved {
             Type::Int | Type::Float | Type::Var(_) => {
-                self.constraints.push((
-                    TraitConstraint {
-                        trait_name: "Num".to_string(),
-                        type_args: vec![resolved.clone()],
-                    },
-                    span,
-                ));
+                let constraint = TraitConstraint {
+                    trait_name: "Num".to_string(),
+                    type_args: vec![resolved.clone()],
+                };
+                self.want(constraint, span);
                 Ok(resolved)
             }
             _ => Err(TypeError::mismatch(Type::Int, resolved, span)),
@@ -1522,13 +1544,11 @@ impl TypeChecker {
         let resolved = self.subst.apply(ty);
         match &resolved {
             Type::String | Type::List(_) | Type::Var(_) => {
-                self.constraints.push((
-                    TraitConstraint {
-                        trait_name: "Concat".to_string(),
-                        type_args: vec![resolved.clone()],
-                    },
-                    span,
-                ));
+                let constraint = TraitConstraint {
+                    trait_name: "Concat".to_string(),
+                    type_args: vec![resolved.clone()],
+                };
+                self.want(constraint, span);
                 Ok(resolved)
             }
             _ => Err(TypeError::mismatch(Type::String, resolved, span)),
@@ -1543,12 +1563,17 @@ impl TypeChecker {
         self.gen.fresh()
     }
 
-    pub fn instantiate(&mut self, scheme: &Scheme, span: Span) -> Type {
-        let (ty, cs) = self.gen.instantiate(scheme);
-        for c in cs {
-            self.constraints.push((c, span));
+    pub(crate) fn instantiate(&mut self, scheme: &Scheme, span: Span) -> (Type, Vec<Evidence>) {
+        let (ty, constraints) = self.gen.instantiate(scheme);
+        let mut evidence = Vec::new();
+        for constraint in constraints {
+            let is_passed = self.registry.is_passed(&constraint);
+            let wanted = self.want(constraint, span);
+            if is_passed {
+                evidence.push(Evidence::Wanted(wanted));
+            }
         }
-        ty
+        (ty, evidence)
     }
 
     /// A declared type applied to `args`, or to fresh type vars when none are written; an alias expands
@@ -1603,7 +1628,7 @@ impl TypeChecker {
         }
     }
 
-    fn resolve_type(name: &QualifiedName, env: &TypeEnv) -> TypeResult<TypeId> {
+    pub(crate) fn resolve_type(name: &QualifiedName, env: &TypeEnv) -> TypeResult<TypeId> {
         let member = &name.name;
         let Some(module) = &name.module else {
             return env
@@ -1733,7 +1758,7 @@ fn callee_name(callee: &Spanned<Expr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{CycleFix, Duplicate};
+    use crate::error::{CycleFix, Duplicate, HeadProblem, LetFix};
     use ivy_syntax::decl::Decl;
     use ivy_syntax::hints;
     use ivy_syntax::Builtin;
@@ -2352,8 +2377,9 @@ mod tests {
                      let cloudTotal: Int = total(Cloud { points = [Point { x = 1, y = 2 }] });";
         assert!(check_with_prelude(total).is_ok());
         let unknown_field = "type Point = { x: Int, y: Int };\n\
+                             type Cloud = { points: [Point] };\n\
                              trait Total<a> { fn total(value: a): Int; }\n\
-                             impl Total for [Point] { fn total(points) => foldl(fn (sum, point) => sum + point.z, 0, points); }";
+                             impl Total for Cloud { fn total(cloud) => foldl(fn (sum, point) => sum + point.z, 0, cloud.points); }";
         let error = check_with_prelude(unknown_field).expect_err("Point has no field z");
         assert!(matches!(error, TypeError::UndefinedField { .. }), "{error:?}");
     }
@@ -2536,11 +2562,116 @@ mod tests {
     }
 
     #[test]
-    fn test_overlapping_impls_rejected() {
-        let code = "trait Show<a> { fn show(x: a): String; } \
-                    impl Show for Int { fn show(n) => __intToString(n); } \
-                    impl Show for Int { fn show(n) => \"oops\"; }";
-        assert!(check_program(code).is_err());
+    fn two_impls_overlap_when_their_heads_have_the_same_constructor() {
+        let check_heads = |first: &str, second: &str| {
+            check_with_prelude(&format!(
+                "type Boxes<a> = Option<a>;\n\
+                 trait Label<a> {{ fn label(value: a): String; }}\n\
+                 impl Label for {first} {{ fn label(_) => \"first\"; }}\n\
+                 impl Label for {second} {{ fn label(_) => \"second\"; }}"
+            ))
+        };
+        let overlapping = [
+            ("Int", "Int"),
+            ("()", "()"),
+            ("[a]", "[item]"),
+            ("(a, b)", "(b, a)"),
+            ("Option<a>", "Option<item>"),
+            ("Option<a>", "Boxes<a>"),
+            ("a -> b", "a -> b"),
+        ];
+        for (first, second) in overlapping {
+            let result = check_heads(first, second);
+            assert!(
+                matches!(result, Err(TypeError::OverlappingImpls { .. })),
+                "{first} and {second}: {result:?}"
+            );
+        }
+        let apart = [
+            ("Int", "Float"),
+            ("()", "(a, b)"),
+            ("(a, b)", "(a, b, c)"),
+            ("[a]", "Option<a>"),
+            ("Option<a>", "Result<a, b>"),
+            ("(a, b)", "(a, b) -> c"),
+            ("a -> b", "(a, b) -> c"),
+            ("a -> b", "() -> a"),
+        ];
+        for (first, second) in apart {
+            let result = check_heads(first, second);
+            assert!(result.is_ok(), "{first} and {second}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_impl_head_is_a_constructor_applied_to_distinct_variables() {
+        let check_head = |head: &str| {
+            let code = format!(
+                "type Meters = Int;\n\
+                 type Names = [String];\n\
+                 type Boxes<a> = Option<a>;\n\
+                 type Twice<a> = (a, a);\n\
+                 trait Label<a> {{ fn label(value: a): String; }}\n\
+                 impl Label for {head} {{ fn label(_) => \"any\"; }}"
+            );
+            let result = check_with_prelude(&code);
+            (code, result)
+        };
+        let alias = |name: &str, ty: Type| HeadProblem::Alias { name: name.into(), ty };
+        let var = |index: u32| Type::Var(TypeVar(index));
+        let rejected = [
+            ("Option<Int>", "Int", HeadProblem::Fixed, "Option<a>"),
+            ("Option<Option<a>>", "Option<a>", HeadProblem::Fixed, "Option<a>"),
+            ("Result<a, Int>", "Int", HeadProblem::Fixed, "Result<a, b>"),
+            ("(Int, String)", "Int", HeadProblem::Fixed, "(a, b)"),
+            ("[String]", "String", HeadProblem::Fixed, "[a]"),
+            ("Int -> a", "Int", HeadProblem::Fixed, "a -> b"),
+            ("a -> Int", "Int", HeadProblem::Fixed, "a -> b"),
+            ("(left, left)", "left", HeadProblem::Repeated, "(a, b)"),
+            ("Result<T, T>", "T", HeadProblem::Repeated, "Result<a, b>"),
+            ("Names", "Names", alias("Names", Type::list(Type::String)), "[a]"),
+            ("[Meters]", "Meters", alias("Meters", Type::Int), "[a]"),
+            (
+                "Twice<a>",
+                "Twice<a>",
+                alias("Twice", Type::Tuple(vec![var(0), var(0)])),
+                "(a, b)",
+            ),
+        ];
+        for (head, pointed_at, expected_problem, form) in rejected {
+            match check_head(head) {
+                (
+                    code,
+                    Err(TypeError::ImplHeadTooSpecific {
+                        general, problem, span, ..
+                    }),
+                ) => {
+                    assert_eq!(span, at(&code, pointed_at), "{head}");
+                    assert_eq!(
+                        (problem, general.to_string().as_str()),
+                        (expected_problem, form),
+                        "{head}"
+                    );
+                }
+                (_, other) => panic!("{head}: {other:?}"),
+            }
+        }
+        let accepted = [
+            "Int",
+            "()",
+            "[item]",
+            "(a, b)",
+            "Option<a>",
+            "Result<T, E>",
+            "a -> b",
+            "() -> a",
+            "Meters",
+            "Boxes<a>",
+        ];
+        for head in accepted {
+            let (_, result) = check_head(head);
+            assert!(result.is_ok(), "{head}: {result:?}");
+        }
     }
 
     #[test]
@@ -2550,25 +2681,18 @@ mod tests {
     }
 
     #[test]
-    fn a_trait_method_takes_the_trait_type_first() {
+    fn a_trait_method_uses_the_trait_type() {
         let rejected = [
-            ("fn pick(tag: Int, value: a): String;", "tag: Int"),
-            ("fn total(items: [a]): Int;", "items: [a]"),
-            ("fn inside(value: Option<a>): Int;", "value: Option<a>"),
-            ("fn run(action: a -> Int): Int;", "action: a -> Int"),
-            ("fn other(value: b, same: a): Int;", "value: b"),
-            ("fn pick: (Int, a) -> String;", "Int"),
-            ("fn default(): a;", "default"),
-            ("fn zero: a;", "zero"),
-            ("fn first(value: a): Int; fn total(items: [a]): Int;", "items: [a]"),
-            ("fn total(items: [a]): Int => 0;", "items: [a]"),
-            ("fn describe(value): String => \"any\";", "value"),
-            ("fn default(): a => todo(\"a default\");", "default"),
+            ("fn other(value: b, count: Int): Int;", "other"),
+            ("fn count: Int;", "count"),
+            ("fn pair: (b, Int) -> b;", "pair"),
+            ("fn same(value: a): a; fn other(): Int;", "other"),
+            ("fn swap(first, second) => (second, first);", "swap"),
         ];
         for (methods, pointed_at) in rejected {
             let code = format!("trait Sample<a> {{ {methods} }}");
             match check_with_prelude(&code) {
-                Err(TypeError::TraitTypeNotFirst { span, .. }) => {
+                Err(TypeError::TraitTypeNotUsed { span, .. }) => {
                     assert_eq!(&code[span.start..span.end], pointed_at, "{methods}");
                 }
                 other => panic!("{methods}: {other:?}"),
@@ -2576,15 +2700,301 @@ mod tests {
         }
         let accepted = [
             "fn describe(value: a): String;",
-            "fn describe: a -> String;",
-            "fn scale: (a, Int) -> a;",
             "fn equal(first: a, second: a): Bool;",
-            "fn describe(value: a): String => \"any\";",
+            "fn pick(tag: Int, value: a): String;",
+            "fn total(items: [a]): Int;",
+            "fn inside(value: Option<a>): Int;",
+            "fn run(action: a -> Int): Int;",
+            "fn parse(text: String): Option<a>;",
+            "fn pick: (Int, a) -> String;",
+            "fn default(): a;",
+            "fn total(items: [a]): Int => 0;",
+            "fn default(): a => todo(\"a default\");",
             "fn repeat(_: a, 0: Int): Int => 0; fn repeat(_, count) => count;",
         ];
         for methods in accepted {
             let result = check_with_prelude(&format!("trait Sample<a> {{ {methods} }}"));
             assert!(result.is_ok(), "{methods}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_function_leaves_its_impls_to_each_use() {
+        let traits = "trait Default<a> { fn default(): a; fn name(value: a): String; }\n\
+                      impl Default for Int { fn default() => 0; fn name(number) => \"int\"; }\n";
+        let accepted = [
+            "let smallest: Int = default();",
+            "let label = name;\nlet both = (label(1), label(2));",
+            "let label = fn (value) => name(value);",
+            "let label = (fn (value) => name(value));",
+            "let label = name(_);",
+            "let label: Int -> String = do { name };",
+            "let same = do { fn (value) => value };",
+            "let empty = [];",
+            "let double = do { fn (number) => number + number };\nlet both = (double(1), double(1.5));",
+            "fn double(number) => number + number;\n\
+             fn compose(outer, inner) => fn (value) => outer(inner(value));\n\
+             let quadruple = compose(double, double);\nlet both = (quadruple(2), quadruple(1.5));",
+        ];
+        for source in accepted {
+            let result = check_with_prelude(&format!("{traits}{source}"));
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+        let rejected = [
+            ("let smallest = default();", "Default", LetFix::Type),
+            ("let smallest = [default()];", "Default", LetFix::Type),
+            ("let pair = (name, 1);", "Default", LetFix::Type),
+            ("let shown = (show, 1);", "Show", LetFix::Type),
+            ("let label = do { name };", "Default", LetFix::Lambda { params: 1 }),
+            (
+                "fn pairUp(left) => fn (right) => show(left) ++ show(right);\nlet withOne = pairUp(1);",
+                "Show",
+                LetFix::Lambda { params: 1 },
+            ),
+            (
+                "fn pairUp(left) => fn (right) => show(left) ++ show(right);\nlet withOne = pairUp(1)(_);",
+                "Show",
+                LetFix::Lambda { params: 1 },
+            ),
+            (
+                "let both = do { fn (left, right) => name(left) ++ name(right) };",
+                "Default",
+                LetFix::Lambda { params: 2 },
+            ),
+        ];
+        for (source, needed, expected_fix) in rejected {
+            match check_with_prelude(&format!("{traits}{source}")) {
+                Err(TypeError::LetNeedsType { trait_name, fix, .. }) => {
+                    assert_eq!((trait_name.as_str(), fix), (needed, expected_fix), "{source}");
+                }
+                other => panic!("{source}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_let_mut_has_one_type_for_every_use() {
+        let accepted = [
+            "let mut render = fn (value) => \"none\";\n\
+             fn install() => do { render = fn (value) => show(value); };\n\
+             let installed = install();\nlet shown: String = render(42);",
+            "let mut (render, count) = (fn (value) => \"none\", 0);\n\
+             fn install() => do { render = fn (value) => show(value); };\n\
+             let shown: String = render(42);",
+            "let mut same = fn (value) => value;\nlet kept: Int = same(1);",
+            "let mut add = fn (left, right) => left + right;\nlet sum = add(1.5, 2.5);",
+            "let mut current: Int -> String = show;\nlet shown = current(1);",
+        ];
+        for source in accepted {
+            let result = check_with_prelude(source);
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+        let mismatched = [
+            "let mut current = show;\nlet first = current(1);\nlet second = current(\"a\");",
+            "let mut same = fn (value) => value;\nfn change() => do { same = fn (value) => value + 1; };\n\
+             let text = same(\"a\");",
+            "let mut same = fn (left, right) => left == right;\nlet first = same(1, 2);\n\
+             fn change() => do { same = fn (left, right) => eq(left, right); };\nlet second = same(\"a\", \"b\");",
+            "let mut add = fn (left, right) => left + right;\nlet first = add(1, 2);\nlet second = add(1.5, 2.5);",
+            "fn local() => do {\n\
+               let mut render = fn (value) => \"none\";\n\
+               render = fn (value) => show(value);\n\
+               render(42) ++ render(\"a\")\n\
+             };",
+            "let mut (render, count) = (fn (value) => \"none\", 0);\n\
+             let first = render(42);\nlet second = render(\"a\");",
+        ];
+        for source in mismatched {
+            let result = check_with_prelude(source);
+            assert!(
+                matches!(result, Err(TypeError::Mismatch { .. })),
+                "{source}: {result:?}"
+            );
+        }
+        let unfixed = [
+            "let mut render = fn (value) => show(value);",
+            "let mut render = fn (value) => \"none\";\nfn install() => do { render = fn (value) => show(value); };",
+            "let mut (render, count) = (fn (value) => \"none\", 0);\n\
+             fn install() => do { render = fn (value) => show(value); };",
+        ];
+        for source in unfixed {
+            match check_with_prelude(source) {
+                Err(TypeError::LetNeedsType {
+                    name,
+                    fix,
+                    needed_by: Some(_),
+                    ..
+                }) => assert_eq!((name.as_str(), fix), ("render", LetFix::MutType), "{source}"),
+                other => panic!("{source}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_let_mut_keeps_its_one_type_across_inputs_and_modules() {
+        let holder = "module Holder;\n\
+                      pub let mut render = fn (value) => \"none\";\n\
+                      pub let mut same = fn (value) => value;";
+        #[derive(Debug, PartialEq)]
+        enum Checked {
+            Yes,
+            Mismatch,
+            NeedsType,
+        }
+        use Checked::{Mismatch, NeedsType, Yes};
+        let sessions: [(&[&str], &[Checked]); 6] = [
+            (
+                &[
+                    "let mut render = fn (value) => \"none\";",
+                    "render(42);",
+                    "fn install() => do { render = fn (value) => show(value); };",
+                    "render(\"a\");",
+                ],
+                &[Yes, Yes, Yes, Mismatch],
+            ),
+            (
+                &[
+                    "let mut render = fn (value) => \"none\";",
+                    "fn install() => do { render = fn (value) => show(value); };",
+                    "render(42);",
+                ],
+                &[Yes, NeedsType, Yes],
+            ),
+            (
+                &[
+                    "import Holder;",
+                    "fn keep(value) => Holder.same(value);",
+                    "(keep(1), keep(\"a\"));",
+                ],
+                &[Yes, Yes, Mismatch],
+            ),
+            (
+                &[
+                    "from Holder import same;",
+                    "fn keep(value) => same(value);",
+                    "(keep(1), keep(\"a\"));",
+                ],
+                &[Yes, Yes, Mismatch],
+            ),
+            (
+                &["import Holder;", "Holder.render = fn (value) => show(value);"],
+                &[Yes, NeedsType],
+            ),
+            (
+                &["import Holder;\nHolder.render = fn (value) => show(value);"],
+                &[NeedsType],
+            ),
+        ];
+        for (inputs, expected) in sessions {
+            let (_, results) = check_inputs_with_modules("let-mut", &[("holder.ivy", holder)], inputs);
+            let checked: Vec<Checked> = results
+                .iter()
+                .zip(inputs)
+                .map(|(result, input)| match result {
+                    Ok(()) => Yes,
+                    Err(TypeError::Mismatch { .. }) => Mismatch,
+                    // The `let mut` is in another input or file: the one label is on the use, in this input's text
+                    Err(TypeError::LetNeedsType {
+                        fix: LetFix::MutType,
+                        span,
+                        needed_by: None,
+                        ..
+                    }) if &input[span.start..span.end] == "show" => NeedsType,
+                    Err(other) => panic!("{input}: {other:?}"),
+                })
+                .collect();
+            assert_eq!(checked, expected, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn an_impl_search_that_never_ends_stops_at_its_limit() {
+        let code = "type Wrap<a> = Wrap(a);\n\
+                    trait Deep<a> { fn deep(value: a): Int; }\n\
+                    impl Deep for Wrap<a> where Deep<Wrap<Wrap<a>>> { fn deep(value) => 0; }\n\
+                    let depth = deep(Wrap(1));";
+        let error = check_with_prelude(code).expect_err("the impl asks for itself at a larger type");
+        assert!(matches!(error, TypeError::ImplSearchTooDeep { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_type_nothing_settles_is_unit_for_the_derived_traits_only() {
+        let code = |source: &str| {
+            format!(
+                "trait Size<a> {{ fn size(value: a): Int; }}\n\
+                 impl Size for [a] where Size<a> {{ fn size(values) => 0; }}\n\
+                 impl Size for () {{ fn size(unit) => 0; }}\n\
+                 type Box = Box(Int);\n\
+                 {source}"
+            )
+        };
+        let accepted = [
+            "println(show([]));",
+            "println(show(Ok(1)));",
+            "println(eq(None, None));",
+            "println(compare([], []));",
+            "let (items, count) = ([], 0);\nprintln(show(items));",
+            "impl Show for Box { fn show(box) => show([]); }",
+        ];
+        for source in accepted {
+            let result = check_with_prelude(&code(source));
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+        let ambiguous = [
+            "println(size([]));",
+            "let (items, count) = ([], 0);\nprintln(size(items));",
+            "impl Size for Box { fn size(box) => size([]); }",
+            "impl Size for Box { fn size(box) => do { let unused = fn (value) => size(value); 1 }; }",
+            "let (label, count) = (fn (value) => show(value), 0);",
+        ];
+        for source in ambiguous {
+            let result = check_with_prelude(&code(source));
+            assert!(
+                matches!(result, Err(TypeError::AmbiguousConstraint { .. })),
+                "{source}: {result:?}"
+            );
+        }
+        let no_impl = check_with_prelude(&code("println(show(fn (value) => size(value)));"));
+        assert!(matches!(no_impl, Err(TypeError::NoImplFound { .. })), "{no_impl:?}");
+        let (_, results) = check_inputs_with_modules(
+            "settled-type",
+            &[],
+            &[
+                "let (items, count) = ([], 0);",
+                "println(show(items));",
+                "let more = [1, ..items];",
+            ],
+        );
+        assert!(
+            matches!(results[..], [Ok(()), Ok(()), Err(TypeError::Mismatch { .. })]),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_written_tuple_impl_is_the_one_that_counts() {
+        let code = |source: &str| {
+            format!(
+                "trait Label<a> {{ fn label(value: a): String; }}\n\
+                 impl Label for Int {{ fn label(number) => \"int\"; }}\n\
+                 impl Show for (a, b) where Label<a> {{ fn show((left, right)) => label(left); }}\n\
+                 {source}"
+            )
+        };
+        for source in [
+            "show((1, 1.5));",
+            "show((1, fn (value: Int) => value));",
+            "show((1.5, 1, 1));",
+        ] {
+            let result = check_with_prelude(&code(source));
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
+        for source in ["show((1.5, 1));", "show([(1.5, 1)]);"] {
+            let result = check_with_prelude(&code(source));
+            assert!(
+                matches!(result, Err(TypeError::NoImplFound { .. })),
+                "{source}: {result:?}"
+            );
         }
     }
 
@@ -2907,12 +3317,13 @@ mod tests {
 
     #[test]
     fn an_impl_method_takes_as_many_parameters_as_its_trait_declares() {
-        let traits = "trait Pair<a> { fn pair(left: a, right: a): Int; \
+        let traits = "trait Pair<a> { fn pair(left: a, right: a): Int; fn make(): a; \
                       fn both(left: a, right: a): Int => 0; }\n";
         let cases = [
             ("impl Pair for Int { fn pair(left) => 1; }", "pair", 2, 1),
             ("impl Pair for Int { fn pair(left, middle, right) => 1; }", "pair", 2, 3),
             ("impl Pair for Int { fn pair() => 1; }", "pair", 2, 0),
+            ("impl Pair for Int { fn make(seed) => 1; }", "make", 0, 1),
             ("impl Pair for Int { fn both(left) => 1; }", "both", 2, 1),
             (
                 "impl Pair for [b] { fn pair([]) => 1; fn pair(items) => 2; }",

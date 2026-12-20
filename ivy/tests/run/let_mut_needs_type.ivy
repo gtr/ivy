@@ -1,0 +1,3 @@
+let mut render = fn (value) => "none";
+fn install() => do { render = fn (value) => show(value); };
+install();

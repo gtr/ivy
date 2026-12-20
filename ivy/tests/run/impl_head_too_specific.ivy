@@ -1,0 +1,3 @@
+trait Label<a> { fn label(value: a): String; }
+impl Label for Option<Int> { fn label(_) => "maybe a number"; }
+println(label(Some(1)));

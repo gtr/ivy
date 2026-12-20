@@ -1,0 +1,36 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+trait Pick<a> { fn pick(tag: Int, value: a): String; }
+impl Pick for Bool { fn pick(tag, value) => "flag"; }
+impl Pick for Int { fn pick(tag, value) => "number"; }
+println(pick(1, True));
+println(pick(1, 2));
+
+trait Default<a> {
+    fn default(): a;
+    fn orDefault(value: Option<a>): a => unwrapOr(value, default());
+}
+impl Default for Int { fn default() => 7; }
+impl Default for [a] where Default<a> { fn default() => [default(), default()]; }
+let number: Int = default();
+let nested: [[Int]] = default();
+println(number + 1);
+println(nested);
+println(orDefault(None) + 1);
+
+fn filled(0) => [];
+fn filled(count) => [default(), ..filled(count - 1)];
+let three: [Int] = filled(3);
+println(three);
+
+--- stdout
+flag
+number
+8
+[[7, 7], [7, 7]]
+8
+[7, 7, 7]
+--- stderr
+--- exit 0

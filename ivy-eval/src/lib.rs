@@ -3,7 +3,7 @@
 //! Tree-walking interpreter that runs the typed IR the checker produces.
 
 mod builtins;
-mod dispatch;
+mod dictionary;
 mod error;
 mod eval;
 mod eval_ops;

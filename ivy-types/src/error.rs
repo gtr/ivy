@@ -673,12 +673,25 @@ pub enum TypeError {
     #[error("trait `{trait_name}` is not implemented for type `{ty}`")]
     #[diagnostic(
         code(ivy::types::no_impl_found),
-        help("implement it, example: `impl {trait_name} for {ty} {{ ... }}`")
+        help("implement it, example: `impl {trait_name} for {} {{ ... }}`", ty.general_form())
     )]
     NoImplFound {
         trait_name: String,
         ty: Type,
         #[label("no `impl {trait_name} for {ty}` in scope")]
+        span: Span,
+    },
+
+    #[error("looking for an impl of `{trait_name}` for `{ty}` went {limit} impls deep")]
+    #[diagnostic(
+        code(ivy::types::impl_search_too_deep),
+        help("each impl's `where` asked for another impl. one of them most likely asks for itself")
+    )]
+    ImplSearchTooDeep {
+        trait_name: String,
+        ty: Type,
+        limit: usize,
+        #[label("this needs the impl")]
         span: Span,
     },
 
@@ -695,17 +708,29 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("method `{method}` of trait `{trait_name}` doesn't take the trait's type first")]
+    #[error("method `{method}` of trait `{trait_name}` never uses `{param}`")]
     #[diagnostic(
-        code(ivy::types::trait_type_not_first),
-        help("for now a call picks its impl by the first argument. give `{method}` a first parameter such as `value: {param}`")
+        code(ivy::types::trait_type_not_used),
+        help("a call picks its impl by what `{param}` is there. give `{method}` a parameter or a result with `{param}` in its type")
     )]
-    TraitTypeNotFirst {
+    TraitTypeNotUsed {
         trait_name: String,
         method: String,
         param: String,
-        #[label("the first parameter has to have type `{param}`")]
+        #[label("no call could tell which impl it means")]
         span: Span,
+    },
+
+    #[error("{}", fix.problem(name))]
+    #[diagnostic(code(ivy::types::let_needs_type), help("{}", fix.help(name)))]
+    LetNeedsType {
+        name: String,
+        trait_name: String,
+        fix: LetFix,
+        #[label("more than one type fits")]
+        span: Span,
+        #[label("the type decides which `{trait_name}` impl runs here")]
+        needed_by: Option<Span>,
     },
 
     #[error("{method} needs {what} to be {ty}")]
@@ -728,12 +753,25 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("conflicting impls of trait `{trait_name}` for `{head1}` and `{head2}`")]
+    #[error("an impl of `{trait_name}` has to cover every `{general}`, not only `{head}`")]
+    #[diagnostic(
+        code(ivy::types::impl_head_too_specific),
+        help("write `impl {trait_name} for {general}`. if its methods need a trait on `a`, add it after that, as in `where {trait_name}<a>`")
+    )]
+    ImplHeadTooSpecific {
+        trait_name: String,
+        head: Type,
+        general: Type,
+        problem: HeadProblem,
+        #[label("{problem}")]
+        span: Span,
+    },
+
+    #[error("conflicting impls of trait `{trait_name}` for `{head}`")]
     #[diagnostic(code(ivy::types::overlapping_impls))]
     OverlappingImpls {
         trait_name: String,
-        head1: Type,
-        head2: Type,
+        head: Type,
         #[label(primary, "this impl overlaps with an earlier one")]
         span: Span,
         #[label("earlier impl is here")]
@@ -797,16 +835,14 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("blanket impls of `{trait_name}` are not supported")]
+    #[error("an impl of `{trait_name}` can't cover every type at once")]
     #[diagnostic(
         code(ivy::types::blanket_impl_unsupported),
-        help(
-            "`impl {trait_name} for a` cannot be dispatched at runtime; use a concrete head like `Int` or `Option<a>`"
-        )
+        help("name the type the impl is for, as in `impl {trait_name} for Int` or `impl {trait_name} for Option<a>`")
     )]
     BlanketImplUnsupported {
         trait_name: String,
-        #[label("`for` expects a concrete type, not a bare type variable")]
+        #[label("this stands for any type")]
         span: Span,
     },
 }
@@ -825,6 +861,68 @@ impl Duplicate {
         match self {
             Duplicate::Name => format!("a name has one top-level definition. give this one a new name, or rebind `{name}` with a local `let` inside a `do`"),
             Duplicate::Clauses => format!("the clauses of `{name}` must be together, with nothing else between them. move this one up to the others, or give it a new name"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetFix {
+    Type,
+    Lambda { params: usize },
+    MutType,
+}
+
+impl LetFix {
+    fn problem(self, name: &str) -> String {
+        match self {
+            LetFix::Type | LetFix::Lambda { params: _ } => {
+                format!("`{name}` is computed once, and its value depends on a type nothing fixes")
+            }
+            LetFix::MutType => format!("`{name}` holds values of one type, and nothing says which"),
+        }
+    }
+
+    fn help(self, name: &str) -> String {
+        match self {
+            LetFix::Type => format!("give it the type you mean, after the name: `let {name}: ...`"),
+            LetFix::MutType => format!(
+                "a `let mut` can't work for every type: an assignment has to fit every use. give it the type you \
+                 mean, after the name: `let mut {name}: ...`"
+            ),
+            LetFix::Lambda { params } => {
+                let params = match params {
+                    1 => "argument".to_string(),
+                    count => (1..=count)
+                        .map(|i| format!("argument{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                };
+                format!(
+                    "a `let` works for every type when its value is written as a lambda, which runs at each call. \
+                     wrap the value in one, as in `let {name} = fn ({params}) => (...)({params});`, or give `{name}` \
+                     a type"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadProblem {
+    /// An argument is a type of its own, like the `Int` in `Option<Int>`
+    Fixed,
+    /// An argument is a variable an earlier one already is
+    Repeated,
+    /// The type written there stands for another one, and that one doesn't fit
+    Alias { name: String, ty: Type },
+}
+
+impl fmt::Display for HeadProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeadProblem::Fixed => write!(f, "this has to be a type variable"),
+            HeadProblem::Repeated => write!(f, "this variable is already used, and each one has to be different"),
+            HeadProblem::Alias { name, ty } => write!(f, "`{name}` is an alias for `{ty}`"),
         }
     }
 }
@@ -910,10 +1008,13 @@ impl TypeError {
             | TypeError::ModuleIOError { span, .. }
             | TypeError::ModuleParseError { span, .. }
             | TypeError::NoImplFound { span, .. }
+            | TypeError::ImplSearchTooDeep { span, .. }
             | TypeError::DefaultNeedsAnotherTrait { span, .. }
-            | TypeError::TraitTypeNotFirst { span, .. }
+            | TypeError::TraitTypeNotUsed { span, .. }
+            | TypeError::LetNeedsType { span, .. }
             | TypeError::MethodNarrows { span, .. }
             | TypeError::ImplNeedsWhere { span, .. }
+            | TypeError::ImplHeadTooSpecific { span, .. }
             | TypeError::OverlappingImpls { span, .. }
             | TypeError::AmbiguousConstraint { span, .. }
             | TypeError::UnknownTrait { span, .. }
@@ -959,17 +1060,6 @@ impl TypeError {
 
     pub fn ambiguous_constraint(constraint: TraitConstraint, span: Span) -> TypeError {
         TypeError::AmbiguousConstraint { constraint, span }
-    }
-
-    pub fn overlapping_impls(trait_name: &str, head1: Type, head2: Type, span: Span, existing_span: Span) -> TypeError {
-        let (head1, head2) = Type::qualify_clashes(head1, head2);
-        TypeError::OverlappingImpls {
-            trait_name: trait_name.to_string(),
-            head1,
-            head2,
-            span,
-            existing_span,
-        }
     }
 
     pub fn method_signature_mismatch(

@@ -1,0 +1,7 @@
+fn label(value) => "plain";
+fn user(value) => label(value);
+user(1);
+fn label(value) => show(value) ++ "!";
+user(1);
+fn user(value) => label(value);
+user(1);

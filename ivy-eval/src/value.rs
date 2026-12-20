@@ -3,11 +3,12 @@ use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::dictionary::{Dictionaries, Dictionary, TupleMethod};
 use crate::error::Origin;
 use crate::frame::Slot;
 use ivy_types::ir::{Clause, Lambda};
 use ivy_types::registry::TypeId;
-use ivy_types::{CtorId, TraitId};
+use ivy_types::CtorId;
 use ivy_utils::Builtin;
 
 /// Runtime values in Ivy.
@@ -55,8 +56,15 @@ pub enum Value {
     /// Builtin function
     Builtin(Builtin),
 
-    /// Trait method (`show` from `trait Show<a>`), dispatched on the first argument's runtime type
-    TraitMethod { trait_id: TraitId, name: Arc<str> },
+    Instance {
+        function: Rc<Function>,
+        dictionaries: Rc<[Dictionary]>,
+    },
+
+    TupleMethod {
+        method: TupleMethod,
+        elements: Rc<[Dictionary]>,
+    },
 }
 
 /// List structure for efficient cons/pattern matching.
@@ -115,23 +123,34 @@ pub struct Function {
 }
 
 impl Function {
-    pub fn value(name: Arc<str>, arity: usize, clauses: &Rc<[Clause]>, origin: Origin) -> Value {
-        Value::Function(Rc::new(Function {
+    pub fn new(name: Arc<str>, arity: usize, clauses: &Rc<[Clause]>, origin: Origin) -> Rc<Function> {
+        Rc::new(Function {
             arity,
             clauses: clauses.clone(),
             name,
             origin,
-        }))
+        })
     }
 }
 
 pub struct Closure {
     pub lambda: Rc<Lambda>,
     pub captured: Rc<[Slot]>,
+    pub dictionaries: Dictionaries,
     pub origin: Origin,
 }
 
 impl Value {
+    pub fn of_function(function: &Rc<Function>, dictionaries: &Dictionaries) -> Value {
+        match dictionaries {
+            None => Value::Function(function.clone()),
+            Some(dictionaries) => Value::Instance {
+                function: function.clone(),
+                dictionaries: dictionaries.clone(),
+            },
+        }
+    }
+
     pub fn type_name(&self) -> String {
         match self {
             Value::Unit => "()".to_string(),
@@ -145,10 +164,14 @@ impl Value {
             Value::Record { shape, values: _ } => shape.type_name.to_string(),
             Value::Variant { ctor, fields: _ } => ctor.owner_name.to_string(),
             Value::Constructor(ctor) => format!("<constructor {}>", ctor.name),
-            Value::Function(function) => format!("<function {}>", function.name),
+            Value::Function(function)
+            | Value::Instance {
+                function,
+                dictionaries: _,
+            } => format!("<function {}>", function.name),
             Value::Closure(_) => "<function>".to_string(),
             Value::Builtin(b) => format!("<builtin {}>", b.name()),
-            Value::TraitMethod { trait_id: _, name } => format!("<method {name}>"),
+            Value::TupleMethod { method, elements: _ } => format!("<method {}>", method.name()),
         }
     }
 }
@@ -203,10 +226,14 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Value::Constructor(ctor) => write!(f, "{}", ctor.name),
-            Value::Function(function) => write!(f, "<function {}>", function.name),
+            Value::Function(function)
+            | Value::Instance {
+                function,
+                dictionaries: _,
+            } => write!(f, "<function {}>", function.name),
             Value::Closure(_) => write!(f, "<function>"),
             Value::Builtin(b) => write!(f, "<builtin {}>", b.name()),
-            Value::TraitMethod { trait_id: _, name } => write!(f, "<method {name}>"),
+            Value::TupleMethod { method, elements: _ } => write!(f, "<method {}>", method.name()),
         }
     }
 }

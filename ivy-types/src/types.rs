@@ -148,55 +148,28 @@ impl Type {
         }
     }
 
-    /// Two types "overlap" if there's an assignment of their free vars that makes them equal
-    pub fn overlaps(&self, other: &Type) -> bool {
-        let mut subst = HashMap::<TypeVar, Type>::new();
-        Self::overlaps_walk(self, other, &mut subst)
+    /// What this type's constructor is applied to: the parameters, then the result, for a function
+    pub fn args(&self) -> Vec<&Type> {
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => vec![],
+            Type::Fun(params, result) => params.iter().chain([&**result]).collect(),
+            Type::Tuple(elems) => elems.iter().collect(),
+            Type::List(elem) => vec![elem],
+            Type::Named(_, args) => args.iter().collect(),
+        }
     }
 
-    fn overlaps_walk(a: &Type, b: &Type, subst: &mut HashMap<TypeVar, Type>) -> bool {
-        let resolve = |t: &Type, subst: &HashMap<TypeVar, Type>| -> Type {
-            let mut current = t.clone();
-            while let Type::Var(v) = &current {
-                match subst.get(v) {
-                    Some(next) if next != &current => current = next.clone(),
-                    _ => break,
-                }
-            }
-            current
-        };
-        // TODO(gtr): pretty sure this is bad perf
-        let a = resolve(a, subst);
-        let b = resolve(b, subst);
-        match (&a, &b) {
-            (Type::Var(v1), Type::Var(v2)) if v1 == v2 => true,
-            (Type::Var(v), other) | (other, Type::Var(v)) => {
-                subst.insert(*v, other.clone());
-                true
-            }
-            (Type::Int, Type::Int)
-            | (Type::Float, Type::Float)
-            | (Type::Bool, Type::Bool)
-            | (Type::String, Type::String)
-            | (Type::Char, Type::Char)
-            | (Type::Unit, Type::Unit) => true,
-            (Type::Fun(p1, r1), Type::Fun(p2, r2)) => {
-                p1.len() == p2.len()
-                    && p1.iter().zip(p2.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
-                    && Self::overlaps_walk(r1, r2, subst)
-            }
-            (Type::Tuple(xs), Type::Tuple(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
-            }
-            (Type::List(x), Type::List(y)) => Self::overlaps_walk(x, y, subst),
-            // TODO(gtr): this still goes by name. the evaluator dispatches by TypeId now and impls for two modules'
-            // same-named types don't have to count as overlapping
-            (Type::Named(n1, a1), Type::Named(n2, a2)) => {
-                n1.name == n2.name
-                    && a1.len() == a2.len()
-                    && a1.iter().zip(a2.iter()).all(|(x, y)| Self::overlaps_walk(x, y, subst))
-            }
-            _ => false,
+    /// This type's constructor applied to distinct variables: `Option<a>` for `Option<Int>`, `(a, b)` for `(Int, Int)`
+    pub fn general_form(&self) -> Type {
+        let var = |index: usize| Type::Var(TypeVar(index as u32));
+        let vars = |count: usize| (0..count).map(var).collect();
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit => self.clone(),
+            Type::Var(_) => var(0),
+            Type::Fun(params, _) => Type::fun(vars(params.len()), var(params.len())),
+            Type::Tuple(elems) => Type::Tuple(vars(elems.len())),
+            Type::List(_) => Type::list(var(0)),
+            Type::Named(name, args) => Type::Named(name.clone(), vars(args.len())),
         }
     }
 
@@ -375,7 +348,15 @@ impl fmt::Display for Type {
     }
 }
 
-/// A trait constraint: `Show a` means "type `a` must implement `Show`"
+/// A trait a type has to have: `Show<a>` reads "`a` has an impl of `Show`".
+///
+/// It turns up in three places.
+///
+/// - On a definition's type (`Scheme::constraints`) it is a promise each caller keeps by passing an impl.
+/// - On an impl (`ImplInfo::where_constraints`) it is what the impl needs of its own type arguments.
+/// - Inside a `Wanted` it is a use whose impl hasn't been chosen yet.
+///
+/// A trait has one type parameter: `type_args` holds exactly one type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitConstraint {
     pub trait_name: String,

@@ -55,12 +55,10 @@ pub enum EvalError {
         span: Span,
     },
 
-    // TODO(gtr): impls for `Option<Int>` and `Option<Bool>` share one slot at run time and the later one wins. its
-    // methods then get the other's values and land here, from a file too
     #[error("Pattern match failed: no matching clause")]
     #[diagnostic(
         code(ivy::eval::match_failed),
-        help("the checker saw these patterns cover every case, and this value still matched none. two known gaps do that: a value made before its type was redeclared, and a trait with impls that differ only in their type arguments, such as `Option<Int>` and `Option<Bool>`")
+        help("the checker saw these patterns cover every case, and this value still matched none. one known gap does that: a value made before its type was redeclared")
     )]
     MatchFailed {
         #[label("no pattern matched this value")]
@@ -123,13 +121,25 @@ pub enum EvalError {
         span: Span,
     },
 
-    /// Reached through the gaps its help names or a bug in the checker
+    #[error("this was checked against an older `{name}`, whose trait constraints were different")]
+    #[diagnostic(
+        code(ivy::eval::outdated_use),
+        help("re-enter {user} to check it against the new `{name}`")
+    )]
+    OutdatedUse {
+        name: String,
+        user: String,
+        #[label("`{name}` was redefined after this")]
+        span: Span,
+    },
+
+    /// Reached through the gap its help names or a bug in the checker
     // TODO(gtr): redefining a name in the REPL with another type doesn't check the functions that already use it. they
     // run as they were checked and land here or give a wrong answer
     #[error("Type mismatch at run time: expected {expected}, found {found}")]
     #[diagnostic(
         code(ivy::eval::ill_typed),
-        help("the checker accepted this program, and it still went wrong here. two known gaps do that: a name or type redefined in the REPL while older code or values still use the old one, and a trait with impls that differ only in their type arguments, such as `Option<Int>` and `Option<Bool>`. anything else is a bug in ivy, not in your program")
+        help("the checker accepted this program, and it still went wrong here. one known gap does that: a name or type redefined in the REPL while older code or values still use the old one. anything else is a bug in ivy, not in your program")
     )]
     IllTyped {
         expected: String,

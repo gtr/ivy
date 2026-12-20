@@ -1,0 +1,26 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+let mut render = fn (value) => "none";
+fn install() => do { render = fn (value) => show(value); };
+install();
+
+--- stdout
+--- stderr
+ivy::types::let_needs_type
+
+  × `render` holds values of one type, and nothing says which
+   ╭─[ivy/tests/run/let_mut_needs_type.ivy:1:9]
+ 1 │ let mut render = fn (value) => "none";
+   ·         ───┬──
+   ·            ╰── more than one type fits
+ 2 │ fn install() => do { render = fn (value) => show(value); };
+   ·                                             ──┬─
+   ·                                               ╰── the type decides which `Show` impl runs here
+ 3 │ install();
+   ╰────
+  help: a `let mut` can't work for every type: an assignment has to fit every
+        use. give it the type you mean, after the name: `let mut render: ...`
+
+--- exit 1

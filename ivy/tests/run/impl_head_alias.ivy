@@ -1,0 +1,4 @@
+type Names = [String];
+trait Label<a> { fn label(value: a): String; }
+impl Label for Names { fn label(_) => "names"; }
+println(label(["Ada", "Grace"]));

@@ -1017,26 +1017,29 @@ mod interpreter_tests {
     }
 
     #[test]
-    fn test_an_impl_on_a_function_type_takes_every_callable() {
+    fn test_an_impl_on_a_function_type_takes_every_callable_with_its_parameters() {
         let code = "trait Describe<a> { fn describe(value: a): String; } \
-                    impl Describe for (Int -> Int) { fn describe(function) => \"callable\"; } \
+                    impl Describe for a -> b { fn describe(function) => \"callable\"; } \
+                    impl Describe for (a, b) -> c { fn describe(function) => \"of two\"; } \
+                    impl Describe for () -> a { fn describe(function) => \"of none\"; } \
                     type Wrap = Wrap(Int); \
                     fn double(number: Int): Int => number * 2; \
                     fn add(first: Int, second: Int): Int => first + second; \
-                    [describe(fn (number: Int) => number + 1), describe(double), describe(add(1, _)), describe(__abs)];";
+                    [describe(fn (number: Int) => number + 1), describe(double), describe(add(1, _)), describe(__abs), \
+                     describe(add), describe(fn () => 1)];";
         assert_eq!(
             run(code).unwrap().to_string(),
-            "[callable, callable, callable, callable]"
+            "[callable, callable, callable, callable, of two, of none]"
         );
     }
 
     #[test]
     fn test_an_impl_on_an_alias_is_an_impl_on_its_type() {
         let code = "type Meters = Int; \
-                    type Names = [String]; \
+                    type Names<a> = [a]; \
                     trait Describe<a> { fn describe(value: a): String; } \
                     impl Describe for Meters { fn describe(value) => \"meters {value}\"; } \
-                    impl Describe for Names { fn describe(names) => \"names {length(names)}\"; } \
+                    impl Describe for Names<a> { fn describe(names) => \"names {length(names)}\"; } \
                     let distance: Meters = 5; \
                     [describe(distance), describe(7), describe([\"ada\", \"grace\"])];";
         assert_eq!(run(code).unwrap().to_string(), "[meters 5, meters 7, names 2]");
@@ -1146,7 +1149,7 @@ mod interpreter_tests {
             ("fn add(first, second, third) => first;", Some(("3 arguments", "2"))),
             ("fn add() => 1;", Some(("0 arguments", "2"))),
             ("type Sum = Sum(Int); let add = Sum;", Some(("1 argument", "2"))),
-            ("let add = show;", Some(("1 argument", "2"))),
+            ("let add = fn (number: Int) => show(number);", Some(("1 argument", "2"))),
             ("let add = fn (number) => number;", Some(("1 argument", "2"))),
             ("fn add(left, right) => left - right;", None),
         ];
@@ -1168,6 +1171,129 @@ mod interpreter_tests {
                 .map(|(expected, found)| (expected.as_str(), found.as_str()));
             assert_eq!(failure, expected_error, "{redefinition}");
         }
+    }
+
+    #[test]
+    fn test_a_caller_of_a_function_redefined_with_other_constraints_stops() {
+        // (first definition, redefinition, whether the older caller still passes what the new one takes)
+        let cases = [
+            (
+                "fn label(value) => \"plain\";",
+                "fn label(value) => show(value);",
+                false,
+            ),
+            (
+                "fn label(value) => show(value);",
+                "fn label(value) => \"plain\";",
+                false,
+            ),
+            (
+                "fn label(value) => show(value);",
+                "fn label(value) => show(neq(value, value));",
+                false,
+            ),
+            (
+                "fn label(value) => show(value);",
+                "let label = fn (value) => \"plain\";",
+                false,
+            ),
+            ("fn label(value) => show(value);", "let label = show;", true),
+            (
+                "fn label(value) => show(value);",
+                "fn label(other) => \"<\" ++ show(other);",
+                true,
+            ),
+            ("fn label(value) => \"plain\";", "fn label(value) => \"other\";", true),
+        ];
+        let callers = [
+            ("fn user(number) => label(number);", "`user`"),
+            ("let user = fn (number: Int) => label(number);", "`user`"),
+            (
+                "let user = fn (value) => fn () => label(value); let run = user(1);",
+                "`user`",
+            ),
+        ];
+        for (first, redefinition, still_runs) in cases {
+            for (caller, named) in callers {
+                let call = if caller.contains("run") { "run();" } else { "user(1);" };
+                let mut repl = Repl::with_prelude(vec![]);
+                for input in [first, caller, call, redefinition] {
+                    repl.run(input).unwrap();
+                }
+                match anywhere(repl.run(call)) {
+                    Ok(_) => assert!(still_runs, "{caller} {redefinition}"),
+                    Err(Failure::Run(EvalError::OutdatedUse { name, user, .. })) => {
+                        assert!(!still_runs, "{caller} {redefinition}");
+                        assert_eq!((name.as_str(), user.as_str()), ("label", named), "{caller}");
+                    }
+                    Err(other) => panic!("{caller} {redefinition}: {other:?}"),
+                }
+                repl.run(first).unwrap();
+                assert!(repl.run(call).is_ok(), "{caller}: back to {first}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_swapped_constraints_of_the_same_trait_stop_an_older_caller() {
+        let mut repl = Repl::with_prelude(vec![]);
+        repl.run("fn pick(left, right) => show(left); fn user() => pick(1, \"text\");")
+            .unwrap();
+        repl.run("fn pick(left, right) => show(right);").unwrap();
+        assert!(matches!(
+            anywhere(repl.run("user();")),
+            Err(Failure::Run(EvalError::OutdatedUse { .. }))
+        ));
+    }
+
+    #[test]
+    fn test_a_constrained_let_is_evaluated_with_the_impls_of_each_use() {
+        let code = "trait Named<a> { fn named(value: a): String; fn loud(value: a): String => named(value) ++ \"!\"; } \
+                    impl Named for Int { fn named(number) => \"int\"; } \
+                    impl Named for [a] where Named<a> { fn named(values) => foldl(fn (text, value) => text ++ loud(value), \"\", values); } \
+                    let same = loud; \
+                    let later = fn (value) => fn (prefix) => prefix ++ named(value); \
+                    (same(1), same([1, 2]), later([3])(\"> \"), later(3)(\"> \"));";
+        assert_eq!(run(code).unwrap().to_string(), "(int!, int!int!!, > int!, > int)");
+        let assigned = "let mut handler = fn (value) => show(value); \
+                        let before = handler(1); \
+                        handler = fn (number: Int) => \"assigned\"; \
+                        (before, handler(2));";
+        assert_eq!(run(assigned).unwrap().to_string(), "(1, assigned)");
+    }
+
+    #[test]
+    fn test_an_assigned_function_runs_with_the_impl_of_the_one_type_its_name_has() {
+        let installed = "let mut render = fn (value) => \"none\"; \
+                         fn install() => do { render = fn (value) => show(value) ++ \"!\"; }; \
+                         let before = render(41); \
+                         let unit = install(); \
+                         (before, render(42));";
+        assert_eq!(run(installed).unwrap().to_string(), "(none, 42!)");
+        let alias = "let mut current = show; \
+                     let alias = current; \
+                     current = fn (value) => \"changed\"; \
+                     (alias(1), current(1));";
+        assert_eq!(run(alias).unwrap().to_string(), "(1, changed)");
+        for rejected in [
+            "let mut current = show; (current(1), current(\"a\"));",
+            "let mut same = fn (value) => value; same = fn (value) => value + 1; same(\"a\");",
+        ] {
+            assert!(matches!(run(rejected), Err(Failure::Check)), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn test_a_constrained_let_is_a_function_value_like_any_other() {
+        let mut repl = Repl::with_prelude(vec![]);
+        let mut run = |code: &str| repl.run(code).unwrap().to_string();
+        assert_eq!(run("let held = show;"), "<function>");
+        assert_eq!(run("let label = fn (value) => show(value);"), "<function>");
+        assert_eq!(run("(held(1), label(\"a\"), map(held, [1, 2]));"), "(1, a, [1, 2])");
+        assert_eq!(
+            run("fn double(number) => number + number; let twice = do { double };"),
+            "<function double>"
+        );
     }
 
     #[test]

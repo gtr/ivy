@@ -555,8 +555,12 @@ pub(crate) fn repl(no_prelude: bool) {
                                             let result = state.type_checker.infer(expr, &state.type_env);
                                             // Take the constraints this inference introduced, even on failure, so
                                             // `:type` doesn't pollute session state
-                                            let raw: Vec<ivy_types::TraitConstraint> =
-                                                state.type_checker.constraints.drain(base..).map(|(c, _)| c).collect();
+                                            let raw: Vec<ivy_types::TraitConstraint> = state
+                                                .type_checker
+                                                .constraints
+                                                .drain(base..)
+                                                .map(|wanted| wanted.constraint)
+                                                .collect();
                                             match result {
                                                 Ok(expr) => {
                                                     let final_ty = state.type_checker.finalize(&expr.ty);

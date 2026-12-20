@@ -1,0 +1,3 @@
+fn pairUp(left) => fn (right) => show(left) ++ show(right);
+let withOne = pairUp(1);
+println(withOne("text"));

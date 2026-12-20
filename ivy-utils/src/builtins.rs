@@ -5,7 +5,7 @@ pub const EQ_TRAIT: &str = "Eq";
 pub const EQ_METHOD: &str = "eq";
 pub const ORD_TRAIT: &str = "Ord";
 pub const ORD_METHOD: &str = "compare";
-pub const STRUCTURAL_TUPLE_TRAITS: &[&str] = &[SHOW_TRAIT, EQ_TRAIT, ORD_TRAIT];
+pub const DERIVED_TRAITS: &[&str] = &[SHOW_TRAIT, EQ_TRAIT, ORD_TRAIT];
 
 macro_rules! builtins {
     ($($variant:ident [$($name:expr),+] arity $arity:literal: $signature:literal;)*) => {

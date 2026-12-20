@@ -1,0 +1,25 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+trait Default<a> { fn default(): a; }
+impl Default for Int { fn default() => 0; }
+let smallest = default();
+println(smallest + 1);
+
+--- stdout
+--- stderr
+ivy::types::let_needs_type
+
+  × `smallest` is computed once, and its value depends on a type nothing fixes
+   ╭─[ivy/tests/run/let_needs_type.ivy:3:5]
+ 2 │ impl Default for Int { fn default() => 0; }
+ 3 │ let smallest = default();
+   ·     ────┬───   ───┬───
+   ·         │         ╰── the type decides which `Default` impl runs here
+   ·         ╰── more than one type fits
+ 4 │ println(smallest + 1);
+   ╰────
+  help: give it the type you mean, after the name: `let smallest: ...`
+
+--- exit 1

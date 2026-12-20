@@ -17,6 +17,9 @@ pub struct CtorId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraitId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImplId(pub u32);
+
 /// A top-level value definition: every clause of a function, or a `let`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DefId(pub u32);
@@ -93,11 +96,9 @@ pub struct TraitInfo {
 pub struct ImplInfo {
     pub trait_id: TraitId,
     pub module: ModuleId,
-    /// Canonicalized impl head
+    /// A type constructor applied to distinct variables
     pub head: crate::Type,
-    /// Free vars introduced by this impl (the `a` in `impl Show for Option<a>`)
-    pub head_vars: Vec<crate::TypeVar>,
-    /// Where-clause constraints with type args using `head_vars`
+    /// Where-clause constraints with type args using the head's variables
     pub where_constraints: Vec<crate::TraitConstraint>,
     pub span: Span,
 }
@@ -113,8 +114,7 @@ pub struct TypeRegistry {
     traits: Vec<TraitInfo>,
     // TODO(gtr): a trait is found by its name alone. If two modules declare `Show`, the second replaces the first
     trait_ids: HashMap<String, TraitId>,
-    /// Indexed by `TraitId`, in the order they were registered
-    impls: Vec<Vec<ImplInfo>>,
+    impls: Vec<ImplInfo>,
 }
 
 impl TypeRegistry {
@@ -242,7 +242,6 @@ impl TypeRegistry {
         let id = TraitId(self.traits.len() as u32);
         self.trait_ids.insert(info.name.clone(), id);
         self.traits.push(info);
-        self.impls.push(Vec::new());
         id
     }
 
@@ -254,14 +253,47 @@ impl TypeRegistry {
         &self.traits[id.0 as usize]
     }
 
-    pub fn register_impl(&mut self, info: ImplInfo) {
-        self.impls[info.trait_id.0 as usize].push(info);
+    pub fn register_impl(&mut self, info: ImplInfo) -> ImplId {
+        self.impls.push(info);
+        ImplId(self.impls.len() as u32 - 1)
     }
 
-    pub fn impls_of(&self, id: TraitId) -> &[ImplInfo] {
+    pub fn impl_info(&self, id: ImplId) -> &ImplInfo {
         &self.impls[id.0 as usize]
     }
+
+    pub fn find_impl(&self, trait_id: TraitId, ty: &crate::Type) -> Option<ImplId> {
+        let general = ty.general_form();
+        let index = self
+            .impls
+            .iter()
+            .position(|info| info.trait_id == trait_id && info.head.general_form() == general)?;
+        Some(ImplId(index as u32))
+    }
+
+    pub(crate) fn is_passed(&self, constraint: &crate::TraitConstraint) -> bool {
+        self.trait_id(&constraint.trait_name)
+            .is_some_and(|id| !self.trait_info(id).methods.is_empty())
+    }
+
+    /// The constraints an impl is passed for, in the order the impls are passed
+    pub(crate) fn passed<'c>(
+        &self,
+        constraints: &'c [crate::TraitConstraint],
+    ) -> impl Iterator<Item = &'c crate::TraitConstraint> + use<'_, 'c> {
+        constraints.iter().filter(|constraint| self.is_passed(constraint))
+    }
+
+    pub fn passes(&self, scheme: &crate::Scheme) -> Option<Passes> {
+        let takes_impls = self.passed(&scheme.constraints).next().is_some();
+        takes_impls.then(|| Passes(scheme.normalize()))
+    }
 }
+
+/// A definition's trait constraints, as its callers see them. When a redefinition changes this, earlier callers
+/// are out of date
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passes(crate::Scheme);
 
 /// Simplified variant info for registration.
 #[derive(Debug, Clone)]

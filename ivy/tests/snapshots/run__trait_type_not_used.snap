@@ -1,0 +1,25 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+trait Count<a> {
+    fn size(value: a): Int;
+    fn limit(): Int;
+}
+
+--- stdout
+--- stderr
+ivy::types::trait_type_not_used
+
+  × method `limit` of trait `Count` never uses `a`
+   ╭─[ivy/tests/run/trait_type_not_used.ivy:3:8]
+ 2 │     fn size(value: a): Int;
+ 3 │     fn limit(): Int;
+   ·        ──┬──
+   ·          ╰── no call could tell which impl it means
+ 4 │ }
+   ╰────
+  help: a call picks its impl by what `a` is there. give `limit` a parameter
+        or a result with `a` in its type
+
+--- exit 1

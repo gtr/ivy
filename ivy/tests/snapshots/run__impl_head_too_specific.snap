@@ -1,0 +1,24 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+trait Label<a> { fn label(value: a): String; }
+impl Label for Option<Int> { fn label(_) => "maybe a number"; }
+println(label(Some(1)));
+
+--- stdout
+--- stderr
+ivy::types::impl_head_too_specific
+
+  × an impl of `Label` has to cover every `Option<a>`, not only `Option<Int>`
+   ╭─[ivy/tests/run/impl_head_too_specific.ivy:2:23]
+ 1 │ trait Label<a> { fn label(value: a): String; }
+ 2 │ impl Label for Option<Int> { fn label(_) => "maybe a number"; }
+   ·                       ─┬─
+   ·                        ╰── this has to be a type variable
+ 3 │ println(label(Some(1)));
+   ╰────
+  help: write `impl Label for Option<a>`. if its methods need a trait on `a`,
+        add it after that, as in `where Label<a>`
+
+--- exit 1

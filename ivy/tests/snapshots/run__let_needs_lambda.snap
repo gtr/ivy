@@ -1,0 +1,26 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn pairUp(left) => fn (right) => show(left) ++ show(right);
+let withOne = pairUp(1);
+println(withOne("text"));
+
+--- stdout
+--- stderr
+ivy::types::let_needs_type
+
+  × `withOne` is computed once, and its value depends on a type nothing fixes
+   ╭─[ivy/tests/run/let_needs_lambda.ivy:2:5]
+ 1 │ fn pairUp(left) => fn (right) => show(left) ++ show(right);
+ 2 │ let withOne = pairUp(1);
+   ·     ───┬───   ───┬──
+   ·        │         ╰── the type decides which `Show` impl runs here
+   ·        ╰── more than one type fits
+ 3 │ println(withOne("text"));
+   ╰────
+  help: a `let` works for every type when its value is written as a lambda,
+        which runs at each call. wrap the value in one, as in `let withOne =
+        fn (argument) => (...)(argument);`, or give `withOne` a type
+
+--- exit 1

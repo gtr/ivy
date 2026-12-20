@@ -1,0 +1,4 @@
+trait Count<a> {
+    fn size(value: a): Int;
+    fn limit(): Int;
+}

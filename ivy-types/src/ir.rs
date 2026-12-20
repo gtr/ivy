@@ -1,6 +1,6 @@
 use crate::env::{LocalId, Target};
 use crate::infer::TypeChecker;
-use crate::registry::{CtorId, DefId, ModuleId, TraitId, TypeId, TypeRegistry};
+use crate::registry::{CtorId, DefId, ImplId, ImplInfo, ModuleId, TraitId, TypeId, TypeRegistry};
 use crate::subst::Subst;
 use crate::types::{Scheme, Type, TypeRef, TypeVar};
 use ivy_utils::{BinOp, Literal, Span, UnaryOp};
@@ -87,6 +87,7 @@ pub struct PatternDef {
 
 #[derive(Debug, Clone)]
 pub struct ImplDef {
+    pub id: ImplId,
     pub trait_id: TraitId,
     pub head: Type,
     pub methods: Vec<Method>,
@@ -119,9 +120,13 @@ pub struct Expr {
 pub enum ExprKind {
     Lit(Literal),
     /// `name` is for display: a local's own name, or `Module.name` for a module member
+    ///
+    /// `evidence` is what the target's constraints are met with, in their order; one on a trait without methods is
+    /// left out
     Var {
         target: Target,
         name: Arc<str>,
+        evidence: Vec<Evidence>,
     },
     Unary {
         op: UnaryOp,
@@ -180,6 +185,22 @@ pub enum ExprKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Evidence {
+    /// Not chosen yet; checked IR has none left
+    Wanted(WantedId),
+    /// Passed by the caller: the enclosing definition's constraint at this position, or the impl's in its `where`. In a
+    /// trait's default method, 0 is the impl the method was found through
+    Param(usize),
+    /// `args` meet the impl's own `where`
+    Impl { id: ImplId, args: Vec<Evidence> },
+    /// A tuple without a written impl has `Show`, `Eq` and `Ord` through its elements
+    Tuple { trait_id: TraitId, elements: Vec<Evidence> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WantedId(pub u32);
+
 #[derive(Debug, Clone)]
 pub struct Lambda {
     pub params: Vec<Pattern>,
@@ -203,9 +224,90 @@ pub enum Stmt {
     Expr(Expr),
 }
 
+#[derive(Clone, Copy)]
+pub struct Solved<'s> {
+    pub subst: &'s Subst,
+    pub evidence: &'s HashMap<WantedId, Evidence>,
+}
+
+impl Evidence {
+    #[cfg(debug_assertions)]
+    fn is_chosen(&self) -> bool {
+        match self {
+            Evidence::Wanted(_) => false,
+            Evidence::Param(_) => true,
+            Evidence::Impl { id: _, args: parts }
+            | Evidence::Tuple {
+                trait_id: _,
+                elements: parts,
+            } => parts.iter().all(Evidence::is_chosen),
+        }
+    }
+}
+
+impl Solved<'_> {
+    fn fill(&self, evidence: &mut Evidence) {
+        while let Evidence::Wanted(id) = evidence {
+            let Some(found) = self.evidence.get(id) else {
+                return;
+            };
+            *evidence = found.clone();
+        }
+        match evidence {
+            Evidence::Wanted(_) | Evidence::Param(_) => {}
+            Evidence::Impl { id: _, args: parts }
+            | Evidence::Tuple {
+                trait_id: _,
+                elements: parts,
+            } => parts.iter_mut().for_each(|part| self.fill(part)),
+        }
+    }
+}
+
 impl Module {
-    /// Zonk: walk the finished IR and replace each type with what the substitution solved it to
-    pub fn zonk(&mut self, subst: &Subst) {
+    /// A use left without an impl would only fail when it runs: checked IR has none
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_impls_chosen(&mut self) {
+        let mut check = |expr: &mut Expr| {
+            if let ExprKind::Var {
+                target: _,
+                name,
+                evidence,
+            } = &expr.kind
+            {
+                assert!(
+                    evidence.iter().all(Evidence::is_chosen),
+                    "no impl was chosen for a constraint of `{name}` at {:?}",
+                    expr.span
+                );
+            }
+        };
+        for item in &mut self.items {
+            match item {
+                Item::Fn(function) => function.visit_exprs(&mut check),
+                Item::Let(definition) => definition.value.visit_mut(&mut check, &mut |_| {}),
+                Item::Impl(ImplDef {
+                    id: _,
+                    trait_id: _,
+                    head: _,
+                    methods,
+                    span: _,
+                })
+                | Item::Trait(TraitDef {
+                    trait_id: _,
+                    defaults: methods,
+                }) => {
+                    for method in methods {
+                        visit_clauses(Rc::make_mut(&mut method.clauses), &mut check);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zonk: walk the finished IR and replace each type and each wanted impl with what it was solved to
+    pub fn zonk(&mut self, solved: Solved) {
+        let subst = solved.subst;
         for item in &mut self.items {
             match item {
                 Item::Fn(Function {
@@ -216,7 +318,7 @@ impl Module {
                 }) => {
                     *scheme = subst.apply_scheme(scheme);
                     for clause in Rc::make_mut(clauses) {
-                        clause.zonk(subst);
+                        clause.zonk(solved);
                     }
                 }
                 Item::Let(LetDef {
@@ -239,26 +341,58 @@ impl Module {
                             }
                         }
                     }
-                    value.zonk(subst);
+                    value.zonk(solved);
                 }
-                // A method is zonked where it is checked, with the substitution of its own scope
+                // A method's types are zonked where it is checked, with the substitution of its own scope. Its
+                // evidence can still wait for a type that a later item settles
                 Item::Impl(ImplDef {
+                    id: _,
                     trait_id: _,
                     head: _,
-                    methods: _,
+                    methods,
                     span: _,
                 })
                 | Item::Trait(TraitDef {
                     trait_id: _,
-                    defaults: _,
-                }) => {}
+                    defaults: methods,
+                }) => {
+                    let evidence_only = Solved {
+                        subst: &Subst::new(),
+                        evidence: solved.evidence,
+                    };
+                    for method in methods {
+                        for clause in Rc::make_mut(&mut method.clauses) {
+                            clause.zonk(evidence_only);
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+impl Function {
+    pub(crate) fn visit_exprs(&mut self, visit: &mut impl FnMut(&mut Expr)) {
+        visit_clauses(Rc::make_mut(&mut self.clauses), visit);
+    }
+}
+
+fn visit_clauses(clauses: &mut [Clause], visit: &mut impl FnMut(&mut Expr)) {
+    for clause in clauses {
+        let Clause {
+            params: _,
+            guard,
+            body,
+            span: _,
+        } = clause;
+        for expr in guard.iter_mut().chain([body]) {
+            expr.visit_mut(visit, &mut |_| {});
+        }
+    }
+}
+
 impl Clause {
-    pub fn zonk(&mut self, subst: &Subst) {
+    pub fn zonk(&mut self, solved: Solved) {
         let Clause {
             params,
             guard,
@@ -266,10 +400,10 @@ impl Clause {
             span: _,
         } = self;
         for param in params {
-            param.zonk(subst);
+            param.zonk(solved.subst);
         }
         for expr in guard.iter_mut().chain([body]) {
-            expr.zonk(subst);
+            expr.zonk(solved);
         }
     }
 }
@@ -280,7 +414,12 @@ impl Expr {
         let Expr { kind, ty: _, span: _ } = self;
         let mut children: Vec<&mut Expr> = Vec::new();
         match kind {
-            ExprKind::Lit(_) | ExprKind::Var { target: _, name: _ } => {}
+            ExprKind::Lit(_)
+            | ExprKind::Var {
+                target: _,
+                name: _,
+                evidence: _,
+            } => {}
             ExprKind::Unary { op: _, operand } => children.push(operand),
             ExprKind::Binary { op: _, left, right } => children.extend([&mut **left, &mut **right]),
             ExprKind::Call { callee, args } => {
@@ -345,10 +484,22 @@ impl Expr {
         }
     }
 
-    pub fn zonk(&mut self, subst: &Subst) {
-        self.visit_mut(&mut |expr| expr.ty = subst.apply(&expr.ty), &mut |pattern| {
-            pattern.ty = subst.apply(&pattern.ty);
-        });
+    pub fn zonk(&mut self, solved: Solved) {
+        let Solved { subst, evidence: _ } = solved;
+        self.visit_mut(
+            &mut |expr| {
+                expr.ty = subst.apply(&expr.ty);
+                if let ExprKind::Var {
+                    target: _,
+                    name: _,
+                    evidence,
+                } = &mut expr.kind
+                {
+                    evidence.iter_mut().for_each(|evidence| solved.fill(evidence));
+                }
+            },
+            &mut |pattern| pattern.ty = subst.apply(&pattern.ty),
+        );
     }
 }
 
@@ -515,6 +666,7 @@ impl<'r> Printer<'r> {
                 self.expr(value, 0);
             }
             Item::Impl(ImplDef {
+                id: _,
                 trait_id,
                 head,
                 methods,
@@ -572,15 +724,22 @@ impl<'r> Printer<'r> {
         let Expr { kind, ty: _, span: _ } = expr;
         match kind {
             ExprKind::Lit(literal) => self.literal(literal),
-            ExprKind::Var { target, name } => match target {
-                Target::Local(local) => self.local(*local, name),
-                Target::Def(def) => self.definition(*def),
-                Target::Ctor(ctor) => self.constructor(*ctor),
-                Target::Method(trait_id, method) => {
-                    _ = write!(self.out, "{}.{method}", self.registry.trait_info(*trait_id).name);
+            ExprKind::Var { target, name, evidence } => {
+                match target {
+                    Target::Local(local) => self.local(*local, name),
+                    Target::Def(def) => self.definition(*def),
+                    Target::Ctor(ctor) => self.constructor(*ctor),
+                    Target::Method(trait_id, method) => {
+                        _ = write!(self.out, "{}.{method}", self.registry.trait_info(*trait_id).name);
+                    }
+                    Target::Builtin(builtin) => self.out.push_str(builtin.name()),
                 }
-                Target::Builtin(builtin) => self.out.push_str(builtin.name()),
-            },
+                if !evidence.is_empty() {
+                    self.out.push('[');
+                    self.evidence(evidence);
+                    self.out.push(']');
+                }
+            }
             ExprKind::Unary { op, operand } => {
                 self.out.push_str(match op {
                     UnaryOp::Neg => "-",
@@ -743,7 +902,11 @@ impl<'r> Printer<'r> {
     fn atom(&mut self, expr: &Expr, indent: usize) {
         let unit = match &expr.kind {
             ExprKind::Lit(_)
-            | ExprKind::Var { target: _, name: _ }
+            | ExprKind::Var {
+                target: _,
+                name: _,
+                evidence: _,
+            }
             | ExprKind::Call { callee: _, args: _ }
             | ExprKind::Tuple(_)
             | ExprKind::List(_)
@@ -886,6 +1049,42 @@ impl<'r> Printer<'r> {
             Literal::String(text) => _ = write!(self.out, "{text:?}"),
             Literal::Char(character) => _ = write!(self.out, "{character:?}"),
             Literal::Int(_) | Literal::Bool(_) | Literal::Unit => _ = write!(self.out, "{literal}"),
+        }
+    }
+
+    /// An impl prints as it is declared, its `where` met by the impls in parentheses: `Show for [a] where (Show for Int)`
+    fn evidence(&mut self, evidence: &[Evidence]) {
+        for (i, evidence) in evidence.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match evidence {
+                Evidence::Wanted(WantedId(id)) => _ = write!(self.out, "?{id}"),
+                Evidence::Param(position) => _ = write!(self.out, "${position}"),
+                Evidence::Impl { id, args } => {
+                    let ImplInfo {
+                        trait_id,
+                        module: _,
+                        head,
+                        where_constraints: _,
+                        span: _,
+                    } = self.registry.impl_info(*id);
+                    let head = head
+                        .general_form()
+                        .qualify(&|r: &TypeRef| self.foreign(self.registry.type_def(r.id).module).is_some());
+                    _ = write!(self.out, "{} for {head}", self.registry.trait_info(*trait_id).name);
+                    if !args.is_empty() {
+                        self.out.push_str(" where (");
+                        self.evidence(args);
+                        self.out.push(')');
+                    }
+                }
+                Evidence::Tuple { trait_id, elements } => {
+                    _ = write!(self.out, "{} for each of (", self.registry.trait_info(*trait_id).name);
+                    self.evidence(elements);
+                    self.out.push(')');
+                }
+            }
         }
     }
 
@@ -1397,7 +1596,133 @@ mod tests {
                 "impl Describe for [a]",
                 "  fn describe: [a] -> String",
                 "    (values#0: [a]) => \"list\"",
-                "println(Describe.describe([1, 2]))",
+                "println(Describe.describe[Describe for [a]]([1, 2]))",
+            ]
+        );
+    }
+
+    const SHOW: &str = "trait Show<a> { fn show(value: a): String; }\n\
+                        impl Show for Int { fn show(number) => __intToString(number); }\n\
+                        impl Show for () { fn show(unit) => \"()\"; }\n\
+                        impl Show for [a] where Show<a> { fn show(values) => \"list\"; }";
+
+    #[test]
+    fn each_use_of_a_constrained_name_carries_its_impls() {
+        let source = "fn total(number) => number + number;\n\
+                      fn label(count, value) => show(total(count)) ++ show([value]);\n\
+                      let one = label(1, [2]);\n\
+                      let two = show((1, [2]));\n\
+                      let labels = map(label(_, 3), [1, 2]);\n\
+                      let same = show;\n\
+                      let later = fn (value) => fn () => show(value);\n\
+                      let empty = show([]);\n\
+                      fn map(change: a -> b, values: [a]): [b] => [];";
+        similar_asserts::assert_eq!(
+            printed(SHOW, &[], source),
+            [
+                "fn total: forall a. Num<a> => a -> a",
+                "  (number#0: a) => number#0 + number#0",
+                "fn label: forall a b. Show<a>, Num<a>, Show<b> => (a, b) -> String",
+                "  (count#0: a, value#1: b) => Show.show[$0](total(count#0)) ++ Show.show[Show for [a] where ($1)]([value#1])",
+                "let one: String = label[Show for Int, Show for [a] where (Show for Int)](1, [2])",
+                "let two: String = Show.show[Show for each of (Show for Int, Show for [a] where (Show for Int))]((1, [2]))",
+                "fn map: forall a b. (a -> b, [a]) -> [b]",
+                "  (change#0: a -> b, values#1: [a]) => []",
+                "let labels: [String] = map(fn (hole#0: Int) => label[Show for Int, Show for Int](hole#0, 3), [1, 2])",
+                "let same: forall a. Show<a> => a -> String = fn (argument#0: a) => Show.show[$0](argument#0)",
+                "let later: forall a. Show<a> => a -> (() -> String) = fn (value#0: a) => fn () => Show.show[$0](value#0)",
+                "let empty: String = Show.show[Show for [a] where (Show for ())]([])",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recursive_group_passes_its_impls_along() {
+        let source = "fn first(0, left, right) => show(left);\n\
+                      fn first(count, left, right) => second(count - 1, right, left);\n\
+                      fn second(count, left, right) => first(count, left, right);\n\
+                      fn walk :: ([a], Int) -> String;\n\
+                      fn walk(values, count) => if count == 0 then show(values) else again(values, count - 1);\n\
+                      fn again(values, count) => walk([values], count);";
+        similar_asserts::assert_eq!(
+            printed(SHOW, &[], source),
+            [
+                "fn first: forall a. Show<a> => (Int, a, a) -> String",
+                "  (0, left#0: a, right#1: a) => Show.show[$0](left#0)",
+                "  (count#2: Int, left#3: a, right#4: a) => second[$0](count#2 - 1, right#4, left#3)",
+                "fn second: forall a. Show<a> => (Int, a, a) -> String",
+                "  (count#0: Int, left#1: a, right#2: a) => first[$0](count#0, left#1, right#2)",
+                "fn walk: forall a. Show<a> => ([a], Int) -> String",
+                "  (values#0: [a], count#1: Int) => if count#1 == 0 then Show.show[Show for [a] where ($0)](values#0) else again[$0](values#0, count#1 - 1)",
+                "fn again: forall a. Show<a> => ([a], Int) -> String",
+                "  (values#0: [a], count#1: Int) => walk[Show for [a] where ($0)]([values#0], count#1)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_member_without_the_type_in_its_own_takes_unit() {
+        let source = "fn first(0) => \"done\";\n\
+                      fn first(count) => second(count - 1, []);\n\
+                      fn second(count, items) => show(items) ++ first(count);";
+        similar_asserts::assert_eq!(
+            printed(SHOW, &[], source),
+            [
+                "fn first: Int -> String",
+                "  (0) => \"done\"",
+                "  (count#0: Int) => second[Show for ()](count#0 - 1, [])",
+                "fn second: forall a. Show<a> => (Int, [a]) -> String",
+                "  (count#0: Int, items#1: [a]) => Show.show[Show for [a] where ($0)](items#1) ++ first(count#0)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_takes_the_impls_of_its_own_impl() {
+        let source = "type Tree<a> = Leaf | Node(Tree<a>, a);\n\
+                      impl Show for Tree<a> where Show<a> {\n\
+                        fn show(Leaf) => \"leaf\";\n\
+                        fn show(Node(rest, value)) => show(rest) ++ show(value) ++ show(1);\n\
+                      }\n\
+                      impl Show for (a, b) { fn show(pair) => \"pair\"; }\n\
+                      let shown = show((1, 2)) ++ show((1, 2, 3));";
+        similar_asserts::assert_eq!(
+            printed(SHOW, &[], source),
+            [
+                "impl Show for Tree<a>",
+                "  fn show: Tree<a> -> String",
+                "    (Leaf) => \"leaf\"",
+                "    (Node(rest#0: Tree<a>, value#1: a)) => Show.show[Show for Tree<a> where ($0)](rest#0) ++ (Show.show[$0](value#1) ++ Show.show[Show for Int](1))",
+                "impl Show for (a, b)",
+                "  fn show: ((a, b)) -> String",
+                "    (pair#0: (a, b)) => \"pair\"",
+                "let shown: String = Show.show[Show for (a, b)]((1, 2)) ++ Show.show[Show for each of (Show for Int, Show for Int, Show for Int)]((1, 2, 3))",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_impl_can_wait_for_a_type_a_later_definition_settles() {
+        let source = "let (items, count) = ([], 0);\n\
+                      fn shown() => show(items);\n\
+                      type Box = Box(Int);\n\
+                      impl Show for Box { fn show(box) => show(items); }\n\
+                      let (first, second) = (show(items), eq(items, items));\n\
+                      fn eq(left: a, right: a) => show(left);\n\
+                      let more = [1, ..items];";
+        similar_asserts::assert_eq!(
+            printed(SHOW, &[], source),
+            [
+                "let (items#0: [Int], count#1: Int) = ([], 0)",
+                "fn shown: () -> String",
+                "  () => Show.show[Show for [a] where (Show for Int)](items)",
+                "impl Show for Box",
+                "  fn show: Box -> String",
+                "    (box#0: Box) => Show.show[Show for [a] where (Show for Int)](items)",
+                "fn eq: forall a. Show<a> => (a, a) -> String",
+                "  (left#0: a, right#1: a) => Show.show[$0](left#0)",
+                "let (first#0: String, second#1: String) = (Show.show[Show for [a] where (Show for Int)](items), eq[Show for [a] where (Show for Int)](items, items))",
+                "let more: [Int] = [1, ..items]",
             ]
         );
     }
@@ -1413,7 +1738,7 @@ mod tests {
             [
                 "trait Describe<a>",
                 "  fn describeTwice: a -> String",
-                "    (value#0: a) => Describe.describe(value#0) ++ Describe.describe(value#0)",
+                "    (value#0: a) => Describe.describe[$0](value#0) ++ Describe.describe[$0](value#0)",
             ]
         );
     }
@@ -1465,9 +1790,9 @@ mod tests {
             [
                 "trait Describe<a>",
                 "  fn once: a -> String",
-                "    (value#0: a) => Describe.describe(value#0)",
+                "    (value#0: a) => Describe.describe[$0](value#0)",
                 "  fn twice: a -> String",
-                "    (value#1: a) => Describe.once(value#1) ++ Describe.once(value#1)",
+                "    (value#1: a) => Describe.once[$0](value#1) ++ Describe.once[$0](value#1)",
             ]
         );
     }
@@ -1484,7 +1809,7 @@ mod tests {
                 "impl Area for Point",
                 "  fn area: Point -> Int",
                 "    (point#0: Point) => point#0.x * point#0.y",
-                "let size: Int = Area.area(Point { x = 2, y = 3 })",
+                "let size: Int = Area.area[Area for Point](Point { x = 2, y = 3 })",
             ]
         );
     }
@@ -1562,6 +1887,7 @@ mod tests {
                 Item::Fn(function) => function.clauses.iter().map(|clause| clause.body.clone()).collect(),
                 Item::Let(definition) => vec![definition.value],
                 Item::Impl(ImplDef {
+                    id: _,
                     trait_id: _,
                     head: _,
                     methods,
@@ -1579,7 +1905,12 @@ mod tests {
             for mut body in bodies {
                 body.visit_mut(
                     &mut |expr| {
-                        if let ExprKind::Var { target, name } = &expr.kind {
+                        if let ExprKind::Var {
+                            target,
+                            name,
+                            evidence: _,
+                        } = &expr.kind
+                        {
                             let resolved = match target {
                                 Target::Local(_) => "a local".to_string(),
                                 Target::Def(def) => format!("definition {}", checker.registry.def(*def).name),

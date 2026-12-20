@@ -1,0 +1,25 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+type Names = [String];
+trait Label<a> { fn label(value: a): String; }
+impl Label for Names { fn label(_) => "names"; }
+println(label(["Ada", "Grace"]));
+
+--- stdout
+--- stderr
+ivy::types::impl_head_too_specific
+
+  × an impl of `Label` has to cover every `[a]`, not only `[String]`
+   ╭─[ivy/tests/run/impl_head_alias.ivy:3:16]
+ 2 │ trait Label<a> { fn label(value: a): String; }
+ 3 │ impl Label for Names { fn label(_) => "names"; }
+   ·                ──┬──
+   ·                  ╰── `Names` is an alias for `[String]`
+ 4 │ println(label(["Ada", "Grace"]));
+   ╰────
+  help: write `impl Label for [a]`. if its methods need a trait on `a`, add it
+        after that, as in `where Label<a>`
+
+--- exit 1

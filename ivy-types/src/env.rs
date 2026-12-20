@@ -127,25 +127,36 @@ impl TypeEnv {
     }
 
     pub fn apply(&self, subst: &Subst) -> TypeEnv {
+        let apply = |bindings: &HashMap<String, Binding>| {
+            let applied = bindings.iter().map(|(name, binding)| {
+                let scheme = subst.apply_scheme(&binding.scheme);
+                let target = binding.target.clone();
+                (name.clone(), Binding { target, scheme })
+            });
+            applied.collect()
+        };
+        let modules = self.modules.iter().map(|(name, exports)| {
+            let exports = ModuleExports {
+                values: apply(&exports.values),
+                types: exports.types.clone(),
+                constructors: exports.constructors.clone(),
+            };
+            (name.clone(), exports)
+        });
         TypeEnv {
-            bindings: self
-                .bindings
-                .iter()
-                .map(|(name, binding)| {
-                    let scheme = subst.apply_scheme(&binding.scheme);
-                    let target = binding.target.clone();
-                    (name.clone(), Binding { target, scheme })
-                })
-                .collect(),
+            bindings: apply(&self.bindings),
             types: self.types.clone(),
             constructors: self.constructors.clone(),
-            modules: self.modules.clone(),
+            modules: modules.collect(),
         }
     }
 
+    /// A module's exports count: a `let mut` it exports isn't generalised, and is reached as `Module.name`
     pub fn free_vars(&self) -> HashSet<TypeVar> {
+        let exported = self.modules.values().flat_map(|exports| exports.values.values());
         self.bindings
             .values()
+            .chain(exported)
             .flat_map(|binding| binding.scheme.free_vars())
             .collect()
     }

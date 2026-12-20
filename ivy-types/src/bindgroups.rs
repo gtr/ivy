@@ -199,7 +199,7 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
                 }
             }
             // TODO(gtr): nothing depends on an impl here. a let that calls a trait method can run before a let the
-            // method reads, until trait calls resolve to their impls
+            // method reads. the checked ir names the impl each call runs, and the run order should come from there
             Decl::Impl {
                 trait_name: _,
                 for_type: _,

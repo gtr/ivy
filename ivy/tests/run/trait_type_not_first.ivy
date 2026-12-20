@@ -1,3 +1,0 @@
-trait Pick<a> { fn pick(tag: Int, value: a): String; }
-impl Pick for Bool { fn pick(tag, value) => "flag"; }
-println(pick(1, True));

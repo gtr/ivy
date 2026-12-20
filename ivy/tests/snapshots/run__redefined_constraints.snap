@@ -1,0 +1,40 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+fn label(value) => "plain";
+fn user(value) => label(value);
+user(1);
+fn label(value) => show(value) ++ "!";
+user(1);
+fn user(value) => label(value);
+user(1);
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+"plain"
+"1!"
+--- stderr
+ivy::eval::outdated_use
+
+  × this was checked against an older `label`, whose trait constraints were
+  │ different
+   ╭─[<repl:2>:1:19]
+ 1 │ fn user(value) => label(value);
+   ·                   ──┬──
+   ·                     ╰── `label` was redefined after this
+   ╰────
+  help: re-enter `user` to check it against the new `label`
+
+  called from <repl:5>:1:1
+
+--- exit 0
