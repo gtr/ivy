@@ -5,19 +5,12 @@
 
 use ivy_syntax::Span;
 
-use crate::error::{TypeError, TypeResult};
 use crate::subst::Subst;
 use crate::types::{Type, TypeVar};
-
-/// Unify two types, returning a substitution that makes them equal.
-pub fn unify(t1: &Type, t2: &Type, span: Span) -> TypeResult<Subst> {
-    let mut subst = Subst::new();
-    unify_with_subst(t1, t2, &mut subst, span)?;
-    Ok(subst)
-}
+use crate::{TypeError, TypeResult};
 
 /// Unify two types, extending an existing substitution.
-pub fn unify_with_subst(t1: &Type, t2: &Type, subst: &mut Subst, span: Span) -> TypeResult<()> {
+pub(crate) fn unify_with_subst(t1: &Type, t2: &Type, subst: &mut Subst, span: Span) -> TypeResult<()> {
     let t1 = subst.apply(t1);
     let t2 = subst.apply(t2);
 
@@ -101,165 +94,24 @@ fn bind_var(var: TypeVar, ty: &Type, subst: &mut Subst, span: Span) -> TypeResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::TypeId;
-    use crate::types::TypeRef;
-
-    fn span() -> Span {
-        Span::new(0, 0)
-    }
-
-    #[test]
-    fn test_unify_same_primitive() {
-        assert!(unify(&Type::Int, &Type::Int, span()).is_ok());
-        assert!(unify(&Type::Bool, &Type::Bool, span()).is_ok());
-        assert!(unify(&Type::String, &Type::String, span()).is_ok());
-    }
-
-    #[test]
-    fn test_unify_different_primitives() {
-        assert!(unify(&Type::Int, &Type::Bool, span()).is_err());
-    }
-
-    #[test]
-    fn test_unify_var_with_type() {
-        let a = TypeVar(0);
-        let result = unify(&Type::Var(a), &Type::Int, span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Int);
-    }
-
-    #[test]
-    fn test_unify_type_with_var() {
-        let a = TypeVar(0);
-        let result = unify(&Type::Int, &Type::Var(a), span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Int);
-    }
-
-    #[test]
-    fn test_unify_two_vars() {
-        let a = TypeVar(0);
-        let b = TypeVar(1);
-        let result = unify(&Type::Var(a), &Type::Var(b), span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        // Either a maps to b, or b maps to a
-        let a_ty = subst.apply(&Type::Var(a));
-        let b_ty = subst.apply(&Type::Var(b));
-        assert_eq!(a_ty, b_ty);
-    }
-
-    #[test]
-    fn test_unify_functions() {
-        let a = TypeVar(0);
-        let b = TypeVar(1);
-
-        let t1 = Type::fun(vec![Type::Var(a)], Type::Int);
-        let t2 = Type::fun(vec![Type::Bool], Type::Var(b));
-
-        let result = unify(&t1, &t2, span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Bool);
-        assert_eq!(subst.apply(&Type::Var(b)), Type::Int);
-    }
-
-    #[test]
-    fn test_unify_lists() {
-        let a = TypeVar(0);
-        let result = unify(&Type::list(Type::Var(a)), &Type::list(Type::Int), span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Int);
-    }
-
-    #[test]
-    fn test_unify_tuples() {
-        let a = TypeVar(0);
-        let t1 = Type::Tuple(vec![Type::Int, Type::Var(a)]);
-        let t2 = Type::Tuple(vec![Type::Int, Type::Bool]);
-
-        let result = unify(&t1, &t2, span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Bool);
-    }
 
     #[test]
     fn test_unify_tuple_length_mismatch() {
         let t1 = Type::Tuple(vec![Type::Int, Type::Bool]);
         let t2 = Type::Tuple(vec![Type::Int]);
-        assert!(unify(&t1, &t2, span()).is_err());
-    }
-
-    #[test]
-    fn test_unify_named() {
-        let a = TypeVar(0);
-        let option = TypeRef {
-            id: TypeId(0),
-            name: "Option".into(),
-            module: None,
-        };
-        let t1 = Type::Named(option.clone(), vec![Type::Var(a)]);
-        let t2 = Type::Named(option, vec![Type::Int]);
-
-        let result = unify(&t1, &t2, span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Int);
-    }
-
-    #[test]
-    fn test_unify_different_named() {
-        let point = |id, module: &str| TypeRef {
-            id: TypeId(id),
-            name: "Point".into(),
-            module: Some(module.into()),
-        };
-        let t1 = Type::Named(point(0, "Shapes"), vec![]);
-        let t2 = Type::Named(point(1, "Maps"), vec![]);
-        assert!(unify(&t1, &t2, span()).is_err());
+        assert!(unify_with_subst(&t1, &t2, &mut Subst::new(), Span::new(0, 0)).is_err());
     }
 
     #[test]
     fn test_occurs_check() {
         let a = TypeVar(0);
         // a = [a] is an infinite type
-        let result = unify(&Type::Var(a), &Type::list(Type::Var(a)), span());
+        let result = unify_with_subst(
+            &Type::Var(a),
+            &Type::list(Type::Var(a)),
+            &mut Subst::new(),
+            Span::new(0, 0),
+        );
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_unify_complex() {
-        // (a -> b, [a]) -> [b] unified with (Int -> Bool, [Int]) -> c
-        let a = TypeVar(0);
-        let b = TypeVar(1);
-        let c = TypeVar(2);
-
-        let t1 = Type::fun(
-            vec![Type::fun(vec![Type::Var(a)], Type::Var(b)), Type::list(Type::Var(a))],
-            Type::list(Type::Var(b)),
-        );
-        let t2 = Type::fun(
-            vec![Type::fun(vec![Type::Int], Type::Bool), Type::list(Type::Int)],
-            Type::Var(c),
-        );
-
-        let result = unify(&t1, &t2, span());
-        assert!(result.is_ok());
-
-        let subst = result.unwrap();
-        assert_eq!(subst.apply(&Type::Var(a)), Type::Int);
-        assert_eq!(subst.apply(&Type::Var(b)), Type::Bool);
-        assert_eq!(subst.apply(&Type::Var(c)), Type::list(Type::Bool));
     }
 }

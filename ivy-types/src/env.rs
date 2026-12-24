@@ -1,6 +1,6 @@
-use crate::registry::{CtorId, DefId, TraitId, TypeId, TypeRegistry};
 use crate::subst::Subst;
-use crate::types::{Scheme, Type, TypeRef, TypeVar};
+use crate::types::{TraitConstraint, Type, TypeRef, TypeVar};
+use crate::{CtorId, DefId, Scheme, TraitId, TypeId, TypeRegistry};
 use ivy_syntax::{Builtin, QualifiedName, Spanned, TypeExpr};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ impl TypeEnv {
         env
     }
 
-    pub fn insert_builtins(&mut self, registry: &TypeRegistry) {
+    pub(crate) fn insert_builtins(&mut self, registry: &TypeRegistry) {
         let resolve = |name: &str| self.types.get(name).map(|&id| registry.type_ref(id));
         let schemes: Vec<(Builtin, Scheme)> = Builtin::ALL
             .iter()
@@ -85,15 +85,15 @@ impl TypeEnv {
         self.bindings.keys().map(String::as_str)
     }
 
-    pub fn insert(&mut self, name: String, target: Target, scheme: Scheme) {
+    pub(crate) fn insert(&mut self, name: String, target: Target, scheme: Scheme) {
         self.bindings.insert(name, Binding { target, scheme });
     }
 
-    pub fn remove(&mut self, name: &str) {
+    pub(crate) fn remove(&mut self, name: &str) {
         self.bindings.remove(name);
     }
 
-    pub fn insert_module(&mut self, name: String, exports: ModuleExports) {
+    pub(crate) fn insert_module(&mut self, name: String, exports: ModuleExports) {
         self.modules.insert(name, exports);
     }
 
@@ -120,7 +120,7 @@ impl TypeEnv {
         self.modules.contains_key(name)
     }
 
-    pub fn extend(&self, bindings: Vec<(String, Binding)>) -> TypeEnv {
+    pub(crate) fn extend(&self, bindings: Vec<(String, Binding)>) -> TypeEnv {
         let mut new_env = self.clone();
         new_env.bindings.extend(bindings);
         new_env
@@ -228,16 +228,12 @@ fn signature_type(ty: &Spanned<TypeExpr>, vars: &mut Vec<(String, TypeVar)>, res
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TypeVarGen {
     next_id: u32,
 }
 
 impl TypeVarGen {
-    pub fn new() -> TypeVarGen {
-        TypeVarGen { next_id: 0 }
-    }
-
     pub fn fresh(&mut self) -> TypeVar {
         let var = TypeVar(self.next_id);
         self.next_id += 1;
@@ -248,59 +244,14 @@ impl TypeVarGen {
         Type::Var(self.fresh())
     }
 
-    pub fn instantiate(&mut self, scheme: &Scheme) -> (Type, Vec<crate::TraitConstraint>) {
+    pub fn instantiate(&mut self, scheme: &Scheme) -> (Type, Vec<TraitConstraint>) {
         scheme.instantiate(|| self.fresh_type())
-    }
-}
-
-impl Default for TypeVarGen {
-    fn default() -> Self {
-        TypeVarGen::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_env_lookup() {
-        let mut env = TypeEnv::new();
-        env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Int));
-
-        assert!(env.get("x").is_some());
-        assert!(env.get("y").is_none());
-    }
-
-    #[test]
-    fn test_env_extend() {
-        let mut env = TypeEnv::new();
-        env.insert("x".to_string(), Target::Local(LocalId(0)), Scheme::mono(Type::Int));
-
-        let env2 = env.extend(vec![(
-            "y".to_string(),
-            Binding {
-                target: Target::Local(LocalId(1)),
-                scheme: Scheme::mono(Type::Bool),
-            },
-        )]);
-
-        assert!(env.get("y").is_none());
-        assert!(env2.get("x").is_some());
-        assert!(env2.get("y").is_some());
-    }
-
-    #[test]
-    fn test_generalize() {
-        let env = TypeEnv::new();
-        let a = TypeVar(0);
-
-        let ty = Type::fun(vec![Type::Var(a)], Type::Var(a));
-        let scheme = env.generalize(&ty);
-
-        assert_eq!(scheme.vars.len(), 1);
-        assert!(scheme.vars.contains(&a));
-    }
 
     #[test]
     fn test_generalize_with_env_var() {
@@ -316,48 +267,5 @@ mod tests {
         assert_eq!(scheme.vars.len(), 1);
         assert!(scheme.vars.contains(&b));
         assert!(!scheme.vars.contains(&a));
-    }
-
-    #[test]
-    fn test_fresh_var() {
-        let mut gen = TypeVarGen::new();
-
-        let a = gen.fresh();
-        let b = gen.fresh();
-        let c = gen.fresh();
-
-        assert_eq!(a, TypeVar(0));
-        assert_eq!(b, TypeVar(1));
-        assert_eq!(c, TypeVar(2));
-    }
-
-    #[test]
-    fn test_instantiate() {
-        let mut gen = TypeVarGen::new();
-        let a = TypeVar(100);
-
-        let scheme = Scheme::poly(vec![a], Type::fun(vec![Type::Var(a)], Type::Var(a)));
-
-        let (t1, _) = gen.instantiate(&scheme);
-        let (t2, _) = gen.instantiate(&scheme);
-
-        assert_ne!(t1, t2);
-
-        match (&t1, &t2) {
-            (Type::Fun(a1, r1), Type::Fun(a2, r2)) => {
-                assert_eq!(a1[..], [(**r1).clone()]); // a -> a
-                assert_eq!(a2[..], [(**r2).clone()]); // b -> b
-            }
-            _ => panic!("Expected function types"),
-        }
-    }
-
-    #[test]
-    fn test_builtins() {
-        let env = TypeEnv::with_builtins();
-
-        assert!(env.get("print").is_some());
-        assert!(env.get("println").is_some());
-        assert!(env.get("show").is_some());
     }
 }

@@ -1,20 +1,34 @@
-use crate::bindgroups::TypeDecl;
-use crate::env::{Target, TypeEnv};
-use crate::error::{TypeError, TypeResult};
-use crate::infer::{Definition, TypeChecker};
-use crate::registry::{TypeId, VariantInfo};
-use crate::types::{Scheme, Type, TypeVar};
+use crate::bindgroups::{order_type_decls, TypeDecl};
+use crate::checker::{Definition, Scope};
+use crate::registry::VariantInfo;
+use crate::types::{Type, TypeVar};
+use crate::{Scheme, Target, TypeChecker, TypeEnv, TypeError, TypeId, TypeResult};
 use ivy_syntax::decl::{Decl, TypeBody, Variant};
 use ivy_syntax::{Ident, Span, Spanned};
 use std::collections::HashMap;
 
+pub(crate) fn check_types(checker: &mut TypeChecker, env: &mut TypeEnv, decls: &[Spanned<Decl>]) -> TypeResult<()> {
+    let type_decls = order_type_decls(decls).map_err(|cycle| TypeError::CyclicAlias {
+        name: cycle[0].name.clone(),
+        cycle: cycle.iter().chain(cycle.first()).map(|n| n.name.clone()).collect(),
+        span: cycle[0].span,
+    })?;
+    let type_ids = declare_types(checker, &type_decls, env)?;
+    if Some(checker.scope.module) == checker.modules.prelude_module {
+        env.insert_builtins(&checker.registry);
+    }
+    for (&(name, params, body), id) in type_decls.iter().zip(type_ids) {
+        if let TypeBody::Sum(variants) = body {
+            check_constructor_names(&mut checker.scope, decls, name, variants, env)?;
+        }
+        define_type(checker, id, params, body, env)?;
+    }
+    Ok(())
+}
+
 /// Give each type this module declares an ID before any body is checked so that bodies can refer to types declared
 /// after them; re-declaring a type of this module (in the REPL) edits it and keeps its ID
-pub(crate) fn declare_types(
-    checker: &mut TypeChecker,
-    type_decls: &[TypeDecl],
-    env: &mut TypeEnv,
-) -> TypeResult<Vec<TypeId>> {
+fn declare_types(checker: &mut TypeChecker, type_decls: &[TypeDecl], env: &mut TypeEnv) -> TypeResult<Vec<TypeId>> {
     let mut declared: HashMap<&str, Span> = HashMap::new();
     let mut ids = Vec::with_capacity(type_decls.len());
     for &(name, params, _) in type_decls {
@@ -26,29 +40,30 @@ pub(crate) fn declare_types(
             });
         }
         let id = match env.types.get(&name.name).copied() {
-            Some(id) if checker.registry.type_def(id).module == checker.module => {
+            Some(id) if checker.registry.type_def(id).module == checker.scope.module => {
                 checker.registry.redeclare_type(id, params.len());
                 id
             }
-            _ => checker.registry.declare_type(&name.name, checker.module, params.len()),
+            _ => checker
+                .registry
+                .declare_type(&name.name, checker.scope.module, params.len()),
         };
         env.types.insert(name.name.clone(), id);
-        checker
-            .warnings
-            .extend(checker.type_names.define(name, Definition::Type));
+        let scope = &mut checker.scope;
+        scope.warnings.extend(scope.type_names.define(name, Definition::Type));
         ids.push(id);
     }
     Ok(ids)
 }
 
-pub(crate) fn check_constructor_names(
-    checker: &mut TypeChecker,
+fn check_constructor_names(
+    scope: &mut Scope,
     decls: &[Spanned<Decl>],
     type_name: &Ident,
     variants: &[Variant],
     env: &TypeEnv,
 ) -> TypeResult<()> {
-    checker
+    scope
         .names
         .defined
         .retain(|_, definition| !matches!(definition, Definition::Constructor(owner) if *owner == type_name.name));
@@ -60,7 +75,7 @@ pub(crate) fn check_constructor_names(
                 span: ctor.span,
             });
         }
-        let earlier = match checker.names.defined.get(&ctor.name) {
+        let earlier = match scope.names.defined.get(&ctor.name) {
             _ if variants[..i].iter().any(|v| v.name.name == ctor.name) => Some(type_name.name.clone()),
             Some(Definition::Constructor(owner)) if *owner != type_name.name => Some(owner.clone()),
             _ => None,
@@ -85,12 +100,12 @@ pub(crate) fn check_constructor_names(
             });
         }
         let definition = Definition::Constructor(type_name.name.clone());
-        checker.warnings.extend(checker.names.define(ctor, definition));
+        scope.warnings.extend(scope.names.define(ctor, definition));
     }
     Ok(())
 }
 
-pub(crate) fn define_type(
+fn define_type(
     checker: &mut TypeChecker,
     id: TypeId,
     params: &[Ident],

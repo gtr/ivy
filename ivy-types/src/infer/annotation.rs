@@ -1,9 +1,10 @@
-use super::{substitute_type, TypeChecker};
-use crate::env::{ModuleExports, TypeEnv};
-use crate::error::{Takes, TypeError, TypeResult};
-use crate::registry::{TypeId, TypeKind};
+use super::substitute_type;
+use crate::env::ModuleExports;
+use crate::error::Takes;
+use crate::registry::TypeKind;
 use crate::suggest::did_you_mean;
 use crate::types::Type;
+use crate::{TypeChecker, TypeEnv, TypeError, TypeId, TypeResult};
 use ivy_syntax::{types::TypeExpr, Ident, QualifiedName};
 use std::collections::HashMap;
 
@@ -12,12 +13,12 @@ impl TypeChecker {
     fn named_type(&mut self, id: TypeId, args: Vec<Type>, name: &QualifiedName) -> TypeResult<Type> {
         let def = self.registry.type_def(id);
         let args = if args.is_empty() {
-            (0..def.params).map(|_| self.gen.fresh_type()).collect()
+            (0..def.params).map(|_| self.solver.gen.fresh_type()).collect()
         } else if args.len() == def.params {
             args
         } else {
             return Err(TypeError::arity_mismatch(
-                Takes::TypeArguments,
+                Takes::Type,
                 &name.to_string(),
                 def.params,
                 args.len(),
@@ -71,11 +72,7 @@ impl TypeChecker {
         TypeError::undefined_type(&ident.name, ident.span, suggestion)
     }
 
-    pub fn type_expr_to_type(&mut self, ty_expr: &TypeExpr, env: &TypeEnv) -> TypeResult<Type> {
-        self.type_expr_to_type_scoped(ty_expr, env, None)
-    }
-
-    pub fn type_expr_to_type_scoped(
+    pub(crate) fn type_expr_to_type_scoped(
         &mut self,
         ty_expr: &TypeExpr,
         env: &TypeEnv,
@@ -94,7 +91,7 @@ impl TypeChecker {
                 } else if let Some(id) = env.types.get(name).copied() {
                     self.named_type(id, vec![], qualified)?
                 } else if let (Some(sc), true) = (scope, Self::looks_like_type_var(name)) {
-                    let fresh = self.gen.fresh_type();
+                    let fresh = self.fresh_type();
                     sc.insert(name.clone(), fresh.clone());
                     fresh
                 } else {
@@ -134,12 +131,12 @@ impl TypeChecker {
                     if let Some(ty) = sc.get(&ident.name) {
                         ty.clone()
                     } else {
-                        let fresh = self.gen.fresh_type();
+                        let fresh = self.fresh_type();
                         sc.insert(ident.name.clone(), fresh.clone());
                         fresh
                     }
                 } else {
-                    self.gen.fresh_type()
+                    self.fresh_type()
                 }
             }
         })

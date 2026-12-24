@@ -1,15 +1,18 @@
-use super::{Expected, TypeChecker};
-use crate::env::{Target, TypeEnv};
-use crate::error::{ArityNote, Takes, TypeError, TypeResult};
-use crate::ir;
+use super::Expected;
+use crate::error::Takes;
 use crate::types::Type;
 use crate::unify::unify_with_subst;
+use crate::{ir, ArityNote, Target, TypeChecker, TypeEnv, TypeError, TypeResult};
 use ivy_syntax::expr::{Arg, Expr};
 use ivy_syntax::{hints, Span, Spanned};
 use std::iter;
 use std::mem;
 use std::rc::Rc;
-use std::sync::Arc;
+
+enum Given<'e> {
+    Expr(&'e Spanned<Expr>),
+    Hole(Span),
+}
 
 impl TypeChecker {
     pub(super) fn infer_call(
@@ -20,11 +23,6 @@ impl TypeChecker {
         env: &TypeEnv,
         span: Span,
     ) -> TypeResult<(ir::ExprKind, Type)> {
-        enum Given<'e> {
-            Expr(&'e Spanned<Expr>),
-            Hole(Span),
-        }
-
         if matches!(&callee.node, Expr::Try { inner } if matches!(inner.node, Expr::Var(_) | Expr::Field { .. })) {
             return Err(TypeError::ResultChainingUnsupported {
                 span: callee.span,
@@ -46,93 +44,112 @@ impl TypeChecker {
                 (Arg::Hole(span), None) => Given::Hole(*span),
             })
             .collect();
-        let piped_position = hole.map_or(args.len(), |(position, _)| position);
         if let (Some(input), None) = (piped, hole) {
             given.push(Given::Expr(input));
         }
+        let position = hole.map_or(args.len(), |(position, _)| position);
 
-        let mut callee_ir = self.infer(callee, env)?;
-        let mut hole_parameter = None;
-        let mut hole_expr = |checker: &mut TypeChecker, ty: Type, hole_span: Span| {
-            let (parameter, argument) = checker.fresh_parameter("hole", ty, hole_span);
-            hole_parameter = Some(parameter);
-            argument
-        };
-        let mut arg_irs = Vec::with_capacity(given.len());
-        let current = match self.subst.apply(&callee_ir.ty) {
-            Type::Fun(parameters, result) => {
-                if parameters.len() != given.len() {
-                    let note = match (piped, hole) {
-                        (Some(input), Some(_)) => Some(ArityNote::PipedIntoHole(input.span)),
-                        (Some(input), None) => Some(ArityNote::PipedLast(input.span)),
-                        (None, None) if given.len() + 1 == parameters.len() => {
-                            let close = Span::new(span.end.saturating_sub(1), span.end);
-                            Some(match given.len() {
-                                0 => ArityNote::MissingOnlyArgument(close),
-                                _ => ArityNote::MissingLastArgument(close),
-                            })
-                        }
-                        (None, Some(_) | None) => None,
-                    };
-                    return Err(TypeError::ArityMismatch {
-                        takes: Takes::CallArguments,
-                        name: callee_name(callee),
-                        expected: parameters.len(),
-                        found: given.len(),
-                        span: Span::new(callee.span.start, span.end),
-                        note,
-                    });
-                }
-                for (given_arg, parameter) in given.iter().zip(parameters) {
-                    arg_irs.push(match given_arg {
-                        Given::Expr(arg) => {
-                            let expected = Expected {
-                                ty: &parameter,
-                                because: Some(callee.span),
-                            };
-                            self.check(arg, expected, env)?
-                        }
-                        Given::Hole(hole_span) => hole_expr(self, parameter, *hole_span),
-                    });
-                }
-                *result
+        let callee_ir = self.infer(callee, env)?;
+        let callee_ty = self.finalize(&callee_ir.ty);
+        if let Type::Fun(parameters, _) = &callee_ty {
+            if parameters.len() != given.len() {
+                let note = match (piped, hole) {
+                    (Some(input), Some(_)) => Some(ArityNote::PipedIntoHole(input.span)),
+                    (Some(input), None) => Some(ArityNote::PipedLast(input.span)),
+                    (None, None) if given.len() + 1 == parameters.len() => {
+                        let close = Span::new(span.end.saturating_sub(1), span.end);
+                        Some(match given.len() {
+                            0 => ArityNote::MissingOnlyArgument(close),
+                            _ => ArityNote::MissingLastArgument(close),
+                        })
+                    }
+                    (None, Some(_) | None) => None,
+                };
+                return Err(TypeError::ArityMismatch {
+                    takes: Takes::Call,
+                    name: callee_name(callee),
+                    expected: parameters.len(),
+                    found: given.len(),
+                    span: Span::new(callee.span.start, span.end),
+                    note,
+                });
             }
-            unknown @ Type::Var(_) => {
-                for given_arg in &given {
-                    arg_irs.push(match given_arg {
-                        Given::Expr(arg) => self.infer(arg, env)?,
-                        Given::Hole(hole_span) => {
-                            let ty = self.gen.fresh_type();
-                            hole_expr(self, ty, *hole_span)
-                        }
-                    });
+        }
+        let (mut args, hole_parameter, ty) = self.check_arguments(callee_ty, callee.span, &given, env, span)?;
+
+        let kind = match (piped, hole_parameter) {
+            (Some(_), _) => ir::ExprKind::Pipe {
+                input: Box::new(args.remove(position)),
+                callee: Box::new(callee_ir),
+                args,
+                position,
+            },
+            (None, Some(parameter)) => return Ok(self.hole_lambda(callee_ir, args, position, parameter, ty, span)),
+            (None, None) => ir::ExprKind::Call {
+                callee: Box::new(callee_ir),
+                args,
+            },
+        };
+        Ok((kind, ty))
+    }
+
+    /// The typing rule of a call: a callee of type `(p1, .., pn) -> r` takes n arguments, each checked against its
+    /// parameter, and the call has type `r`. A callee whose type isn't known yet gets such a type from its arguments
+    ///
+    /// `infer_call` has checked the number of arguments
+    fn check_arguments(
+        &mut self,
+        callee_ty: Type,
+        callee_span: Span,
+        given: &[Given],
+        env: &TypeEnv,
+        span: Span,
+    ) -> TypeResult<(Vec<ir::Expr>, Option<ir::Pattern>, Type)> {
+        let parameters = match &callee_ty {
+            Type::Fun(parameters, _) => Some(parameters),
+            Type::Var(_) => None,
+            other => return Err(TypeError::not_callable(other, callee_span)),
+        };
+        let mut args = Vec::with_capacity(given.len());
+        let mut hole_parameter = None;
+        for (i, given) in given.iter().enumerate() {
+            let parameter = parameters.map(|parameters| &parameters[i]);
+            args.push(match given {
+                Given::Expr(arg) => {
+                    let because = Some(callee_span);
+                    self.check_if_known(arg, parameter.map(|ty| Expected { ty, because }), env)?
                 }
-                let result = self.gen.fresh_type();
-                let called = Type::fun(arg_irs.iter().map(|arg| arg.ty.clone()).collect(), result.clone());
-                unify_with_subst(&unknown, &called, &mut self.subst, span)?;
+                Given::Hole(hole_span) => {
+                    let ty = parameter.cloned().unwrap_or_else(|| self.fresh_type());
+                    let (parameter, argument) = self.fresh_parameter("hole", ty, *hole_span);
+                    hole_parameter = Some(parameter);
+                    argument
+                }
+            });
+        }
+        let result = match callee_ty {
+            Type::Fun(_, result) => *result,
+            unknown => {
+                let result = self.fresh_type();
+                let called = Type::fun(args.iter().map(|arg| arg.ty.clone()).collect(), result.clone());
+                unify_with_subst(&unknown, &called, &mut self.solver.subst, span)?;
                 result
             }
-            other => return Err(TypeError::not_callable(&other, callee.span)),
         };
+        Ok((args, hole_parameter, result))
+    }
 
-        if piped.is_some() {
-            let input = Box::new(arg_irs.remove(piped_position));
-            let kind = ir::ExprKind::Pipe {
-                input,
-                callee: Box::new(callee_ir),
-                args: arg_irs,
-                position: piped_position,
-            };
-            return Ok((kind, current));
-        }
-        let (Some(hole_parameter), Some((hole_position, _))) = (hole_parameter, hole) else {
-            let kind = ir::ExprKind::Call {
-                callee: Box::new(callee_ir),
-                args: arg_irs,
-            };
-            return Ok((kind, current));
-        };
-
+    /// `f(a(), _)` is `do { let argument = a(); fn (hole) => f(argument, hole) }`: the callee and the other arguments
+    /// run once, where the call is written
+    fn hole_lambda(
+        &mut self,
+        mut callee: ir::Expr,
+        mut args: Vec<ir::Expr>,
+        hole_position: usize,
+        parameter: ir::Pattern,
+        result: Type,
+        span: Span,
+    ) -> (ir::ExprKind, Type) {
         #[derive(Clone, Copy, PartialEq)]
         enum Bind {
             Never,
@@ -140,11 +157,9 @@ impl TypeChecker {
             Always,
         }
 
-        // Bound before the lambda: the callee and the other arguments run once, where the call is written
-        let named: Vec<_> = iter::once((&mut callee_ir, "callee"))
+        let named: Vec<_> = iter::once((&mut callee, "callee"))
             .chain(
-                arg_irs
-                    .iter_mut()
+                args.iter_mut()
                     .enumerate()
                     .filter(|(position, _)| *position != hole_position)
                     .map(|(_, arg)| (arg, "argument")),
@@ -160,7 +175,7 @@ impl TypeChecker {
                     name: _,
                     evidence: _,
                 } => match target {
-                    Target::Def(def) if self.mutable_defs.contains(def) => Bind::Always,
+                    Target::Def(def) if self.registry.mutable_defs.contains(def) => Bind::Always,
                     Target::Def(_) | Target::Ctor(_) | Target::Method(_, _) | Target::Builtin(_) => Bind::Never,
                     Target::Local(_) => Bind::BeforeALaterOne,
                 },
@@ -178,50 +193,35 @@ impl TypeChecker {
             if stays {
                 continue;
             }
-            let local = self.fresh_local();
-            let name: Arc<str> = name.into();
-            let bound = ir::Expr {
-                kind: ir::ExprKind::Var {
-                    target: Target::Local(local),
-                    name: name.clone(),
-                    evidence: vec![],
-                },
-                ty: expr.ty.clone(),
-                span: expr.span,
-            };
-            let pattern = ir::Pattern {
-                kind: ir::PatternKind::Bind { local, name },
-                ty: expr.ty.clone(),
-                span: expr.span,
-            };
+            let (pattern, variable) = self.fresh_parameter(name, expr.ty.clone(), expr.span);
             stmts.push(ir::Stmt::Let {
                 pattern,
                 mutability: ir::Mutability::Immutable,
-                value: mem::replace(expr, bound),
+                value: mem::replace(expr, variable),
             });
         }
-        let ty = Type::fun(vec![hole_parameter.ty.clone()], current.clone());
+        let ty = Type::fun(vec![parameter.ty.clone()], result.clone());
         let body = ir::Expr {
             kind: ir::ExprKind::Call {
-                callee: Box::new(callee_ir),
-                args: arg_irs,
+                callee: Box::new(callee),
+                args,
             },
-            ty: current,
+            ty: result,
             span,
         };
         let lambda = ir::ExprKind::Lambda(Rc::new(ir::Lambda {
-            params: vec![hole_parameter],
+            params: vec![parameter],
             body,
         }));
         if stmts.is_empty() {
-            return Ok((lambda, ty));
+            return (lambda, ty);
         }
         stmts.push(ir::Stmt::Expr(ir::Expr {
             kind: lambda,
             ty: ty.clone(),
             span,
         }));
-        Ok((ir::ExprKind::Do(stmts), ty))
+        (ir::ExprKind::Do(stmts), ty)
     }
 }
 

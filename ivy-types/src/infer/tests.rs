@@ -1,4 +1,6 @@
 use super::*;
+use crate::check::{check_program_with_env, type_check_module};
+use crate::decls::{check_impl_heads, check_impl_methods};
 use crate::error::{ArityNote, CycleFix, Duplicate, HeadProblem, LetFix, Takes};
 use ivy_syntax::decl::Decl;
 use ivy_syntax::hints;
@@ -98,7 +100,7 @@ fn check_module(code: &str) -> TypeResult<()> {
     let program = ivy_parse::parse(code).expect("parse failed");
     let mut checker = TypeChecker::new();
     let mut loader = ivy_parse::ModuleLoader::new(vec![]);
-    crate::type_check_module(&program, &mut checker, &mut loader, "M").map(|_| ())
+    type_check_module(&program, &mut checker, &mut loader, "M").map(|_| ())
 }
 
 #[test]
@@ -357,7 +359,9 @@ fn test_function_types_print_as_they_are_written() {
     let env = TypeEnv::with_builtins();
     let printed_type = |source: &str| {
         let parsed = ivy_parse::parse_type(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-        let ty = TypeChecker::new().type_expr_to_type(&parsed.node, &env).unwrap();
+        let ty = TypeChecker::new()
+            .type_expr_to_type_scoped(&parsed.node, &env, None)
+            .unwrap();
         ty.normalize().to_string()
     };
     for (source, expected) in cases {
@@ -490,7 +494,7 @@ fn test_a_clause_is_checked_against_what_its_function_is_expected_to_be() {
                 fn isOdd(number) => if number == 0 then 0 else isEven(number - 1);";
     let error = check_program(code).expect_err("`isOdd` takes one argument");
     assert!(
-        matches!(&error, TypeError::ArityMismatch { takes: Takes::CallArguments, expected: 1, found: 2, span, .. }
+        matches!(&error, TypeError::ArityMismatch { takes: Takes::Call, expected: 1, found: 2, span, .. }
             if *span == at(code, "isOdd(number - 1, 0)")),
         "{error:?}"
     );
@@ -1487,6 +1491,7 @@ fn a_module_is_kept_once_after_the_modules_it_imports() {
     assert!(matches!(results[..], [Err(_), Ok(())]), "{results:?}");
     let kept: Vec<_> = checker
         .modules
+        .checked
         .iter()
         .map(|module| checker.registry.module_name(module.id).map(ToString::to_string))
         .collect();
@@ -1753,6 +1758,26 @@ fn a_rejected_impl_can_be_entered_again() {
 }
 
 #[test]
+fn a_redeclared_trait_keeps_its_impls() {
+    let inputs = [
+        "trait Describe<a> { fn describe(value: a): String; }",
+        "impl Describe for Int { fn describe(number) => show(number); }\n\
+         fn describeBoth(first, second) => describe(first) ++ describe(second);",
+        "trait Describe<a> { fn describe(value: a): String; fn title(value: a): String => describe(value); }",
+        "let described: String = title(1) ++ describeBoth(2, 3);",
+        "describe(True);",
+    ];
+    let (_, results) = check_inputs_with_modules("redeclared-trait", &[], &inputs);
+    assert!(
+        matches!(
+            results[..],
+            [Ok(()), Ok(()), Ok(()), Ok(()), Err(TypeError::NoImplFound { .. })]
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_default_may_use_another_trait_at_a_known_type() {
     let code = "trait Describe<a> { fn describe(value: a): String => show(5); }";
     assert!(check_with_prelude(code).is_ok());
@@ -1873,6 +1898,7 @@ fn test_shadowing_warns_once_per_session() {
         let program = ivy_parse::parse(code).expect("parse failed");
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
         let warnings: Vec<(&str, String)> = checker
+            .scope
             .warnings
             .iter()
             .map(|warning| {
@@ -1900,7 +1926,7 @@ fn test_rejected_input_leaves_session_names() {
     for (code, warnings) in inputs {
         let program = ivy_parse::parse(code).expect("parse failed");
         let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
-        assert_eq!(result.map(|_| checker.warnings.len()).ok(), warnings, "{code}");
+        assert_eq!(result.map(|_| checker.scope.warnings.len()).ok(), warnings, "{code}");
     }
 }
 
@@ -2009,7 +2035,7 @@ fn test_duplicate_constructors() {
         crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader).unwrap();
     }
     let helpers = ivy_parse::parse("module Helpers;\npub type Color = | Red | Blue;").expect("parse failed");
-    crate::type_check_module(&helpers, &mut checker, &mut loader, "Helpers").unwrap();
+    type_check_module(&helpers, &mut checker, &mut loader, "Helpers").unwrap();
     let suit = ivy_parse::parse("type Suit = | Red | Black;").expect("parse failed");
     let across_inputs = crate::check_program_with_env(&suit, &mut checker, &mut env, &mut loader);
     assert_eq!(
@@ -2068,7 +2094,7 @@ fn test_modules_see_prelude() {
     let module = ivy_parse::parse("module Sums;\npub fn total(xs: [Int]): Int => foldl(fn (a, b) => a + b, 0, xs);")
         .expect("parse failed");
     let (mut checker, _, mut loader) = with_prelude();
-    assert!(crate::type_check_module(&module, &mut checker, &mut loader, "Sums").is_ok());
+    assert!(type_check_module(&module, &mut checker, &mut loader, "Sums").is_ok());
 }
 
 #[test]
@@ -2088,10 +2114,10 @@ fn test_modules_own_their_types() {
     ];
     for (name, code) in modules {
         let program = ivy_parse::parse(code).expect("parse failed");
-        let exports = crate::type_check_module(&program, &mut checker, &mut loader, name).unwrap();
-        checker.checked_modules.insert(name.to_string(), exports);
+        let exports = type_check_module(&program, &mut checker, &mut loader, name).unwrap();
+        checker.modules.exports.insert(name.to_string(), exports);
     }
-    let size = |module: &str| checker.checked_modules[module].values["size"].target.clone();
+    let size = |module: &str| checker.modules.exports[module].values["size"].target.clone();
     assert_ne!(size("A"), size("B"));
     let inputs = [
         ("import A;\nlet column: Int = A.horizontal(A.origin());", Ok(())),
@@ -2110,6 +2136,7 @@ fn test_modules_own_their_types() {
         assert_eq!(result.map(drop).map_err(|error| error.to_string()), expected, "{code}");
     }
     let shadowed: Vec<(&str, String)> = checker
+        .scope
         .warnings
         .iter()
         .map(|warning| {
@@ -2231,8 +2258,8 @@ fn test_qualified_names() {
     for (code, expected) in cases {
         let (mut checker, mut env, mut loader) = with_prelude();
         let module = ivy_parse::parse(geo).expect("parse failed");
-        let exports = crate::type_check_module(&module, &mut checker, &mut loader, "Geo").unwrap();
-        checker.checked_modules.insert("Geo".to_string(), exports);
+        let exports = type_check_module(&module, &mut checker, &mut loader, "Geo").unwrap();
+        checker.modules.exports.insert("Geo".to_string(), exports);
         let program = ivy_parse::parse(code).expect("parse failed");
         let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader)
             .map(drop)
@@ -2252,7 +2279,7 @@ fn test_constructor_stays_in_its_module() {
         "module Options;\npub fn orZero(option: Option<Int>): Int => match option with | None => 0 | Some(number) => number end;",
     )
     .expect("parse failed");
-    assert!(crate::type_check_module(&module, &mut checker, &mut loader, "Options").is_ok());
+    assert!(type_check_module(&module, &mut checker, &mut loader, "Options").is_ok());
 }
 
 #[test]
@@ -2420,4 +2447,58 @@ fn test_redeclared_type_forgets_its_constructors() {
         let result = crate::check_program_with_env(&program, &mut checker, &mut env, &mut loader);
         assert_eq!(result.is_ok(), checks, "{code}: {result:?}");
     }
+}
+
+#[test]
+fn a_rejected_method_leaves_the_solver_as_it_was() {
+    let parse = |code: &str| ivy_parse::parse(code).expect("parse failed");
+    let mut env = TypeEnv::with_builtins();
+    let mut checker = TypeChecker::new();
+    let mut loader = ivy_parse::ModuleLoader::new(vec![]);
+    let measured = parse("trait Measured<a> { fn size(value: a): Int; }");
+    check_program_with_env(&measured, &mut checker, &mut env, &mut loader).unwrap();
+
+    let outer = parse("let next = fn (point) => point.x + 1;");
+    let Decl::Let { value, .. } = &outer.declarations[0].node else {
+        panic!("expected a let");
+    };
+    checker.infer(value, &env).unwrap();
+    let held = checker.fresh_type();
+    env.insert(
+        "held".to_string(),
+        Target::Local(LocalId(0)),
+        Scheme::mono(held.clone()),
+    );
+    let waiting = |checker: &TypeChecker| {
+        let constraints: Vec<_> = checker.solver.constraints.iter().map(|wanted| wanted.id).collect();
+        let fields: Vec<_> = checker
+            .solver
+            .field_obligations
+            .iter()
+            .map(|field| field.span)
+            .collect();
+        (constraints, fields)
+    };
+    let before = waiting(&checker);
+    assert_eq!((before.0.len(), before.1.len()), (1, 1));
+
+    // By the time the body turns out not to be an `Int`, it has fixed `held`, wanted a `Num` and met a field
+    let rejected = parse(
+        "impl Measured for Int { fn size(value) => do { \
+         let sum = held + 1; let first = fn (pair) => pair.first; \"many\" }; }",
+    );
+    let heads = check_impl_heads(&mut checker, &env, &rejected.declarations).unwrap();
+    let Decl::Impl {
+        trait_name,
+        for_type,
+        methods,
+        ..
+    } = &rejected.declarations[0].node
+    else {
+        panic!("expected an impl");
+    };
+    let error = check_impl_methods(&mut checker, &env, &heads[&0], trait_name, for_type.span, methods).unwrap_err();
+    assert!(matches!(error, TypeError::Mismatch { .. }), "{error:?}");
+    assert_eq!(checker.finalize(&held), held);
+    assert_eq!(waiting(&checker), before);
 }

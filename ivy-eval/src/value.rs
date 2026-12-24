@@ -7,8 +7,7 @@ use crate::dictionary::{Dictionaries, Dictionary, TupleMethod};
 use crate::error::Origin;
 use crate::frame::Slot;
 use ivy_types::ir::{Clause, Lambda};
-use ivy_types::registry::TypeId;
-use ivy_types::CtorId;
+use ivy_types::{CtorId, TypeId};
 use ivy_utils::Builtin;
 
 /// Runtime values in Ivy.

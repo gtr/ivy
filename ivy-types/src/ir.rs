@@ -1,8 +1,7 @@
-use crate::env::{LocalId, Target};
-use crate::infer::TypeChecker;
-use crate::registry::{CtorId, DefId, ImplId, ImplInfo, ModuleId, TraitId, TypeId, TypeRegistry};
+use crate::registry::ImplInfo;
 use crate::subst::Subst;
-use crate::types::{Scheme, Type, TypeRef, TypeVar};
+use crate::types::{Type, TypeRef, TypeVar};
+use crate::{CtorId, DefId, ImplId, LocalId, ModuleId, Scheme, Target, TraitId, TypeChecker, TypeId, TypeRegistry};
 use ivy_utils::{BinOp, Literal, Span, UnaryOp};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -597,8 +596,8 @@ impl<'r> Printer<'r> {
     pub fn new(checker: &'r TypeChecker) -> Self {
         Printer {
             registry: &checker.registry,
-            own: checker.module,
-            prelude: checker.prelude_module,
+            own: checker.scope.module,
+            prelude: checker.modules.prelude_module,
             out: String::new(),
             numbering: Numbering::default(),
         }
@@ -1064,7 +1063,6 @@ impl<'r> Printer<'r> {
                 Evidence::Impl { id, args } => {
                     let ImplInfo {
                         trait_id,
-                        module: _,
                         head,
                         where_constraints: _,
                         span: _,
@@ -1108,7 +1106,7 @@ impl<'r> Printer<'r> {
             if i > 0 {
                 self.out.push_str(", ");
             }
-            _ = write!(self.out, "{}<", constraint.trait_name);
+            _ = write!(self.out, "{}<", constraint.trait_ref);
             for (i, arg) in constraint.type_args.iter().enumerate() {
                 if i > 0 {
                     self.out.push_str(", ");
@@ -1169,7 +1167,8 @@ impl<'r> Printer<'r> {
 #[cfg(test)]
 mod tests {
     use super::{ExprKind, ImplDef, Item, Module, Printer, TraitDef};
-    use crate::{check_prelude, check_program_with_env, type_check_module, Target, TypeChecker, TypeEnv};
+    use crate::check::type_check_module;
+    use crate::{check_prelude, check_program_with_env, Target, TypeChecker, TypeEnv};
 
     fn checked(prelude: &str, modules: &[(&str, &str)], source: &str) -> (TypeChecker, Module) {
         let mut checker = TypeChecker::new();
@@ -1183,7 +1182,7 @@ mod tests {
             let module = ivy_parse::parse(module_source).expect("module parse failed");
             let exports =
                 type_check_module(&module, &mut checker, &mut loader, name).expect("module type check failed");
-            checker.checked_modules.insert(name.to_string(), exports);
+            checker.modules.exports.insert(name.to_string(), exports);
         }
         let program = ivy_parse::parse(source).expect("parse failed");
         let module = check_program_with_env(&program, &mut checker, &mut env, &mut loader).expect("type check failed");
@@ -1318,7 +1317,7 @@ mod tests {
                         fn double(number: Int) => number * 2;";
         let (checker, _) = checked(prelude, &[("Geometry", geometry)], "import Geometry;");
         let mut printer = Printer::new(&checker);
-        for module in &checker.modules {
+        for module in &checker.modules.checked {
             printer.module(module);
         }
         similar_asserts::assert_eq!(

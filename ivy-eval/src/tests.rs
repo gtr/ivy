@@ -63,8 +63,7 @@ mod frame_tests {
 #[cfg(test)]
 mod value_tests {
     use crate::value::{vec_to_list, CtorInfo, ListValue, Value};
-    use ivy_types::registry::TypeId;
-    use ivy_types::CtorId;
+    use ivy_types::{CtorId, TypeId};
     use std::rc::Rc;
 
     #[test]
@@ -178,7 +177,7 @@ mod interpreter_tests {
                 .map_err(|_| Failure::Check)?;
             self.inputs += 1;
             self.interpreter
-                .run(&self.checker, &module, self.inputs - 1)
+                .run(self.checker.checked(), &module, self.inputs - 1)
                 .map_err(Failure::Run)
         }
     }
@@ -1353,7 +1352,7 @@ mod interpreter_tests {
             panic!("{result:?}");
         };
         assert_eq!(
-            repl.checker.registry.module_name(*module).map(|name| &**name),
+            repl.checker.checked().registry.module_name(*module).map(|name| &**name),
             Some("Faulty")
         );
         assert!(matches!(**inner, EvalError::DivisionByZero { .. }), "{inner:?}");
@@ -1429,7 +1428,12 @@ mod interpreter_tests {
                         panic!("{inputs:?}: called from {caller:?}");
                     };
                     let origin = match *origin {
-                        Origin::Module(module) => repl.checker.registry.module_name(module).map(ToString::to_string),
+                        Origin::Module(module) => repl
+                            .checker
+                            .checked()
+                            .registry
+                            .module_name(module)
+                            .map(ToString::to_string),
                         Origin::Input(input) => Some(format!("input {input}")),
                     };
                     Some((

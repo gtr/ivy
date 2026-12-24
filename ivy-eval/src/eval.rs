@@ -14,8 +14,7 @@ use crate::value::{vec_to_list, Closure, CtorInfo, Function, RecordShape, Value}
 use ivy_types::ir::{
     Arm, Clause, Evidence, Expr, ExprKind, Item, Lambda, LetBinder, LetDef, Module, Mutability, PatternDef, Stmt,
 };
-use ivy_types::registry::TypeId;
-use ivy_types::{CtorId, DefId, ModuleId, Passes, Target, TraitId, TypeChecker, TypeRegistry};
+use ivy_types::{Checked, CtorId, DefId, ModuleId, Passes, Target, TraitId, TypeId, TypeRegistry};
 use ivy_utils::{Builtin, Span};
 
 /// A module's functions, impls and trait defaults are installed before any of its `let`s runs: a `let` can call
@@ -114,12 +113,10 @@ impl Interpreter {
         Self::default()
     }
 
-    pub fn run(&mut self, checker: &TypeChecker, module: &Module, input: u32) -> EvalResult<Value> {
+    pub fn run(&mut self, checked: Checked, module: &Module, input: u32) -> EvalResult<Value> {
         let input = Origin::Input(input);
-        let mut evaluator = Evaluator::new(self, checker, input);
-        // TODO(gtr): a module imported by an input the checker rejects stays in `checker.modules`, and runs here
-        // before the next input that passes. its prints show up there. a rejected input should take its imports back
-        let mut modules = checker.modules.iter();
+        let mut evaluator = Evaluator::new(self, checked, input);
+        let mut modules = checked.modules.iter();
         while let Some(imported) = modules.next() {
             if evaluator.interpreter.modules.contains_key(&imported.id) {
                 continue;
@@ -193,10 +190,10 @@ pub(crate) struct Evaluator<'r> {
 }
 
 impl<'r> Evaluator<'r> {
-    fn new(interpreter: &'r mut Interpreter, checker: &'r TypeChecker, input: Origin) -> Self {
+    fn new(interpreter: &'r mut Interpreter, checked: Checked<'r>, input: Origin) -> Self {
         let mut evaluator = Evaluator {
             interpreter,
-            registry: &checker.registry,
+            registry: checked.registry,
             prelude: PreludeCtors::default(),
             ctors: HashMap::new(),
             records: HashMap::new(),
@@ -206,7 +203,7 @@ impl<'r> Evaluator<'r> {
             origin: input,
             input,
         };
-        if let Some(env) = &checker.prelude {
+        if let Some(env) = checked.prelude {
             evaluator.prelude = PreludeCtors::find(|name| env.constructor(name).map(|id| evaluator.ctor_info(id)));
         }
         evaluator

@@ -1,9 +1,7 @@
 mod matrix;
 
-use crate::error::{Cause, Missing, MissingIn, Rest, TypeError, TypeResult};
-use crate::infer::TypeChecker;
-use crate::ir;
-use crate::registry::TypeRegistry;
+use crate::error::{Cause, Missing, Rest};
+use crate::{ir, MissingIn, TypeChecker, TypeError, TypeRegistry, TypeResult};
 use ivy_utils::Span;
 use matrix::{
     lower, matches_anything, missing_patterns, overlap, raise, raise_tuple, shared_row, useful, Pat, Patterns,
@@ -119,10 +117,9 @@ fn missing_cases(rows: &[Row], checker: &TypeChecker) -> Option<Uncovered> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        check_program_with_env, type_check_module, Cause, Missing, MissingIn, Rest, TypeChecker, TypeEnv, TypeError,
-        TypeWarning,
-    };
+    use crate::check::{check_program, type_check_module};
+    use crate::error::{Cause, Missing, Rest, TypeWarning};
+    use crate::{check_program_with_env, MissingIn, TypeChecker, TypeEnv, TypeError};
 
     const TYPES: &str = "type Option<a> = | None | Some(a);\n\
                          type Point = { x: Int, y: Int };\n\
@@ -136,7 +133,7 @@ mod tests {
         for (name, module_source) in modules {
             let module = ivy_parse::parse(module_source).expect("module parse failed");
             let exports = type_check_module(&module, &mut checker, &mut loader, name).expect("module check failed");
-            checker.checked_modules.insert(name.to_string(), exports);
+            checker.modules.exports.insert(name.to_string(), exports);
         }
         let program = ivy_parse::parse(source).expect("parse failed");
         let missing = match check_program_with_env(&program, &mut checker, &mut env, &mut loader) {
@@ -144,7 +141,7 @@ mod tests {
             Err(TypeError::NonExhaustive { missing, .. }) => listed(&missing),
             Err(other) => panic!("{source}: {other:?}"),
         };
-        let unreachable = checker.warnings.iter().filter_map(|warning| match warning {
+        let unreachable = checker.scope.warnings.iter().filter_map(|warning| match warning {
             TypeWarning::UnreachableArm { span, covered_by }
             | TypeWarning::UnreachableClause {
                 name: _,
@@ -434,7 +431,7 @@ mod tests {
         ];
         for (source, function, expected, expected_cause) in cases {
             let program = ivy_parse::parse(&format!("{TYPES}{source}")).expect("parse failed");
-            let error = crate::check_program(&program).expect_err("a case is missing");
+            let error = check_program(&program).expect_err("a case is missing");
             let TypeError::NonExhaustive {
                 missing,
                 position: MissingIn::Clauses { name },
@@ -520,7 +517,7 @@ mod tests {
         ];
         for (source, message, help) in cases {
             let program = ivy_parse::parse(&format!("{TYPES}{source}")).expect("parse failed");
-            let error = crate::check_program(&program).expect_err("a case is missing");
+            let error = check_program(&program).expect_err("a case is missing");
             let found = (
                 error.to_string(),
                 miette::Diagnostic::help(&error).map(|help| help.to_string()),

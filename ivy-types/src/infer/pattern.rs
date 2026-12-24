@@ -1,16 +1,15 @@
-use super::{substitute_type, TypeChecker};
-use crate::env::{Binding, LocalId, Target, TypeEnv};
-use crate::error::{Takes, TypeError, TypeResult};
-use crate::ir;
+use super::substitute_type;
+use crate::error::Takes;
 use crate::suggest::did_you_mean;
 use crate::types::{Type, TypeVar};
 use crate::unify::unify_with_subst;
+use crate::{ir, Binding, LocalId, Target, TypeChecker, TypeEnv, TypeError, TypeResult};
 use ivy_syntax::{pattern::Pattern, Spanned};
 use std::collections::{HashMap, HashSet};
 
 impl TypeChecker {
     /// Check a pattern against the expected type; returns its IR and the names it binds
-    pub fn infer_pattern(
+    pub(crate) fn infer_pattern(
         &mut self,
         pattern: &Spanned<Pattern>,
         expected: &Type,
@@ -29,7 +28,7 @@ impl TypeChecker {
         env: &TypeEnv,
     ) -> TypeResult<ir::Pattern> {
         let span = pattern.span;
-        let expected = self.subst.apply(expected);
+        let expected = self.solver.subst.apply(expected);
         // The pattern's own shape is what's wrong, not a type the user wrote
         let doesnt_match = |error| match error {
             TypeError::Mismatch { .. } => TypeError::pattern_mismatch(&expected, span),
@@ -43,13 +42,14 @@ impl TypeChecker {
 
             Pattern::Lit(lit) => {
                 let lit_ty = self.infer_lit(lit);
-                unify_with_subst(&expected, &lit_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                unify_with_subst(&expected, &lit_ty, &mut self.solver.subst, span).map_err(doesnt_match)?;
                 ir::PatternKind::Lit(lit.clone())
             }
 
             Pattern::Tuple { elements } => {
-                let tys: Vec<Type> = elements.iter().map(|_| self.gen.fresh_type()).collect();
-                unify_with_subst(&Type::Tuple(tys.clone()), &expected, &mut self.subst, span).map_err(doesnt_match)?;
+                let tys: Vec<Type> = elements.iter().map(|_| self.fresh_type()).collect();
+                unify_with_subst(&Type::Tuple(tys.clone()), &expected, &mut self.solver.subst, span)
+                    .map_err(doesnt_match)?;
                 let mut patterns = Vec::with_capacity(elements.len());
                 for (pat, ty) in elements.iter().zip(tys.iter()) {
                     patterns.push(self.collect_pattern_bindings(pat, ty, bindings, env)?);
@@ -68,8 +68,8 @@ impl TypeChecker {
                     return self.collect_pattern_bindings(cons, &expected, bindings, env);
                 }
 
-                let elem_ty = self.gen.fresh_type();
-                unify_with_subst(&expected, &Type::list(elem_ty.clone()), &mut self.subst, span)
+                let elem_ty = self.fresh_type();
+                unify_with_subst(&expected, &Type::list(elem_ty.clone()), &mut self.solver.subst, span)
                     .map_err(doesnt_match)?;
                 let mut patterns = Vec::with_capacity(elements.len());
                 for pat in elements {
@@ -79,9 +79,9 @@ impl TypeChecker {
             }
 
             Pattern::Cons { head, tail } => {
-                let elem_ty = self.gen.fresh_type();
+                let elem_ty = self.fresh_type();
                 let list_ty = Type::list(elem_ty.clone());
-                unify_with_subst(&expected, &list_ty, &mut self.subst, span).map_err(doesnt_match)?;
+                unify_with_subst(&expected, &list_ty, &mut self.solver.subst, span).map_err(doesnt_match)?;
                 let head = self.collect_pattern_bindings(head, &elem_ty, bindings, env)?;
                 let tail = self.collect_pattern_bindings(tail, &list_ty, bindings, env)?;
                 ir::PatternKind::Cons {
@@ -130,7 +130,7 @@ impl TypeChecker {
                     return Err(TypeError::undefined_constructor(&name.name.name, name.name.span, None));
                 }
                 if args.len() != arity {
-                    let takes = Takes::PatternArguments;
+                    let takes = Takes::Pattern;
                     return Err(TypeError::arity_mismatch(
                         takes,
                         &name.to_string(),
@@ -144,7 +144,7 @@ impl TypeChecker {
                     Type::Fun(arg_types, built) => (arg_types, *built),
                     constant => (Vec::new(), constant),
                 };
-                unify_with_subst(&expected, &built, &mut self.subst, span).map_err(doesnt_match)?;
+                unify_with_subst(&expected, &built, &mut self.solver.subst, span).map_err(doesnt_match)?;
                 let mut patterns = Vec::with_capacity(args.len());
                 for (arg, arg_ty) in args.iter().zip(&arg_types) {
                     patterns.push(self.collect_pattern_bindings(arg, arg_ty, bindings, env)?);
@@ -154,14 +154,14 @@ impl TypeChecker {
 
             Pattern::Record { name, fields } => {
                 let (id, info) = self.record_named(name, env)?;
-                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
+                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.fresh_type()).collect();
                 let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
                 for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
                     param_subst.insert(*p, fresh.clone());
                 }
 
                 let head_ty = Type::Named(self.registry.type_ref(id), fresh_params);
-                unify_with_subst(&head_ty, &expected, &mut self.subst, span).map_err(doesnt_match)?;
+                unify_with_subst(&head_ty, &expected, &mut self.solver.subst, span).map_err(doesnt_match)?;
 
                 let mut patterns = Vec::with_capacity(fields.len());
                 for (i, field) in fields.iter().enumerate() {
@@ -211,7 +211,7 @@ impl TypeChecker {
                         .iter()
                         .find(|(rname, _)| rname == lname)
                         .expect("name-set equality just verified");
-                    unify_with_subst(&left.scheme.ty, &right.scheme.ty, &mut self.subst, span)?;
+                    unify_with_subst(&left.scheme.ty, &right.scheme.ty, &mut self.solver.subst, span)?;
                 }
                 // A name must be the same local on both sides: the body sees only the left side's bindings
                 let left_locals: HashMap<&str, LocalId> = left_bindings

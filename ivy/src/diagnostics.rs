@@ -48,9 +48,9 @@ impl Sources {
         let kept = |file: &'s SourceFile| (file.name.clone(), file.text.as_str());
         match origin {
             Origin::Input(input) => self.inputs.get(&input).map(kept),
-            Origin::Module(module) if Some(module) == checker.prelude_module => self.prelude.as_ref().map(kept),
+            Origin::Module(module) if Some(module) == checker.prelude_module() => self.prelude.as_ref().map(kept),
             Origin::Module(module) => {
-                let parsed = loader.get(checker.registry.module_name(module)?)?;
+                let parsed = loader.get(checker.checked().registry.module_name(module)?)?;
                 Some((parsed.path.display().to_string(), parsed.source.as_str()))
             }
         }
@@ -93,7 +93,7 @@ pub(crate) fn print_eval_error(
 }
 
 pub(crate) fn print_warnings(checker: &TypeChecker, source: &str, filename: &str) {
-    for warning in checker.warnings.iter().cloned() {
+    for warning in checker.warnings().iter().cloned() {
         report(warning, source, filename);
     }
 }

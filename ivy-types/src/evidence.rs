@@ -7,11 +7,12 @@
 //! This is the dictionary-passing translation of type classes with placeholders, from Peterson and Jones, "Implementing
 //! Type Classes" (1993). https://dl.acm.org/doi/epdf/10.1145/155090.155112
 
-use crate::infer::TypeChecker;
+use crate::error::LetFix;
 use crate::ir::{self, Evidence, ExprKind, WantedId};
-use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
+use crate::subst::Subst;
+use crate::types::{TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
-use crate::{LetFix, Subst, Target, TypeError, TypeResult};
+use crate::{Scheme, Target, TypeChecker, TypeError, TypeResult};
 use ivy_syntax::Span;
 use ivy_utils::DERIVED_TRAITS;
 use std::collections::{HashMap, HashSet};
@@ -34,7 +35,7 @@ enum Unsolved {
     TooDeep,
 }
 
-// TODO(gtr): a `seen: HashSet<(String, Type)>` cycle detector would catch circular impls more precisely
+// TODO(gtr): a `seen: HashSet<(TraitId, Type)>` cycle detector would catch circular impls more precisely
 const IMPL_DEPTH_LIMIT: usize = 64;
 
 impl TraitConstraint {
@@ -43,14 +44,11 @@ impl TraitConstraint {
     }
 
     fn is_derived(&self) -> bool {
-        DERIVED_TRAITS.contains(&self.trait_name.as_str())
+        DERIVED_TRAITS.contains(&&*self.trait_ref.name)
     }
 
     pub(crate) fn apply(&self, subst: &Subst) -> TraitConstraint {
-        TraitConstraint {
-            trait_name: self.trait_name.clone(),
-            type_args: self.type_args.iter().map(|arg| subst.apply(arg)).collect(),
-        }
+        self.map_args(|arg| subst.apply(arg))
     }
 }
 
@@ -58,13 +56,13 @@ impl TypeChecker {
     pub(crate) fn want(&mut self, constraint: TraitConstraint, span: Span) -> WantedId {
         let wanted = self.new_wanted(constraint, span);
         let id = wanted.id;
-        self.constraints.push(wanted);
+        self.solver.constraints.push(wanted);
         id
     }
 
     fn new_wanted(&mut self, constraint: TraitConstraint, span: Span) -> Wanted {
-        let id = WantedId(self.next_wanted);
-        self.next_wanted += 1;
+        let id = WantedId(self.solver.next_wanted);
+        self.solver.next_wanted += 1;
         Wanted { id, constraint, span }
     }
 
@@ -76,17 +74,17 @@ impl TypeChecker {
         match self.resolve(&constraint, given, span, 0, &mut left) {
             Ok(evidence) => {
                 if let Some(evidence) = evidence {
-                    self.evidence.insert(id, evidence);
+                    self.solver.evidence.insert(id, evidence);
                 }
                 Ok(left)
             }
             Err(unsolved) => {
-                let TraitConstraint { trait_name, type_args } = constraint.apply(&self.subst);
+                let TraitConstraint { trait_ref, type_args } = constraint.apply(&self.solver.subst);
                 let ty = type_args.first().map_or(Type::Unit, Type::normalize);
                 Err(match unsolved {
-                    Unsolved::NoImpl => TypeError::no_impl_found(&trait_name, ty, span),
+                    Unsolved::NoImpl => TypeError::no_impl_found(&trait_ref.name, ty, span),
                     Unsolved::TooDeep => TypeError::ImplSearchTooDeep {
-                        trait_name,
+                        trait_name: trait_ref.to_string(),
                         ty,
                         limit: IMPL_DEPTH_LIMIT,
                         span,
@@ -108,15 +106,15 @@ impl TypeChecker {
         if depth > IMPL_DEPTH_LIMIT {
             return Err(Unsolved::TooDeep);
         }
-        let constraint = constraint.apply(&self.subst);
-        let ([ty], Some(trait_id)) = (
-            &constraint.type_args[..],
-            self.registry.trait_id(&constraint.trait_name),
-        ) else {
+        let constraint = constraint.apply(&self.solver.subst);
+        let [ty] = &constraint.type_args[..] else {
             return Err(Unsolved::NoImpl);
         };
+        let trait_id = constraint.trait_ref.id;
         let is_passed = self.registry.is_passed(&constraint);
-        let position = given.iter().position(|given| given.apply(&self.subst) == constraint);
+        let position = given
+            .iter()
+            .position(|given| given.apply(&self.solver.subst) == constraint);
         let evidence = if let Some(position) = position {
             Evidence::Param(self.registry.passed(&given[..position]).count())
         } else if let Type::Var(_) = ty {
@@ -141,10 +139,7 @@ impl TypeChecker {
         } else if let (Type::Tuple(types), true) = (ty, constraint.is_derived()) {
             let mut elements = Vec::with_capacity(types.len());
             for ty in types {
-                let need = TraitConstraint {
-                    trait_name: constraint.trait_name.clone(),
-                    type_args: vec![ty.clone()],
-                };
+                let need = constraint.map_args(|_| ty.clone());
                 elements.extend(self.resolve(&need, given, span, depth + 1, left)?);
             }
             Evidence::Tuple { trait_id, elements }
@@ -165,7 +160,7 @@ impl TypeChecker {
         for wanted in wanted {
             for open in self.simplify(wanted, given)? {
                 if open.constraint.type_vars().any(|var| env_vars.contains(&var)) {
-                    self.constraints.push(open);
+                    self.solver.constraints.push(open);
                 } else {
                     self.take_unit(open)?;
                 }
@@ -179,10 +174,7 @@ impl TypeChecker {
         let Wanted { id, constraint, span } = open;
         let at_unit = Wanted {
             id,
-            constraint: TraitConstraint {
-                trait_name: constraint.trait_name.clone(),
-                type_args: vec![Type::Unit],
-            },
+            constraint: constraint.map_args(|_| Type::Unit),
             span,
         };
         if constraint.is_derived() && self.simplify(at_unit, &[]).is_ok() {
@@ -197,7 +189,7 @@ impl TypeChecker {
     /// The `let mut`s before `earlier_muts` are from another input or module: their spans aren't in this text
     pub(crate) fn settle_rest(&mut self, earlier_muts: usize) -> TypeResult<()> {
         let mut open = Vec::new();
-        for wanted in mem::take(&mut self.constraints) {
+        for wanted in mem::take(&mut self.solver.constraints) {
             open.extend(self.simplify(wanted, &[])?);
         }
         let (needed, waiting): (Vec<Wanted>, Vec<Wanted>) = open
@@ -205,12 +197,12 @@ impl TypeChecker {
             .partition(|wanted| self.registry.is_passed(&wanted.constraint));
         for wanted in needed {
             // What a `let mut` holds comes later, with an assignment: `()` would be a guess about it
-            let open_mut = self.open_muts.iter().position(|(var, _)| {
-                let held = self.subst.apply(&Type::Var(*var)).free_vars();
+            let open_mut = self.solver.open_muts.iter().position(|(var, _)| {
+                let held = self.solver.subst.apply(&Type::Var(*var)).free_vars();
                 wanted.constraint.type_vars().any(|var| held.contains(&var))
             });
             if let Some(position) = open_mut {
-                let name = &self.open_muts[position].1;
+                let name = &self.solver.open_muts[position].1;
                 let (span, needed_by) = if position < earlier_muts {
                     (wanted.span, None)
                 } else {
@@ -218,7 +210,7 @@ impl TypeChecker {
                 };
                 return Err(TypeError::LetNeedsType {
                     name: name.name.clone(),
-                    trait_name: wanted.constraint.trait_name,
+                    trait_name: wanted.constraint.trait_ref.to_string(),
                     fix: LetFix::MutType,
                     span,
                     needed_by,
@@ -232,11 +224,11 @@ impl TypeChecker {
                 return Err(TypeError::ambiguous_constraint(wanted.constraint, wanted.span));
             }
             for var in wanted.constraint.type_vars() {
-                self.subst.bind(var, Type::Unit);
+                self.solver.subst.bind(var, Type::Unit);
             }
             self.take_unit(wanted)?;
         }
-        self.constraints = waiting;
+        self.solver.constraints = waiting;
         Ok(())
     }
 
@@ -361,11 +353,11 @@ impl TypeChecker {
                 } = &schemes[partner];
                 let fresh = vars.iter().map(|&var| (var, self.fresh_type())).collect();
                 let instance = Subst::from_mappings(fresh);
-                if let Err(error) = unify_with_subst(&instance.apply(ty), &expr.ty, &mut self.subst, expr.span) {
+                if let Err(error) = unify_with_subst(&instance.apply(ty), &expr.ty, &mut self.solver.subst, expr.span) {
                     mismatch.get_or_insert(error);
                 }
-                let slot = WantedId(self.next_wanted);
-                self.next_wanted += 1;
+                let slot = WantedId(self.solver.next_wanted);
+                self.solver.next_wanted += 1;
                 *evidence = vec![Evidence::Wanted(slot)];
                 uses.push(PartnerUse {
                     placeholder: slot,

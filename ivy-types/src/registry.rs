@@ -1,12 +1,16 @@
 //! Type registry for tracking type definitions.
 
-use crate::types::TypeRef;
+use crate::env::BUILTIN_VAR_OFFSET;
+use crate::types::{Scheme, TraitConstraint, TraitRef, Type, TypeRef, TypeVar};
 use ivy_syntax::Span;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModuleId(pub u32);
+
+/// The user's own file or REPL session, the first module of every registry. It has no name: its types print unqualified
+pub(crate) const USER_MODULE: ModuleId = ModuleId(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
@@ -16,6 +20,10 @@ pub struct CtorId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraitId(pub u32);
+
+/// The traits behind the operators, the first two of every registry
+pub(crate) const NUM_TRAIT: TraitId = TraitId(0);
+pub(crate) const CONCAT_TRAIT: TraitId = TraitId(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImplId(pub u32);
@@ -60,14 +68,14 @@ pub struct RecordFieldInfo {
     /// The field name
     pub name: String,
     /// The field type. May reference type parameters from the enclosing record
-    pub ty: crate::Type,
+    pub ty: Type,
 }
 
 /// Information about a record type definition
 #[derive(Debug, Clone)]
 pub struct RecordInfo {
     /// The record's type parameters: `[a, b]` for `type Pair<a, b>`
-    pub params: Vec<crate::TypeVar>,
+    pub params: Vec<TypeVar>,
     /// The record's fields, in declaration order
     pub fields: Vec<RecordFieldInfo>,
 }
@@ -76,36 +84,34 @@ pub struct RecordInfo {
 #[derive(Debug, Clone)]
 pub struct AliasInfo {
     /// Type parameters bound by the alias (their TypeVar identities)
-    pub params: Vec<crate::TypeVar>,
+    pub params: Vec<TypeVar>,
     /// The aliased type, with `params` referenced via `Type::Var`
-    pub body: crate::Type,
+    pub body: Type,
 }
 
 /// Information about a trait decl
 #[derive(Debug, Clone)]
 pub struct TraitInfo {
-    pub name: String,
-    pub param: crate::TypeVar,
-    pub methods: HashMap<String, crate::Scheme>,
+    pub name: Arc<str>,
+    pub param: TypeVar,
+    pub methods: HashMap<String, Scheme>,
     pub defaults: HashSet<String>,
-    pub span: Span,
 }
 
 /// Information about a single impl
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
     pub trait_id: TraitId,
-    pub module: ModuleId,
     /// A type constructor applied to distinct variables
-    pub head: crate::Type,
+    pub head: Type,
     /// Where-clause constraints with type args using the head's variables
-    pub where_constraints: Vec<crate::TraitConstraint>,
+    pub where_constraints: Vec<TraitConstraint>,
     pub span: Span,
 }
 
 /// Registry of modules, type definitions and constructors, referred to by ID; which names a module sees is its
 /// `TypeEnv`'s business
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TypeRegistry {
     modules: Vec<Option<Arc<str>>>,
     types: Vec<TypeDef>,
@@ -113,22 +119,53 @@ pub struct TypeRegistry {
     defs: Vec<DefInfo>,
     traits: Vec<TraitInfo>,
     // TODO(gtr): a trait is found by its name alone. If two modules declare `Show`, the second replaces the first
-    trait_ids: HashMap<String, TraitId>,
+    trait_ids: HashMap<Arc<str>, TraitId>,
     impls: Vec<ImplInfo>,
+    /// The checker doesn't track mutability anywhere else yet; soon come
+    pub(crate) mutable_defs: HashSet<DefId>,
 }
 
 impl TypeRegistry {
-    pub fn new() -> Self {
-        Self::default()
+    /// A registry of the user's module and the traits behind the operators: `Num` for `+`, `-`, `*`, `/`, `%` and unary
+    /// `-`, and `Concat` for `++`. An operator constrains an unresolved type instead of defaulting it to `Int` or a list
+    pub(crate) fn new() -> Self {
+        let mut registry = TypeRegistry {
+            modules: vec![None],
+            types: Vec::new(),
+            ctors: Vec::new(),
+            defs: Vec::new(),
+            traits: Vec::new(),
+            trait_ids: HashMap::new(),
+            impls: Vec::new(),
+            mutable_defs: HashSet::new(),
+        };
+        let var = TypeVar(BUILTIN_VAR_OFFSET);
+        let list = Type::list(Type::Var(var));
+        for (name, heads) in [("Num", [Type::Int, Type::Float]), ("Concat", [Type::String, list])] {
+            let trait_id = registry.register_trait(TraitInfo {
+                name: name.into(),
+                param: var,
+                methods: HashMap::new(),
+                defaults: HashSet::new(),
+            });
+            for head in heads {
+                registry.register_impl(ImplInfo {
+                    trait_id,
+                    head,
+                    where_constraints: vec![],
+                    span: Span::default(),
+                });
+            }
+        }
+        registry
     }
 
-    /// `None` names the user's own file or REPL session, whose types print unqualified
-    pub fn add_module(&mut self, name: Option<Arc<str>>) -> ModuleId {
-        self.modules.push(name);
+    pub(crate) fn add_module(&mut self, name: &str) -> ModuleId {
+        self.modules.push(Some(name.into()));
         ModuleId(self.modules.len() as u32 - 1)
     }
 
-    pub fn declare_type(&mut self, name: &str, module: ModuleId, params: usize) -> TypeId {
+    pub(crate) fn declare_type(&mut self, name: &str, module: ModuleId, params: usize) -> TypeId {
         self.types.push(TypeDef {
             name: name.into(),
             module,
@@ -155,13 +192,13 @@ impl TypeRegistry {
         self.modules[id.0 as usize].as_ref()
     }
 
-    pub fn redeclare_type(&mut self, id: TypeId, params: usize) {
+    pub(crate) fn redeclare_type(&mut self, id: TypeId, params: usize) {
         let def = &mut self.types[id.0 as usize];
         def.params = params;
         def.kind = TypeKind::Pending;
     }
 
-    pub fn define_sum(&mut self, id: TypeId, variants: &[VariantInfo]) -> Vec<CtorId> {
+    pub(crate) fn define_sum(&mut self, id: TypeId, variants: &[VariantInfo]) -> Vec<CtorId> {
         let mut ids = Vec::with_capacity(variants.len());
         for variant in variants {
             let earlier = self
@@ -188,7 +225,7 @@ impl TypeRegistry {
         ids
     }
 
-    pub fn define_record(&mut self, id: TypeId, params: Vec<crate::TypeVar>, fields: &[(String, crate::Type)]) {
+    pub(crate) fn define_record(&mut self, id: TypeId, params: Vec<TypeVar>, fields: &[(String, Type)]) {
         let fields = fields
             .iter()
             .map(|(name, ty)| RecordFieldInfo {
@@ -199,7 +236,7 @@ impl TypeRegistry {
         self.types[id.0 as usize].kind = TypeKind::Record(RecordInfo { params, fields });
     }
 
-    pub fn define_alias(&mut self, id: TypeId, params: Vec<crate::TypeVar>, body: crate::Type) {
+    pub(crate) fn define_alias(&mut self, id: TypeId, params: Vec<TypeVar>, body: Type) {
         self.types[id.0 as usize].kind = TypeKind::Alias(AliasInfo { params, body });
     }
 
@@ -221,7 +258,7 @@ impl TypeRegistry {
         }
     }
 
-    pub fn define_value(&mut self, name: &str, module: ModuleId) -> DefId {
+    pub(crate) fn define_value(&mut self, name: &str, module: ModuleId) -> DefId {
         self.defs.push(DefInfo {
             name: name.into(),
             module,
@@ -234,26 +271,37 @@ impl TypeRegistry {
     }
 
     /// Re-declaring a trait (in the REPL) replaces it and keeps its ID and impls
-    pub fn register_trait(&mut self, info: TraitInfo) -> TraitId {
-        if let Some(&id) = self.trait_ids.get(&info.name) {
+    pub(crate) fn register_trait(&mut self, info: TraitInfo) -> TraitId {
+        let id = self.id_to_register(&info.name);
+        if self.trait_ids.insert(info.name.clone(), id).is_some() {
             self.traits[id.0 as usize] = info;
-            return id;
+        } else {
+            self.traits.push(info);
         }
-        let id = TraitId(self.traits.len() as u32);
-        self.trait_ids.insert(info.name.clone(), id);
-        self.traits.push(info);
         id
+    }
+
+    /// The ID `register_trait` will give `name`: a trait's own method signatures name it before it is registered
+    pub(crate) fn id_to_register(&self, name: &str) -> TraitId {
+        self.trait_id(name).unwrap_or(TraitId(self.traits.len() as u32))
     }
 
     pub fn trait_id(&self, name: &str) -> Option<TraitId> {
         self.trait_ids.get(name).copied()
     }
 
+    pub fn trait_ref(&self, id: TraitId) -> TraitRef {
+        TraitRef {
+            id,
+            name: self.trait_info(id).name.clone(),
+        }
+    }
+
     pub fn trait_info(&self, id: TraitId) -> &TraitInfo {
         &self.traits[id.0 as usize]
     }
 
-    pub fn register_impl(&mut self, info: ImplInfo) -> ImplId {
+    pub(crate) fn register_impl(&mut self, info: ImplInfo) -> ImplId {
         self.impls.push(info);
         ImplId(self.impls.len() as u32 - 1)
     }
@@ -262,7 +310,7 @@ impl TypeRegistry {
         &self.impls[id.0 as usize]
     }
 
-    pub fn find_impl(&self, trait_id: TraitId, ty: &crate::Type) -> Option<ImplId> {
+    pub fn find_impl(&self, trait_id: TraitId, ty: &Type) -> Option<ImplId> {
         let general = ty.general_form();
         let index = self
             .impls
@@ -271,20 +319,19 @@ impl TypeRegistry {
         Some(ImplId(index as u32))
     }
 
-    pub(crate) fn is_passed(&self, constraint: &crate::TraitConstraint) -> bool {
-        self.trait_id(&constraint.trait_name)
-            .is_some_and(|id| !self.trait_info(id).methods.is_empty())
+    pub(crate) fn is_passed(&self, constraint: &TraitConstraint) -> bool {
+        !self.trait_info(constraint.trait_ref.id).methods.is_empty()
     }
 
     /// The constraints an impl is passed for, in the order the impls are passed
     pub(crate) fn passed<'c>(
         &self,
-        constraints: &'c [crate::TraitConstraint],
-    ) -> impl Iterator<Item = &'c crate::TraitConstraint> + use<'_, 'c> {
+        constraints: &'c [TraitConstraint],
+    ) -> impl Iterator<Item = &'c TraitConstraint> + use<'_, 'c> {
         constraints.iter().filter(|constraint| self.is_passed(constraint))
     }
 
-    pub fn passes(&self, scheme: &crate::Scheme) -> Option<Passes> {
+    pub fn passes(&self, scheme: &Scheme) -> Option<Passes> {
         let takes_impls = self.passed(&scheme.constraints).next().is_some();
         takes_impls.then(|| Passes(scheme.normalize()))
     }
@@ -293,7 +340,7 @@ impl TypeRegistry {
 /// A definition's trait constraints, as its callers see them. When a redefinition changes this, earlier callers
 /// are out of date
 #[derive(Debug, Clone, PartialEq)]
-pub struct Passes(crate::Scheme);
+pub struct Passes(Scheme);
 
 /// Simplified variant info for registration.
 #[derive(Debug, Clone)]
@@ -309,8 +356,7 @@ mod tests {
     #[test]
     fn test_define_sum() {
         let mut registry = TypeRegistry::new();
-        let module = registry.add_module(None);
-        let color = registry.declare_type("Color", module, 0);
+        let color = registry.declare_type("Color", USER_MODULE, 0);
         let variants: Vec<VariantInfo> = ["Red", "Green", "Blue"]
             .iter()
             .map(|name| VariantInfo {
@@ -333,8 +379,7 @@ mod tests {
     #[test]
     fn test_redeclared_sum_keeps_the_ids_of_the_constructors_it_keeps() {
         let mut registry = TypeRegistry::new();
-        let module = registry.add_module(None);
-        let color = registry.declare_type("Color", module, 0);
+        let color = registry.declare_type("Color", USER_MODULE, 0);
         let variants = |names: &[&str]| -> Vec<VariantInfo> {
             names
                 .iter()

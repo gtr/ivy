@@ -1,243 +1,273 @@
-use super::imports::check_import;
-use super::traits::check_trait_decl;
-use crate::env::{Binding, Target, TypeEnv};
-use crate::error::{Duplicate, LetFix, MissingIn, TypeError, TypeResult, TypeWarning};
-use crate::evidence::Wanted;
-use crate::infer::{Expected, TypeChecker};
+use crate::error::{Duplicate, LetFix, TypeWarning};
+use crate::evidence::{Member, Wanted};
+use crate::infer::Expected;
 use crate::patterns::{self, Unreachable};
-use crate::registry::DefId;
-use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
-use crate::{ir, unify};
-use ivy_parse::ModuleLoader;
+use crate::types::{TraitConstraint, Type, TypeVar};
+use crate::{ir, unify, Binding, DefId, MissingIn, Scheme, Target, TypeChecker, TypeEnv, TypeError, TypeResult};
 use ivy_syntax::decl::{Decl, FnBody, FnDecl};
-use ivy_syntax::pattern::Pattern;
+use ivy_syntax::expr::Expr;
+use ivy_syntax::pattern::{collect_pattern_idents, Pattern};
+use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{Ident, Span, Spanned};
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
 
-/// Type check a single declaration
-pub(crate) fn check_decl(
+pub(crate) fn define_values<'d>(
     checker: &mut TypeChecker,
-    decl: &Spanned<Decl>,
-    env: &mut TypeEnv,
-    loader: &mut ModuleLoader,
-) -> TypeResult<Option<ir::Item>> {
-    match &decl.node {
-        Decl::TypeSig { name, ty, .. } => {
-            let mut scope = HashMap::new();
-            let sig_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope))?;
-            let final_ty = checker.finalize(&sig_ty);
-            // Apply the substitution to the env so generalization sees solved
-            // vars correctly (otherwise constraints would reference stale vars).
-            *env = env.apply(&checker.subst);
-            let scheme = env.generalize(&final_ty);
-            env.insert(name.name.clone(), Target::Def(checker.value_def(&name.name)), scheme);
-            Ok(None)
-        }
-        Decl::Let {
-            is_mut,
-            pattern,
-            value,
-            ty,
-            ..
-        } => {
-            let existing_scheme = if let Pattern::Var(ident) = &pattern.node {
-                env.get(&ident.name).cloned()
-            } else {
-                None
-            };
-
-            let earlier = checker.constraints.len();
-            let mut value_ir = checker.check_annotated(value, ty.as_ref(), env)?;
-            let value_ty = value_ir.ty.clone();
-
-            if let Some(existing) = existing_scheme {
-                let (existing_ty, _) = checker.instantiate(&existing, decl.span);
-                unify::unify_with_subst(&value_ty, &existing_ty, &mut checker.subst, decl.span)?;
+    decls: &'d [Spanned<Decl>],
+) -> TypeResult<HashMap<&'d str, Vec<&'d FnDecl>>> {
+    let clauses: HashMap<&str, Vec<&FnDecl>> = clauses_by_name(decls.iter().map(|decl| match &decl.node {
+        Decl::Fn(fn_decl) => Some(fn_decl),
+        _ => None,
+    }))?
+    .into_iter()
+    .collect();
+    let mut defined: HashMap<&str, Span> = HashMap::new();
+    for decl in decls {
+        let mut idents = Vec::new();
+        match &decl.node {
+            Decl::TypeSig { name, .. } => {
+                checker.define_value(name);
             }
-            let (pattern_ir, bindings) = checker.infer_pattern(pattern, &value_ty, env)?;
-            checker.check_irrefutable(&pattern_ir, MissingIn::Let)?;
-            // A name with a signature has to have that type, whichever part of the pattern binds it. The one name
-            // of a plain `let` was held to its signature above
-            let signed = bindings.iter().filter(|_| !matches!(pattern.node, Pattern::Var(_)));
-            for (name, binding) in signed {
-                if let Some(existing) = env.get(name).cloned() {
-                    let (existing_ty, _) = checker.instantiate(&existing, decl.span);
-                    unify::unify_with_subst(&binding.scheme.ty, &existing_ty, &mut checker.subst, decl.span)?;
-                }
+            Decl::Fn(FnDecl { name, .. }) => {
+                let is_first_clause = clauses[name.name.as_str()][0].name.span == name.span;
+                idents.extend(is_first_clause.then_some(name));
             }
-
-            checker.resolve_field_obligations()?;
-
-            let binder = if let Pattern::Var(ident) = &pattern.node {
-                let final_ty = checker.finalize(&value_ty);
-                *env = env.apply(&checker.subst);
-                let mut env_vars = env.free_vars();
-                let mut ty_vars: Vec<TypeVar> = final_ty.free_vars().difference(&env_vars).copied().collect();
-                if *is_mut {
-                    // An assignment has to give the type every reader sees. The variables stay open for the first
-                    // use to fix, as a lambda's parameter types do
-                    checker
-                        .open_muts
-                        .extend(ty_vars.iter().map(|&var| (var, ident.clone())));
-                    env_vars.extend(ty_vars.drain(..));
-                }
-                let is_written_function = matches!(
-                    value_ir.kind,
-                    ir::ExprKind::Lambda(_)
-                        | ir::ExprKind::Var {
-                            target: _,
-                            name: _,
-                            evidence: _,
-                        }
-                );
-                let params = match &final_ty {
-                    Type::Fun(params, _) if is_written_function => Some(params.clone()),
-                    _ => None,
-                };
-                let mut open = Vec::new();
-                for wanted in checker.constraints.split_off(earlier) {
-                    open.extend(checker.simplify(wanted, &[])?);
-                }
-                let mut constraints: Vec<TraitConstraint> = Vec::new();
-                for Wanted {
-                    id: _,
-                    constraint,
-                    span,
-                } in &open
-                {
-                    if !constraint.type_vars().any(|var| ty_vars.contains(&var)) {
-                        continue;
-                    }
-                    // An impl is passed at each use and a value computed once has no use to take it from. A
-                    // trait without methods passes nothing: such a value is computed once and still fits every type
-                    if params.is_none() && checker.registry.is_passed(constraint) {
-                        return Err(TypeError::LetNeedsType {
-                            name: ident.name.clone(),
-                            trait_name: constraint.trait_name.clone(),
-                            fix: match &final_ty {
-                                Type::Fun(params, _) => LetFix::Lambda { params: params.len() },
-                                _ => LetFix::Type,
-                            },
-                            span: ident.span,
-                            needed_by: Some(*span),
-                        });
-                    }
-                    if !constraints.contains(constraint) {
-                        constraints.push(constraint.clone());
-                    }
-                }
-                checker.settle(open, &constraints, &env_vars)?;
-                let takes_impls = checker.registry.passed(&constraints).next().is_some();
-                // The evaluator makes the function at each use, from a lambda: `let same = show;` is taken as
-                // `let same = fn (argument) => show(argument);`
-                if let (
-                    Some(params),
-                    ir::ExprKind::Var {
-                        target: _,
-                        name: _,
-                        evidence: _,
-                    },
-                    Type::Fun(_, result),
-                    true,
-                ) = (params, &value_ir.kind, &final_ty, takes_impls)
-                {
-                    let (ty, result, span) = (value_ir.ty.clone(), (**result).clone(), value_ir.span);
-                    let (patterns, args) = params
-                        .into_iter()
-                        .map(|param| checker.fresh_parameter("argument", param, span))
-                        .unzip();
-                    let body = ir::Expr {
-                        kind: ir::ExprKind::Call {
-                            callee: Box::new(value_ir),
-                            args,
-                        },
-                        ty: result,
-                        span,
-                    };
-                    let lambda = ir::Lambda { params: patterns, body };
-                    value_ir = ir::Expr {
-                        kind: ir::ExprKind::Lambda(Rc::new(lambda)),
-                        ty,
-                        span,
-                    };
-                }
-                let scheme = Scheme::poly_with_constraints(ty_vars, constraints, final_ty);
-                let id = checker.value_def(&ident.name);
-                if *is_mut {
-                    checker.mutable_defs.insert(id);
-                }
-                env.insert(ident.name.clone(), Target::Def(id), scheme.clone());
-                ir::LetBinder::Def(id, scheme)
-            } else {
-                *env = env.apply(&checker.subst);
-                let env_vars = env.free_vars();
-                let bound: HashSet<TypeVar> = bindings
-                    .iter()
-                    .flat_map(|(_, binding)| checker.finalize(&binding.scheme.ty).free_vars())
-                    .filter(|var| !env_vars.contains(var))
-                    .collect();
-                for wanted in checker.constraints.split_off(earlier) {
-                    let open = checker.simplify(wanted, &[])?;
-                    for Wanted {
-                        id: _,
-                        constraint,
-                        span,
-                    } in &open
-                    {
-                        if constraint.type_vars().any(|var| bound.contains(&var)) {
-                            return Err(TypeError::ambiguous_constraint(constraint.clone(), *span));
-                        }
-                    }
-                    checker.settle(open, &[], &env_vars)?;
-                }
-                // The names a pattern binds are definitions like any other, but not generalised: each has the one
-                // type its part of the value has
-                let mut defs = Vec::with_capacity(bindings.len());
-                for (name, binding) in bindings {
-                    let Target::Local(local) = binding.target else {
-                        unreachable!("a pattern binds `{name}` to a local");
-                    };
-                    let id = checker.value_def(&name);
-                    let scheme = Scheme::mono(checker.finalize(&binding.scheme.ty));
-                    if *is_mut {
-                        checker.mutable_defs.insert(id);
-                        let named = Ident::new(name.as_str(), pattern.span);
-                        let open = scheme.ty.free_vars().into_iter().filter(|var| bound.contains(var));
-                        checker.open_muts.extend(open.map(|var| (var, named.clone())));
-                    }
-                    env.insert(name, Target::Def(id), scheme.clone());
-                    defs.push(ir::PatternDef { local, def: id, scheme });
-                }
-                ir::LetBinder::Pattern {
-                    pattern: pattern_ir,
-                    defs,
-                }
-            };
-            Ok(Some(ir::Item::Let(ir::LetDef {
-                binder,
-                mutability: ir::Mutability::of_let(*is_mut),
-                value: value_ir,
-                span: decl.span,
-            })))
+            Decl::Let { pattern, .. } => collect_pattern_idents(&pattern.node, &mut idents),
+            Decl::Module { .. }
+            | Decl::Import { .. }
+            | Decl::Type { .. }
+            | Decl::Trait { .. }
+            | Decl::Impl { .. }
+            | Decl::Measure { .. } => {}
         }
-        Decl::Import { path, kind } => check_import(checker, env, loader, path, kind).map(|()| None),
-        Decl::Trait {
-            name,
-            params,
-            items,
-            span,
-            ..
-        } => check_trait_decl(checker, env, name, params, items, *span).map(|()| None),
-        // TODO(gtr): modules...
-        _ => Ok(None),
+        for ident in idents {
+            if let Some(earlier_span) = defined.insert(&ident.name, ident.span) {
+                return Err(TypeError::DuplicateValue {
+                    name: ident.name.clone(),
+                    duplicate: Duplicate::Name,
+                    span: ident.span,
+                    earlier_span,
+                });
+            }
+            checker.define_value(ident);
+        }
     }
+    Ok(clauses)
+}
+
+pub(crate) fn check_signature(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    name: &Ident,
+    ty: &Spanned<TypeExpr>,
+) -> TypeResult<()> {
+    let mut scope = HashMap::new();
+    let sig_ty = checker.type_expr_to_type_scoped(&ty.node, env, Some(&mut scope))?;
+    let final_ty = checker.finalize(&sig_ty);
+    // Apply the substitution to the env so generalization sees solved
+    // vars correctly (otherwise constraints would reference stale vars).
+    *env = env.apply(&checker.solver.subst);
+    let scheme = env.generalize(&final_ty);
+    env.insert(name.name.clone(), Target::Def(checker.value_def(&name.name)), scheme);
+    Ok(())
+}
+
+pub(crate) fn check_let(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    is_mut: bool,
+    pattern: &Spanned<Pattern>,
+    ty: Option<&Spanned<TypeExpr>>,
+    value: &Spanned<Expr>,
+    span: Span,
+) -> TypeResult<ir::Item> {
+    let existing_scheme = if let Pattern::Var(ident) = &pattern.node {
+        env.get(&ident.name).cloned()
+    } else {
+        None
+    };
+
+    let earlier = checker.solver.constraints.len();
+    let mut value_ir = checker.check_annotated(value, ty, env)?;
+    let value_ty = value_ir.ty.clone();
+
+    if let Some(existing) = existing_scheme {
+        let (existing_ty, _) = checker.instantiate(&existing, span);
+        unify::unify_with_subst(&value_ty, &existing_ty, &mut checker.solver.subst, span)?;
+    }
+    let (pattern_ir, bindings) = checker.infer_pattern(pattern, &value_ty, env)?;
+    checker.check_irrefutable(&pattern_ir, MissingIn::Let)?;
+    // A name with a signature has to have that type, whichever part of the pattern binds it. The one name
+    // of a plain `let` was held to its signature above
+    let signed = bindings.iter().filter(|_| !matches!(pattern.node, Pattern::Var(_)));
+    for (name, binding) in signed {
+        if let Some(existing) = env.get(name).cloned() {
+            let (existing_ty, _) = checker.instantiate(&existing, span);
+            unify::unify_with_subst(&binding.scheme.ty, &existing_ty, &mut checker.solver.subst, span)?;
+        }
+    }
+
+    checker.resolve_field_obligations()?;
+
+    let binder = if let Pattern::Var(ident) = &pattern.node {
+        let final_ty = checker.finalize(&value_ty);
+        *env = env.apply(&checker.solver.subst);
+        let mut env_vars = env.free_vars();
+        let mut ty_vars: Vec<TypeVar> = final_ty.free_vars().difference(&env_vars).copied().collect();
+        if is_mut {
+            // An assignment has to give the type every reader sees. The variables stay open for the first
+            // use to fix, as a lambda's parameter types do
+            checker
+                .solver
+                .open_muts
+                .extend(ty_vars.iter().map(|&var| (var, ident.clone())));
+            env_vars.extend(ty_vars.drain(..));
+        }
+        let is_written_function = matches!(
+            value_ir.kind,
+            ir::ExprKind::Lambda(_)
+                | ir::ExprKind::Var {
+                    target: _,
+                    name: _,
+                    evidence: _,
+                }
+        );
+        let params = match &final_ty {
+            Type::Fun(params, _) if is_written_function => Some(params.clone()),
+            _ => None,
+        };
+        let mut open = Vec::new();
+        for wanted in checker.solver.constraints.split_off(earlier) {
+            open.extend(checker.simplify(wanted, &[])?);
+        }
+        let mut constraints: Vec<TraitConstraint> = Vec::new();
+        for Wanted {
+            id: _,
+            constraint,
+            span,
+        } in &open
+        {
+            if !constraint.type_vars().any(|var| ty_vars.contains(&var)) {
+                continue;
+            }
+            // An impl is passed at each use and a value computed once has no use to take it from. A
+            // trait without methods passes nothing: such a value is computed once and still fits every type
+            if params.is_none() && checker.registry.is_passed(constraint) {
+                return Err(TypeError::LetNeedsType {
+                    name: ident.name.clone(),
+                    trait_name: constraint.trait_ref.to_string(),
+                    fix: match &final_ty {
+                        Type::Fun(params, _) => LetFix::Lambda { params: params.len() },
+                        _ => LetFix::Type,
+                    },
+                    span: ident.span,
+                    needed_by: Some(*span),
+                });
+            }
+            if !constraints.contains(constraint) {
+                constraints.push(constraint.clone());
+            }
+        }
+        checker.settle(open, &constraints, &env_vars)?;
+        let takes_impls = checker.registry.passed(&constraints).next().is_some();
+        // The evaluator makes the function at each use, from a lambda: `let same = show;` is taken as
+        // `let same = fn (argument) => show(argument);`
+        if let (
+            Some(params),
+            ir::ExprKind::Var {
+                target: _,
+                name: _,
+                evidence: _,
+            },
+            Type::Fun(_, result),
+            true,
+        ) = (params, &value_ir.kind, &final_ty, takes_impls)
+        {
+            let (ty, result, span) = (value_ir.ty.clone(), (**result).clone(), value_ir.span);
+            let (patterns, args) = params
+                .into_iter()
+                .map(|param| checker.fresh_parameter("argument", param, span))
+                .unzip();
+            let body = ir::Expr {
+                kind: ir::ExprKind::Call {
+                    callee: Box::new(value_ir),
+                    args,
+                },
+                ty: result,
+                span,
+            };
+            let lambda = ir::Lambda { params: patterns, body };
+            value_ir = ir::Expr {
+                kind: ir::ExprKind::Lambda(Rc::new(lambda)),
+                ty,
+                span,
+            };
+        }
+        let scheme = Scheme::poly_with_constraints(ty_vars, constraints, final_ty);
+        let id = checker.value_def(&ident.name);
+        if is_mut {
+            checker.registry.mutable_defs.insert(id);
+        }
+        env.insert(ident.name.clone(), Target::Def(id), scheme.clone());
+        ir::LetBinder::Def(id, scheme)
+    } else {
+        *env = env.apply(&checker.solver.subst);
+        let env_vars = env.free_vars();
+        let bound: HashSet<TypeVar> = bindings
+            .iter()
+            .flat_map(|(_, binding)| checker.finalize(&binding.scheme.ty).free_vars())
+            .filter(|var| !env_vars.contains(var))
+            .collect();
+        for wanted in checker.solver.constraints.split_off(earlier) {
+            let open = checker.simplify(wanted, &[])?;
+            for Wanted {
+                id: _,
+                constraint,
+                span,
+            } in &open
+            {
+                if constraint.type_vars().any(|var| bound.contains(&var)) {
+                    return Err(TypeError::ambiguous_constraint(constraint.clone(), *span));
+                }
+            }
+            checker.settle(open, &[], &env_vars)?;
+        }
+        // The names a pattern binds are definitions like any other, but not generalised: each has the one
+        // type its part of the value has
+        let mut defs = Vec::with_capacity(bindings.len());
+        for (name, binding) in bindings {
+            let Target::Local(local) = binding.target else {
+                unreachable!("a pattern binds `{name}` to a local");
+            };
+            let id = checker.value_def(&name);
+            let scheme = Scheme::mono(checker.finalize(&binding.scheme.ty));
+            if is_mut {
+                checker.registry.mutable_defs.insert(id);
+                let named = Ident::new(name.as_str(), pattern.span);
+                let open = scheme.ty.free_vars().into_iter().filter(|var| bound.contains(var));
+                checker.solver.open_muts.extend(open.map(|var| (var, named.clone())));
+            }
+            env.insert(name, Target::Def(id), scheme.clone());
+            defs.push(ir::PatternDef { local, def: id, scheme });
+        }
+        ir::LetBinder::Pattern {
+            pattern: pattern_ir,
+            defs,
+        }
+    };
+    Ok(ir::Item::Let(ir::LetDef {
+        binder,
+        mutability: ir::Mutability::of_let(is_mut),
+        value: value_ir,
+        span,
+    }))
 }
 
 /// Clauses grouped by name, in the order they are written
 /// `None` stands for anything else between two clauses, and ends the group
-pub(crate) fn clauses_by_name<'a>(
+pub(super) fn clauses_by_name<'a>(
     clauses: impl IntoIterator<Item = Option<&'a FnDecl>>,
 ) -> TypeResult<Vec<(&'a str, Vec<&'a FnDecl>)>> {
     let mut by_name: Vec<(&str, Vec<&FnDecl>)> = Vec::new();
@@ -327,7 +357,7 @@ pub(super) fn check_clause_coverage(checker: &mut TypeChecker, name: &Ident, cla
         })
         .collect();
     for Unreachable { row, covered_by } in patterns::unreachable_rows(&rows, &checker.registry) {
-        checker.warnings.push(TypeWarning::UnreachableClause {
+        checker.scope.warnings.push(TypeWarning::UnreachableClause {
             name: name.name.clone(),
             span: clauses[row].span,
             covered_by: covered_by.map(|earlier| clauses[earlier].span),
@@ -353,7 +383,7 @@ pub(super) fn clause_arity(clauses: &[&FnDecl]) -> TypeResult<usize> {
     }
 }
 
-pub(crate) fn check_fn(
+fn check_fn(
     checker: &mut TypeChecker,
     clauses: &[&FnDecl],
     signature: Option<Span>,
@@ -385,4 +415,40 @@ pub(crate) fn check_fn(
         arity,
         clauses: checked.into(),
     })
+}
+
+pub(crate) fn check_fn_group(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    group: &[(&[&FnDecl], Option<Span>)],
+) -> TypeResult<Vec<ir::Function>> {
+    for (clauses, _) in group.iter().filter(|(_, signature)| signature.is_none()) {
+        // A call from a partner in the group is checked before the definition is: knowing how many arguments the
+        // function takes puts a wrong count on that call
+        let FnDecl { name, params, .. } = clauses[0];
+        let params = params.iter().map(|_| checker.fresh_type()).collect();
+        let placeholder = Type::fun(params, checker.fresh_type());
+        let id = checker.value_def(&name.name);
+        env.insert(name.name.clone(), Target::Def(id), Scheme::mono(placeholder));
+    }
+
+    let mut members = Vec::with_capacity(group.len());
+    for &(clauses, signature) in group {
+        let earlier = checker.solver.constraints.len();
+        let function = check_fn(checker, clauses, signature, env)?;
+        let wanted = checker.solver.constraints.split_off(earlier);
+        members.push(Member { function, wanted });
+    }
+    checker.resolve_field_obligations()?;
+    *env = env.apply(&checker.solver.subst);
+    // A partner's placeholder left in the env would pin the variables the group shares
+    for (clauses, _) in group {
+        env.remove(&clauses[0].name.name);
+    }
+    let functions = checker.generalise_group(members, &env.free_vars())?;
+    for ((clauses, _), function) in group.iter().zip(&functions) {
+        let name = clauses[0].name.name.clone();
+        env.insert(name, Target::Def(function.def), function.scheme.clone());
+    }
+    Ok(functions)
 }

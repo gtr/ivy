@@ -76,7 +76,7 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
                         print_warnings(&type_checker, &source, path);
                         let input = 0;
                         sources.add_input(input, path, &source);
-                        match Interpreter::new().run(&type_checker, &module, input) {
+                        match Interpreter::new().run(type_checker.checked(), &module, input) {
                             Ok(_) => {}
                             Err(e) => {
                                 print_eval_error(e, input, &sources, &type_checker, &loader);

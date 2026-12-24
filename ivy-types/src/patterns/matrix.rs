@@ -3,9 +3,9 @@
 //! Based on Maranget, "Warnings for Pattern Matching" (2007)
 //! http://moscova.inria.fr/~maranget/papers/warn/warn.pdf
 
-use crate::ir;
-use crate::registry::{CtorId, RecordFieldInfo, TypeId, TypeRegistry};
+use crate::registry::RecordFieldInfo;
 use crate::types::Type;
+use crate::{ir, CtorId, TypeId, TypeRegistry};
 use ivy_utils::{Literal, Span};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -429,7 +429,7 @@ pub(super) fn missing_patterns(
 #[cfg(test)]
 mod tests {
     use super::{missing_patterns, shared_row, useful, Head, Pat, Patterns};
-    use crate::registry::TypeRegistry;
+    use crate::TypeRegistry;
     use proptest::prelude::*;
 
     fn boolean(value: bool) -> Pat {

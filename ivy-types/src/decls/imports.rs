@@ -1,13 +1,27 @@
 use crate::check::type_check_module;
-use crate::env::{ModuleExports, TypeEnv};
-use crate::error::{TypeError, TypeResult};
-use crate::infer::TypeChecker;
+use crate::checker::Scope;
+use crate::env::ModuleExports;
+use crate::{TypeChecker, TypeEnv, TypeError, TypeResult};
 use ivy_parse::ModuleLoader;
-use ivy_syntax::decl::ImportKind;
-use ivy_syntax::{Ident, Span};
+use ivy_syntax::decl::{Decl, ImportKind};
+use ivy_syntax::{Ident, Span, Spanned};
 use std::sync::Arc;
 
-pub(super) fn check_import(
+pub(crate) fn check_imports(
+    checker: &mut TypeChecker,
+    env: &mut TypeEnv,
+    decls: &[Spanned<Decl>],
+    loader: &mut ModuleLoader,
+) -> TypeResult<()> {
+    for decl in decls {
+        if let Decl::Import { path, kind } = &decl.node {
+            check_import(checker, env, loader, path, kind)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_import(
     checker: &mut TypeChecker,
     env: &mut TypeEnv,
     loader: &mut ModuleLoader,
@@ -22,12 +36,12 @@ pub(super) fn check_import(
     let path_strings: Vec<String> = path.iter().map(|id| id.name.clone()).collect();
     let module_name = path_strings.join(".");
 
-    if let Some(exports) = checker.checked_modules.get(&module_name).cloned() {
+    if let Some(exports) = checker.modules.exports.get(&module_name).cloned() {
         return handle_import_kind(checker, env, &module_name, exports, kind, span);
     }
 
-    if checker.loaded_modules.contains(&module_name) {
-        let cycle: Vec<String> = checker.loaded_modules.iter().cloned().collect();
+    if checker.modules.loading.contains(&module_name) {
+        let cycle: Vec<String> = checker.modules.loading.iter().cloned().collect();
         return Err(TypeError::circular_import(&module_name, cycle, span));
     }
 
@@ -43,39 +57,32 @@ pub(super) fn check_import(
     let source = parsed.source.clone();
     let file_path = parsed.path.clone();
 
-    checker.loaded_modules.insert(module_name.clone());
+    checker.modules.loading.insert(module_name.clone());
 
     let exports = match type_check_module(&module_program, checker, loader, &module_name) {
         Ok(e) => e,
         Err(e) => {
-            checker.loaded_modules.remove(&module_name);
+            checker.modules.loading.remove(&module_name);
             let path_str = file_path.to_string_lossy();
             return Err(TypeError::module_type_error(&module_name, &path_str, &source, e));
         }
     };
 
-    checker.loaded_modules.remove(&module_name);
-    checker.checked_modules.insert(module_name.clone(), exports.clone());
+    checker.modules.loading.remove(&module_name);
+    checker.modules.exports.insert(module_name.clone(), exports.clone());
     handle_import_kind(checker, env, &module_name, exports, kind, span)
 }
 
-fn import_name(
-    checker: &mut TypeChecker,
-    env: &mut TypeEnv,
-    exports: &ModuleExports,
-    name: &str,
-    module: &str,
-    span: Span,
-) {
+fn import_name(scope: &mut Scope, env: &mut TypeEnv, exports: &ModuleExports, name: &str, module: &str, span: Span) {
     if let Some(binding) = exports.values.get(name) {
-        checker.warnings.extend(checker.names.provide(name, module, span));
+        scope.warnings.extend(scope.names.provide(name, module, span));
         env.insert(name.to_string(), binding.target.clone(), binding.scheme.clone());
     }
     if let Some(&id) = exports.constructors.get(name) {
         env.constructors.insert(name.to_string(), id);
     }
     if let Some(&id) = exports.types.get(name) {
-        checker.warnings.extend(checker.type_names.provide(name, module, span));
+        scope.warnings.extend(scope.type_names.provide(name, module, span));
         env.types.insert(name.to_string(), id);
     }
 }
@@ -104,12 +111,12 @@ fn handle_import_kind(
         ImportKind::Alias(alias) => env.insert_module(alias.name.clone(), exports),
         ImportKind::All => {
             for name in exports.values.keys().chain(exports.types.keys()) {
-                import_name(checker, env, &exports, name, module_name, span);
+                import_name(&mut checker.scope, env, &exports, name, module_name, span);
             }
         }
         ImportKind::Items(items) => {
             for item in items {
-                import_name(checker, env, &exports, &item.name, module_name, item.span);
+                import_name(&mut checker.scope, env, &exports, &item.name, module_name, item.span);
                 let ctors: Vec<Arc<str>> = exports.types.get(&item.name).map_or(vec![], |&id| {
                     let ctors = checker.registry.constructors_of(id).iter();
                     ctors
@@ -117,7 +124,7 @@ fn handle_import_kind(
                         .collect()
                 });
                 for ctor in ctors {
-                    import_name(checker, env, &exports, &ctor, module_name, item.span);
+                    import_name(&mut checker.scope, env, &exports, &ctor, module_name, item.span);
                 }
             }
         }

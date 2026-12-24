@@ -276,7 +276,7 @@ impl ReplState {
             Ok(module) => {
                 print_warnings(&self.type_checker, source, &name);
                 self.sources.add_input(input, &name, source);
-                match self.interp.run(&self.type_checker, &module, input) {
+                match self.interp.run(self.type_checker.checked(), &module, input) {
                     Ok(value) => {
                         if !matches!(value, Value::Unit) {
                             println!("{:?}", value);

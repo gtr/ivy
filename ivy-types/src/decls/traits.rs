@@ -1,20 +1,19 @@
 use super::values::{check_clause, check_clause_coverage, clause_arity, clauses_by_name};
-use crate::env::{Target, TypeEnv};
-use crate::error::{HeadProblem, TypeError, TypeResult};
+use crate::error::HeadProblem;
 use crate::evidence::Wanted;
-use crate::infer::{substitute_type, Expected, TypeChecker};
-use crate::registry::{ImplId, ImplInfo, TraitInfo, TypeKind};
+use crate::infer::{substitute_type, Expected};
+use crate::registry::{ImplInfo, TraitInfo, TypeKind};
 use crate::subst::Subst;
-use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
-use crate::{ir, unify};
-use ivy_syntax::decl::{Constraint, FnDecl, TraitItem};
+use crate::types::{TraitConstraint, TraitRef, Type, TypeVar};
+use crate::{ir, unify, ImplId, Scheme, Target, TypeChecker, TypeEnv, TypeError, TypeResult};
+use ivy_syntax::decl::{Constraint, Decl, FnDecl, TraitItem};
 use ivy_syntax::pattern::Pattern;
 use ivy_syntax::types::TypeExpr;
 use ivy_syntax::{Ident, Span, Spanned, SHOW_ALIAS, SHOW_METHOD};
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-pub(super) fn check_trait_decl(
+pub(crate) fn check_trait_decl(
     checker: &mut TypeChecker,
     env: &mut TypeEnv,
     name: &Ident,
@@ -29,8 +28,12 @@ pub(super) fn check_trait_decl(
     let param_var = checker.fresh_var();
     let param_ty = Type::Var(param_var);
 
+    let trait_ref = TraitRef {
+        id: checker.registry.id_to_register(&name.name),
+        name: name.name.as_str().into(),
+    };
     let trait_constraint = TraitConstraint {
-        trait_name: name.name.clone(),
+        trait_ref: trait_ref.clone(),
         type_args: vec![param_ty.clone()],
     };
 
@@ -84,11 +87,10 @@ pub(super) fn check_trait_decl(
     }
 
     let info = TraitInfo {
-        name: name.name.clone(),
+        name: trait_ref.name,
         param: param_var,
         methods: method_schemes,
         defaults,
-        span,
     };
     let id = checker.registry.register_trait(info);
     for (m_name, scheme) in &checker.registry.trait_info(id).methods {
@@ -101,14 +103,39 @@ pub(super) fn check_trait_decl(
     Ok(())
 }
 
-pub(crate) fn check_impl_head(
+/// An impl, and what its head calls each of its type variables
+pub(crate) type ImplHead = (ImplId, Vec<(TypeVar, String)>);
+
+pub(crate) fn check_impl_heads(
+    checker: &mut TypeChecker,
+    env: &TypeEnv,
+    decls: &[Spanned<Decl>],
+) -> TypeResult<HashMap<usize, ImplHead>> {
+    let mut heads = HashMap::new();
+    for (i, decl) in decls.iter().enumerate() {
+        if let Decl::Impl {
+            trait_name,
+            for_type,
+            where_clause,
+            methods: _,
+            span,
+        } = &decl.node
+        {
+            let head = check_impl_head(checker, env, trait_name, for_type, where_clause, *span)?;
+            heads.insert(i, head);
+        }
+    }
+    Ok(heads)
+}
+
+fn check_impl_head(
     checker: &mut TypeChecker,
     env: &TypeEnv,
     trait_name: &Ident,
     for_type: &Spanned<TypeExpr>,
     where_clause: &[Constraint],
     span: Span,
-) -> TypeResult<(ImplId, Vec<(TypeVar, String)>)> {
+) -> TypeResult<ImplHead> {
     let Some(trait_id) = checker.registry.trait_id(&trait_name.name) else {
         return Err(TypeError::unknown_trait(&trait_name.name, trait_name.span));
     };
@@ -163,11 +190,11 @@ pub(crate) fn check_impl_head(
     let mut where_constraints = Vec::with_capacity(where_clause.len());
     for c in where_clause {
         let arg_ty = checker.type_expr_to_type_scoped(&c.type_arg.node, env, Some(&mut head_scope))?;
-        if checker.registry.trait_id(&c.trait_name.name).is_none() {
+        let Some(needed) = checker.registry.trait_id(&c.trait_name.name) else {
             return Err(TypeError::unknown_trait(&c.trait_name.name, c.trait_name.span));
-        }
+        };
         where_constraints.push(TraitConstraint {
-            trait_name: c.trait_name.name.clone(),
+            trait_ref: checker.registry.trait_ref(needed),
             type_args: vec![arg_ty],
         });
     }
@@ -183,7 +210,6 @@ pub(crate) fn check_impl_head(
 
     let impl_id = checker.registry.register_impl(ImplInfo {
         trait_id,
-        module: checker.module,
         head,
         where_constraints,
         span,
@@ -201,14 +227,13 @@ pub(crate) fn check_impl_head(
 pub(crate) fn check_impl_methods(
     checker: &mut TypeChecker,
     env: &TypeEnv,
-    (impl_id, head_names): &(ImplId, Vec<(TypeVar, String)>),
+    (impl_id, head_names): &ImplHead,
     trait_name: &Ident,
     for_type_span: Span,
     methods: &[Spanned<FnDecl>],
 ) -> TypeResult<ir::ImplDef> {
     let ImplInfo {
         trait_id,
-        module: _,
         head,
         where_constraints,
         span,
@@ -240,7 +265,7 @@ pub(crate) fn check_impl_methods(
             })
             .collect();
         let method = MethodCheck {
-            trait_name: &trait_name.name,
+            trait_ref: checker.registry.trait_ref(*trait_id),
             name: m_name,
             owner: MethodOwner::Impl,
             expected: substitute_type(&trait_method_scheme.ty, &specialize),
@@ -249,7 +274,7 @@ pub(crate) fn check_impl_methods(
             fresh: rename,
             rigid,
         };
-        method_irs.push(check_method(checker, env, &clauses, method)?);
+        method_irs.push(check_method(checker, env, &clauses, &method)?);
         provided.insert(m_name.to_string());
     }
 
@@ -290,6 +315,7 @@ pub(crate) fn check_trait_defaults(
         .registry
         .trait_id(&name.name)
         .expect("a trait is registered before its defaults are checked");
+    let trait_ref = checker.registry.trait_ref(trait_id);
     let trait_info = checker.registry.trait_info(trait_id).clone();
     let mut methods = Vec::with_capacity(defaults.len());
     for (m_name, clauses) in defaults {
@@ -331,19 +357,19 @@ pub(crate) fn check_trait_defaults(
         }
 
         let method = MethodCheck {
-            trait_name: &name.name,
+            trait_ref: trait_ref.clone(),
             name: m_name,
             owner: MethodOwner::TraitDefault,
             expected,
             because: None,
             given: vec![TraitConstraint {
-                trait_name: name.name.clone(),
+                trait_ref: trait_ref.clone(),
                 type_args: vec![Type::Var(param)],
             }],
             fresh,
             rigid,
         };
-        methods.push(check_method(checker, env, &clauses, method)?);
+        methods.push(check_method(checker, env, &clauses, &method)?);
     }
     Ok(Some(ir::Item::Trait(ir::TraitDef {
         trait_id,
@@ -358,7 +384,7 @@ enum MethodOwner {
 }
 
 struct MethodCheck<'a> {
-    trait_name: &'a str,
+    trait_ref: TraitRef,
     name: &'a str,
     owner: MethodOwner,
     expected: Type,
@@ -369,14 +395,72 @@ struct MethodCheck<'a> {
     rigid: Vec<(TypeVar, String)>,
 }
 
+/// Check a method against its trait's signature. Accepted or not, the solver gets back the substitution, constraints
+/// and field obligations it had. An accepted method also leaves the constraints that wait for a type of the
+/// environment, before the ones that already waited
 fn check_method(
     checker: &mut TypeChecker,
     env: &TypeEnv,
     clauses: &[&FnDecl],
-    method: MethodCheck,
+    method: &MethodCheck,
+) -> TypeResult<ir::Method> {
+    let outer_subst = checker.solver.subst.clone();
+    let outer_constraints = mem::take(&mut checker.solver.constraints);
+    let outer_obligations = mem::take(&mut checker.solver.field_obligations);
+    let checked = check_method_clauses(checker, env, clauses, method, &outer_subst);
+    let solver = &mut checker.solver;
+    if checked.is_err() {
+        solver.constraints.clear();
+    }
+    solver.subst = outer_subst;
+    solver.constraints.extend(outer_constraints);
+    solver.field_obligations = outer_obligations;
+    checked
+}
+
+fn check_rigid(checker: &TypeChecker, method: &MethodCheck, span: Span) -> TypeResult<()> {
+    let MethodCheck { trait_ref, name, .. } = method;
+    let mut open: HashMap<TypeVar, &String> = HashMap::new();
+    let narrowed = method
+        .rigid
+        .iter()
+        .find_map(|(var, what)| match checker.finalize(&Type::Var(*var)) {
+            Type::Var(solved) => open
+                .insert(solved, what)
+                .map(|same| (what, format!("the same as {same}"))),
+            ty => Some((what, format!("`{}`", ty.normalize()))),
+        });
+    let Some((what, ty)) = narrowed else {
+        return Ok(());
+    };
+    let (method, help) = match method.owner {
+        MethodOwner::Impl => (
+            format!("`{name}` in this `{trait_ref}` impl"),
+            "an impl has to work for every type its head allows. ask for a trait it needs with `where`".to_string(),
+        ),
+        MethodOwner::TraitDefault => (
+            format!("the default `{name}` of `{trait_ref}`"),
+            format!("a default has to work for every type with an impl; write `{name}` in the impls it fits"),
+        ),
+    };
+    Err(TypeError::MethodNarrows {
+        method,
+        what: what.clone(),
+        ty,
+        help,
+        span,
+    })
+}
+
+fn check_method_clauses(
+    checker: &mut TypeChecker,
+    env: &TypeEnv,
+    clauses: &[&FnDecl],
+    method: &MethodCheck,
+    outer_subst: &Subst,
 ) -> TypeResult<ir::Method> {
     let MethodCheck {
-        trait_name,
+        trait_ref,
         name,
         owner,
         expected,
@@ -385,45 +469,11 @@ fn check_method(
         fresh,
         rigid,
     } = method;
-    let narrowed = |checker: &TypeChecker| -> Option<(String, String)> {
-        let mut open: HashMap<TypeVar, &String> = HashMap::new();
-        rigid
-            .iter()
-            .find_map(|(var, what)| match checker.subst.apply(&Type::Var(*var)) {
-                Type::Var(solved) => open
-                    .insert(solved, what)
-                    .map(|same| (what.clone(), format!("the same as {same}"))),
-                ty => Some((what.clone(), format!("`{}`", ty.normalize()))),
-            })
-    };
-    let narrows = |(what, ty): (String, String), span: Span| TypeError::MethodNarrows {
-        method: match owner {
-            MethodOwner::Impl => format!("`{name}` in this `{trait_name}` impl"),
-            MethodOwner::TraitDefault => format!("the default `{name}` of `{trait_name}`"),
-        },
-        what,
-        ty,
-        help: match owner {
-            MethodOwner::Impl => {
-                "an impl has to work for every type its head allows. ask for a trait it needs with `where`".to_string()
-            }
-            MethodOwner::TraitDefault => {
-                format!("a default has to work for every type with an impl; write `{name}` in the impls it fits")
-            }
-        },
-        span,
-    };
-
-    // TODO(gtr): the snapshot/restore below is skipped on early `?` returns but we should
-    // switch to a scope_guard pattern when error recovery is introduced
-    let prev_subst = checker.subst.clone();
-    let prev_constraints = mem::take(&mut checker.constraints);
-
     let arity = clause_arity(clauses)?;
-    if let Type::Fun(params, _) = &expected {
+    if let Type::Fun(params, _) = expected {
         if params.len() != arity {
             return Err(TypeError::MethodArityMismatch {
-                trait_name: trait_name.to_string(),
+                trait_name: trait_ref.to_string(),
                 method: name.to_string(),
                 expected: params.len(),
                 found: arity,
@@ -433,34 +483,33 @@ fn check_method(
     }
     let mut checked = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        let expected_here = Expected { ty: &expected, because };
+        let expected_here = Expected {
+            ty: expected,
+            because: *because,
+        };
         let (clause_ir, actual_ty) = check_clause(checker, clause, Some(expected_here), None, env)?;
-        unify::unify_with_subst(&expected, &actual_ty, &mut checker.subst, clause.name.span).map_err(|_| {
+        unify::unify_with_subst(expected, &actual_ty, &mut checker.solver.subst, clause.name.span).map_err(|_| {
             TypeError::method_signature_mismatch(
-                trait_name,
+                &trait_ref.name,
                 name,
-                checker.finalize(&expected),
+                checker.finalize(expected),
                 checker.finalize(&actual_ty),
                 clause.name.span,
             )
         })?;
-        if let Some(narrowing) = narrowed(checker) {
-            return Err(narrows(narrowing, clause.span));
-        }
+        check_rigid(checker, method, clause.span)?;
         checked.push(clause_ir);
     }
     checker.resolve_field_obligations()?;
-    if let Some(narrowing) = narrowed(checker) {
-        return Err(narrows(narrowing, clauses[0].span));
-    }
+    check_rigid(checker, method, clauses[0].span)?;
 
     let mut left = Vec::new();
-    for wanted in mem::take(&mut checker.constraints) {
-        left.extend(checker.simplify(wanted, &given)?);
+    for wanted in mem::take(&mut checker.solver.constraints) {
+        left.extend(checker.simplify(wanted, given)?);
     }
     let open: HashSet<TypeVar> = rigid
         .iter()
-        .flat_map(|(var, _)| checker.subst.apply(&Type::Var(*var)).free_vars())
+        .flat_map(|(var, _)| checker.solver.subst.apply(&Type::Var(*var)).free_vars())
         .collect();
     for Wanted {
         id: _,
@@ -475,25 +524,26 @@ fn check_method(
         return Err(match owner {
             MethodOwner::Impl => {
                 let written = rigid.iter().find_map(|(var, what)| {
-                    (checker.subst.apply(&Type::Var(*var)) == argument).then(|| what.trim_matches('`').to_string())
+                    (checker.solver.subst.apply(&Type::Var(*var)) == argument)
+                        .then(|| what.trim_matches('`').to_string())
                 });
                 TypeError::ImplNeedsWhere {
                     needed: format!(
                         "{}<{}>",
-                        constraint.trait_name,
+                        constraint.trait_ref,
                         written.unwrap_or_else(|| argument.normalize().to_string())
                     ),
                     span: *span,
                 }
             }
             // TODO(gtr): a default can only lean on its own trait. superclasses would let it ask for more
-            MethodOwner::TraitDefault if constraint.trait_name != trait_name => TypeError::DefaultNeedsAnotherTrait {
-                trait_name: trait_name.to_string(),
+            MethodOwner::TraitDefault if constraint.trait_ref != *trait_ref => TypeError::DefaultNeedsAnotherTrait {
+                trait_name: trait_ref.to_string(),
                 method: name.to_string(),
-                needed: constraint.trait_name.clone(),
+                needed: constraint.trait_ref.to_string(),
                 span: *span,
             },
-            MethodOwner::TraitDefault => TypeError::no_impl_found(trait_name, argument.normalize(), *span),
+            MethodOwner::TraitDefault => TypeError::no_impl_found(&trait_ref.name, argument.normalize(), *span),
         });
     }
     if !left.is_empty() {
@@ -501,7 +551,7 @@ fn check_method(
         let env_vars = env.free_vars();
         let outer = env_vars
             .iter()
-            .filter_map(|&var| match checker.subst.apply(&Type::Var(var)) {
+            .filter_map(|&var| match checker.solver.subst.apply(&Type::Var(var)) {
                 Type::Var(inner) if inner != var => Some((inner, Type::Var(var))),
                 _ => None,
             })
@@ -510,23 +560,23 @@ fn check_method(
         for wanted in &mut left {
             wanted.constraint = wanted.constraint.apply(&outer);
         }
-        let method_subst = mem::replace(&mut checker.subst, prev_subst.clone());
+        let method_subst = mem::replace(&mut checker.solver.subst, outer_subst.clone());
         checker.settle(left, &[], &env_vars)?;
-        checker.subst = method_subst;
+        checker.solver.subst = method_subst;
     }
 
-    let covered = check_clause_coverage(checker, &clauses[0].name, &checked);
+    check_clause_coverage(checker, &clauses[0].name, &checked)?;
     for clause in &mut checked {
         clause.zonk(ir::Solved {
-            subst: &checker.subst,
-            evidence: &checker.evidence,
+            subst: &checker.solver.subst,
+            evidence: &checker.solver.evidence,
         });
     }
     // The method was checked against fresh copies of the declared variables; name them as declared
     let declared = Subst::from_mappings(
         fresh
             .iter()
-            .filter_map(|(declared, fresh)| match checker.subst.apply(fresh) {
+            .filter_map(|(declared, fresh)| match checker.solver.subst.apply(fresh) {
                 Type::Var(solved) => Some((solved, Type::Var(*declared))),
                 _ => None,
             })
@@ -535,15 +585,12 @@ fn check_method(
     for clause in &mut checked {
         clause.zonk(ir::Solved {
             subst: &declared,
-            evidence: &checker.evidence,
+            evidence: &checker.solver.evidence,
         });
     }
-    let ty = declared.apply(&checker.finalize(&expected));
-    checker.subst = prev_subst;
-    checker.constraints.extend(prev_constraints);
-    covered?;
+    let ty = declared.apply(&checker.finalize(expected));
     Ok(ir::Method {
-        name: name.into(),
+        name: (*name).into(),
         ty,
         arity,
         clauses: checked.into(),

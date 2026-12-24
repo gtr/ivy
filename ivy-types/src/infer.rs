@@ -12,82 +12,27 @@ mod pattern;
 #[cfg(test)]
 mod tests;
 
-use crate::env::{Binding, LocalId, ModuleExports, Target, TypeEnv, TypeVarGen, BUILTIN_VAR_OFFSET};
-use crate::error::{MissingIn, Provider, TypeError, TypeResult, TypeWarning};
-use crate::evidence::Wanted;
-use crate::ir::{self, Evidence, WantedId};
+use crate::checker::Definition;
+use crate::error::TypeWarning;
+use crate::ir::{self, Evidence};
 use crate::patterns::{self, Unreachable};
-use crate::registry::{DefId, ImplInfo, ModuleId, RecordInfo, TraitInfo, TypeId, TypeRegistry};
+use crate::registry::{RecordInfo, CONCAT_TRAIT, NUM_TRAIT};
 use crate::subst::Subst;
 use crate::suggest::did_you_mean;
-use crate::types::{Scheme, TraitConstraint, Type, TypeVar};
+use crate::types::{TraitConstraint, Type, TypeVar};
 use crate::unify::unify_with_subst;
+use crate::{Binding, DefId, LocalId, MissingIn, Scheme, Target, TypeChecker, TypeEnv, TypeError, TypeId, TypeResult};
 use ivy_syntax::{
     expr::{Expr, MatchArm, Param},
     pattern::Pattern,
     types::TypeExpr,
     BinOp, Ident, Literal, QualifiedName, Span, Spanned, UnaryOp,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Definition {
-    Value(DefId),
-    Type,
-    Constructor(String),
-}
-
-/// The unqualified names of the module being checked: those it defines and those the prelude or an import provides
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ModuleNames {
-    pub(crate) defined: HashMap<String, Definition>,
-    pub(crate) provided: HashMap<String, Provider>,
-}
-
-impl ModuleNames {
-    pub(crate) fn provided_by_prelude<'a>(names: impl Iterator<Item = &'a str>) -> ModuleNames {
-        ModuleNames {
-            defined: HashMap::new(),
-            provided: names.map(|name| (name.to_string(), Provider::Prelude)).collect(),
-        }
-    }
-
-    /// The warning, if `ident` shadows a name the prelude or an import provides
-    pub(crate) fn define(&mut self, ident: &Ident, definition: Definition) -> Option<TypeWarning> {
-        if self.defined.insert(ident.name.clone(), definition).is_some() {
-            return None;
-        }
-        let provider = self.provided.get(&ident.name)?.clone();
-        Some(TypeWarning::ShadowedName {
-            name: ident.name.clone(),
-            provider,
-            span: ident.span,
-        })
-    }
-
-    /// The import replaces this module's own definition, so defining the name again shadows it; re-importing the same
-    /// name from the same module changes nothing, and taking it from a second module warns
-    pub(crate) fn provide(&mut self, name: &str, module: &str, span: Span) -> Option<TypeWarning> {
-        let provider = Provider::Module(module.to_string());
-        let earlier = self.provided.insert(name.to_string(), provider.clone());
-        if earlier.as_ref() == Some(&provider) {
-            return None;
-        }
-        self.defined.remove(name);
-        let Some(earlier @ Provider::Module(_)) = earlier else {
-            return None;
-        };
-        Some(TypeWarning::ShadowedName {
-            name: name.to_string(),
-            provider: earlier,
-            span,
-        })
-    }
-}
 
 /// A type the context knows, and the span that made it known, if any
 #[derive(Clone, Copy)]
@@ -110,155 +55,36 @@ pub(crate) struct CheckedParams {
 }
 
 #[derive(Clone)]
-struct FieldObligation {
+pub(crate) struct FieldObligation {
     obj: Type,
     field: String,
     result: Type,
     span: Span,
 }
 
-/// What the checker knows while it works. One checker lasts a whole REPL session; an input that is rejected is undone
-/// by going back to a clone taken before it.
-///
-/// - Inference: `gen` makes type variables and `subst` records what each turned out to be
-/// - The program: `registry` holds every type, trait, impl and definition by ID, and `module` is the one being checked
-/// - Traits: using a name with constraints adds to `constraints`. `evidence.rs` chooses an impl for each and keeps
-///   the choice in `evidence` until it is written into the IR
-/// - Modules: `checked_modules` and `modules` keep what each imported module exports, and its IR
-#[derive(Clone)]
-pub struct TypeChecker {
-    gen: TypeVarGen,
-    pub subst: Subst,
-    pub registry: TypeRegistry,
-    pub module: ModuleId,
-    pub prelude_module: Option<ModuleId>,
-    pub loaded_modules: HashSet<String>,
-    /// Each module is checked once, so every importer sees the same type IDs
-    pub(crate) checked_modules: HashMap<String, ModuleExports>,
-    /// Uses still waiting for an impl. Each definition settles its own when it has been checked
-    pub constraints: Vec<Wanted>,
-    /// What each wanted impl was solved to, until the IR that wants it is zonked
-    pub(crate) evidence: HashMap<WantedId, Evidence>,
-    pub(crate) next_wanted: u32,
-    /// The type variables each `let mut` left open for its first use to fix, with its name
-    pub(crate) open_muts: Vec<(TypeVar, Ident)>,
-    /// Deferred field accesses on not-yet-known record types
-    field_obligations: Vec<FieldObligation>,
-    /// Imported modules start from this: a program's own definitions never reach them
-    pub prelude: Option<TypeEnv>,
-    /// Persists across REPL inputs, so re-entering a definition is an edit rather than shadowing
-    pub(crate) names: ModuleNames,
-    pub(crate) type_names: ModuleNames,
-    pub warnings: Vec<TypeWarning>,
-    /// Every module checked so far, the prelude first and each module after the ones it imports
-    pub modules: Vec<ir::Module>,
-    /// The checker doesn't track mutability anywhere else yet; soon come
-    pub(crate) mutable_defs: HashSet<DefId>,
-    next_local: u32,
-}
-
 impl TypeChecker {
-    /// Create a new type checker.
-    pub fn new() -> TypeChecker {
-        let mut registry = TypeRegistry::new();
-        let module = registry.add_module(None);
-        let mut checker = TypeChecker {
-            gen: TypeVarGen::new(),
-            subst: Subst::new(),
-            registry,
-            module,
-            prelude_module: None,
-            loaded_modules: HashSet::new(),
-            checked_modules: HashMap::new(),
-            constraints: Vec::new(),
-            evidence: HashMap::new(),
-            next_wanted: 0,
-            open_muts: Vec::new(),
-            field_obligations: Vec::new(),
-            prelude: None,
-            names: ModuleNames::default(),
-            type_names: ModuleNames::default(),
-            warnings: Vec::new(),
-            modules: Vec::new(),
-            mutable_defs: HashSet::new(),
-            next_local: 0,
-        };
-        checker.register_builtin_traits();
-        checker
-    }
-
-    /// Auto-register internal traits like `Num` and `Concat`
-    ///
-    /// NOTE: these aren't visible to users (no method bindings introduced) but are used by operator constraint
-    /// emission:
-    ///
-    /// `+`, `-`, `*`, `/`, `%`, and unary `-` emit a `Num` constraint instead of defaulting an unresolved
-    /// type to `Int`
-    ///
-    /// `++` emits a `Concat` constraint instead of defaulting an unresolved type to a list
-    fn register_builtin_traits(&mut self) {
-        let num_param = TypeVar(BUILTIN_VAR_OFFSET);
-        let num = self.registry.register_trait(TraitInfo {
-            name: "Num".to_string(),
-            param: num_param,
-            methods: HashMap::new(),
-            defaults: HashSet::new(),
-            span: Span::default(),
-        });
-        for ty in [Type::Int, Type::Float] {
-            self.registry.register_impl(ImplInfo {
-                module: self.module,
-                trait_id: num,
-                head: ty,
-                where_constraints: vec![],
-                span: Span::default(),
-            });
-        }
-
-        let concat = self.registry.register_trait(TraitInfo {
-            name: "Concat".to_string(),
-            param: TypeVar(BUILTIN_VAR_OFFSET + 1),
-            methods: HashMap::new(),
-            defaults: HashSet::new(),
-            span: Span::default(),
-        });
-        self.registry.register_impl(ImplInfo {
-            module: self.module,
-            trait_id: concat,
-            head: Type::String,
-            where_constraints: vec![],
-            span: Span::default(),
-        });
-        let elem = TypeVar(BUILTIN_VAR_OFFSET + 2);
-        self.registry.register_impl(ImplInfo {
-            module: self.module,
-            trait_id: concat,
-            head: Type::list(Type::Var(elem)),
-            where_constraints: vec![],
-            span: Span::default(),
-        });
-    }
-
     /// A name redefined in the REPL keeps its ID; callers see the new definition
     pub(crate) fn define_value(&mut self, ident: &Ident) -> DefId {
-        let id = match self.names.defined.get(&ident.name) {
+        let id = match self.scope.names.defined.get(&ident.name) {
             Some(&Definition::Value(id)) => id,
-            _ => self.registry.define_value(&ident.name, self.module),
+            _ => self.registry.define_value(&ident.name, self.scope.module),
         };
-        self.warnings.extend(self.names.define(ident, Definition::Value(id)));
+        self.scope
+            .warnings
+            .extend(self.scope.names.define(ident, Definition::Value(id)));
         id
     }
 
     pub(crate) fn value_def(&self, name: &str) -> DefId {
-        match self.names.defined.get(name) {
+        match self.scope.names.defined.get(name) {
             Some(&Definition::Value(id)) => id,
             other => unreachable!("`{name}` was checked without being defined first: {other:?}"),
         }
     }
 
     fn fresh_local(&mut self) -> LocalId {
-        let local = LocalId(self.next_local);
-        self.next_local += 1;
+        let local = LocalId(self.solver.next_local);
+        self.solver.next_local += 1;
         local
     }
 
@@ -308,7 +134,7 @@ impl TypeChecker {
     /// Check `expr` against a type its context already knows; where no rule fits, infer it and unify
     pub(crate) fn check(&mut self, expr: &Spanned<Expr>, expected: Expected, env: &TypeEnv) -> TypeResult<ir::Expr> {
         let span = expr.span;
-        let checked = match (&expr.node, self.subst.apply(expected.ty)) {
+        let checked = match (&expr.node, self.solver.subst.apply(expected.ty)) {
             // An unsolved type pushes nothing down: inferring keeps the error at the expression that decided it
             (_, Type::Var(_)) => None,
             (Expr::Paren { inner }, _) => {
@@ -356,7 +182,7 @@ impl TypeChecker {
 
     /// Unify what was found at `span` with what the context expected, pointing at the reason it did
     pub(crate) fn unify_expected(&mut self, expected: Expected, found: &Type, span: Span) -> TypeResult<()> {
-        unify_with_subst(expected.ty, found, &mut self.subst, span).map_err(|error| match expected.because {
+        unify_with_subst(expected.ty, found, &mut self.solver.subst, span).map_err(|error| match expected.because {
             Some(because) => add_expected_span(error, because),
             None => error,
         })
@@ -388,7 +214,7 @@ impl TypeChecker {
             bindings: Vec::new(),
             result: None,
         };
-        let mut known = match expected.map(|ty| self.subst.apply(&ty)) {
+        let mut known = match expected.map(|ty| self.solver.subst.apply(&ty)) {
             Some(Type::Fun(param_tys, result)) if param_tys.len() == params.len() => {
                 checked.result = Some(*result);
                 param_tys.into_iter().map(Some).collect()
@@ -406,7 +232,7 @@ impl TypeChecker {
                     ann_ty
                 }
                 (None, Some(known)) => known,
-                (None, None) => self.gen.fresh_type(),
+                (None, None) => self.fresh_type(),
             };
             let (pattern, bindings) = self.infer_pattern(&param.pattern, &ty, env)?;
             checked.patterns.push(pattern);
@@ -419,18 +245,18 @@ impl TypeChecker {
     /// Infers on a clone: asking for a type must not fix an open type variable or leave an obligation in the session
     pub fn type_of(&self, expr: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<Scheme> {
         let mut checker = self.clone();
-        let earlier = checker.constraints.len();
+        let earlier = checker.solver.constraints.len();
         let inferred = checker.infer(expr, env)?;
-        let constraints = checker.constraints[earlier..]
+        let constraints = checker.solver.constraints[earlier..]
             .iter()
-            .map(|wanted| wanted.constraint.apply(&checker.subst))
+            .map(|wanted| wanted.constraint.apply(&checker.solver.subst))
             .collect();
         let ty = checker.finalize(&inferred.ty);
         Ok(Scheme::poly_with_constraints(vec![], constraints, ty))
     }
 
     /// Infer the type of an expression.
-    pub fn infer(&mut self, expr: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<ir::Expr> {
+    pub(crate) fn infer(&mut self, expr: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<ir::Expr> {
         let span = expr.span;
         let (kind, ty) = match &expr.node {
             Expr::Lit(lit) => (ir::ExprKind::Lit(lit.clone()), self.infer_lit(lit)),
@@ -512,7 +338,7 @@ impl TypeChecker {
                         span,
                     ));
                 }
-                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.gen.fresh_type()).collect();
+                let fresh_params: Vec<Type> = info.params.iter().map(|_| self.fresh_type()).collect();
                 let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
                 for (p, fresh) in info.params.iter().zip(fresh_params.iter()) {
                     param_subst.insert(*p, fresh.clone());
@@ -547,7 +373,7 @@ impl TypeChecker {
                 let base_ir = self.infer(base, env)?;
 
                 // Base must be a record type
-                match self.subst.apply(&base_ir.ty) {
+                match self.solver.subst.apply(&base_ir.ty) {
                     Type::Named(name, args) => match self.registry.get_record(name.id).cloned() {
                         Some(info) => {
                             let mut param_subst: HashMap<TypeVar, Type> = HashMap::new();
@@ -557,7 +383,7 @@ impl TypeChecker {
                                 }
                             } else {
                                 for p in &info.params {
-                                    param_subst.insert(*p, self.gen.fresh_type());
+                                    param_subst.insert(*p, self.fresh_type());
                                 }
                             }
                             let mut update_irs = Vec::with_capacity(updates.len());
@@ -627,30 +453,30 @@ impl TypeChecker {
 
         let ty = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
+                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
                 self.infer_numeric_op(left_ty, span)?
             }
 
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
+                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
                 Type::Bool
             }
 
             BinOp::And | BinOp::Or => {
-                unify_with_subst(left_ty, &Type::Bool, &mut self.subst, left.span)?;
-                unify_with_subst(right_ty, &Type::Bool, &mut self.subst, right.span)?;
+                unify_with_subst(left_ty, &Type::Bool, &mut self.solver.subst, left.span)?;
+                unify_with_subst(right_ty, &Type::Bool, &mut self.solver.subst, right.span)?;
                 Type::Bool
             }
 
             BinOp::Cons => {
                 let list_ty = Type::list(left_ty.clone());
-                unify_with_subst(right_ty, &list_ty, &mut self.subst, right.span)?;
+                unify_with_subst(right_ty, &list_ty, &mut self.solver.subst, right.span)?;
                 list_ty
             }
 
             BinOp::Concat => {
-                unify_with_subst(left_ty, right_ty, &mut self.subst, span)?;
-                let resolved = self.subst.apply(left_ty);
+                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
+                let resolved = self.solver.subst.apply(left_ty);
                 self.infer_concat_op(&resolved, span)?
             }
         };
@@ -677,7 +503,7 @@ impl TypeChecker {
             UnaryOp::Neg => self.infer_numeric_op(&operand_ir.ty, span)?,
             // Not: Bool -> Bool
             UnaryOp::Not => {
-                unify_with_subst(&operand_ir.ty, &Type::Bool, &mut self.subst, operand.span)?;
+                unify_with_subst(&operand_ir.ty, &Type::Bool, &mut self.solver.subst, operand.span)?;
                 Type::Bool
             }
         };
@@ -744,7 +570,7 @@ impl TypeChecker {
     ) -> TypeResult<(ir::ExprKind, Type)> {
         let target_ir = self.infer(target, env)?;
         let value_ir = self.infer(value, env)?;
-        unify_with_subst(&target_ir.ty, &value_ir.ty, &mut self.subst, span)?;
+        unify_with_subst(&target_ir.ty, &value_ir.ty, &mut self.solver.subst, span)?;
         let kind = ir::ExprKind::Assign {
             target: Box::new(target_ir),
             value: Box::new(value_ir),
@@ -820,7 +646,7 @@ impl TypeChecker {
             .collect();
         patterns::check_coverage(&rows, MissingIn::Match, scrutinee.span, self)?;
         for Unreachable { row, covered_by } in patterns::unreachable_rows(&rows, &self.registry) {
-            self.warnings.push(TypeWarning::UnreachableArm {
+            self.scope.warnings.push(TypeWarning::UnreachableArm {
                 span: arm_irs[row].pattern.span,
                 covered_by: covered_by.map(|earlier| arm_irs[earlier].pattern.span),
             });
@@ -828,7 +654,7 @@ impl TypeChecker {
 
         let ty = match result_ty {
             Some((ty, _)) => ty,
-            None => self.gen.fresh_type(),
+            None => self.fresh_type(),
         };
         let kind = ir::ExprKind::Match {
             scrutinee: Box::new(scrutinee_ir),
@@ -918,11 +744,11 @@ impl TypeChecker {
         }
 
         let object_ir = self.infer(object, env)?;
-        let resolved = self.subst.apply(&object_ir.ty);
+        let resolved = self.solver.subst.apply(&object_ir.ty);
 
         let ty = if let Type::Var(_) = resolved {
-            let result = self.gen.fresh_type();
-            self.field_obligations.push(FieldObligation {
+            let result = self.fresh_type();
+            self.solver.field_obligations.push(FieldObligation {
                 obj: resolved,
                 field: field.to_string(),
                 result: result.clone(),
@@ -958,7 +784,7 @@ impl TypeChecker {
                         }
                     } else {
                         for p in &info.params {
-                            param_subst.insert(*p, self.gen.fresh_type());
+                            param_subst.insert(*p, self.fresh_type());
                         }
                     }
                     match info.fields.iter().find(|f| f.name == field) {
@@ -972,14 +798,14 @@ impl TypeChecker {
         }
     }
 
-    pub fn resolve_field_obligations(&mut self) -> TypeResult<()> {
-        for ob in mem::take(&mut self.field_obligations) {
-            let resolved = self.subst.apply(&ob.obj);
+    pub(crate) fn resolve_field_obligations(&mut self) -> TypeResult<()> {
+        for ob in mem::take(&mut self.solver.field_obligations) {
+            let resolved = self.solver.subst.apply(&ob.obj);
             if let Type::Var(_) = resolved {
                 return Err(TypeError::ambiguous_field(&ob.field, ob.span));
             }
             let field_ty = self.lookup_field(resolved, &ob.field, ob.span)?;
-            unify_with_subst(&ob.result, &field_ty, &mut self.subst, ob.span)?;
+            unify_with_subst(&ob.result, &field_ty, &mut self.solver.subst, ob.span)?;
         }
         Ok(())
     }
@@ -994,9 +820,9 @@ impl TypeChecker {
         let object_ir = self.infer(object, env)?;
         let index_ir = self.infer(index, env)?;
 
-        unify_with_subst(&index_ir.ty, &Type::Int, &mut self.subst, index.span)?;
+        unify_with_subst(&index_ir.ty, &Type::Int, &mut self.solver.subst, index.span)?;
 
-        let resolved = self.subst.apply(&object_ir.ty);
+        let resolved = self.solver.subst.apply(&object_ir.ty);
         let ty = match resolved {
             Type::List(elem) => *elem,
             Type::Tuple(elements) => {
@@ -1103,7 +929,7 @@ impl TypeChecker {
         let element_ty = match (expected, element_irs.first()) {
             (Some(expected), _) => expected.ty.clone(),
             (None, Some(first)) => first.ty.clone(),
-            (None, None) => self.gen.fresh_type(),
+            (None, None) => self.fresh_type(),
         };
         Ok((ir::ExprKind::List(element_irs), Type::list(element_ty)))
     }
@@ -1111,11 +937,11 @@ impl TypeChecker {
     /// Emit a `Num` constraint on `ty` so that `fn double(x) => x + x` generalizes
     /// to `forall a. Num a => a -> a` instead of defaulting `a` to `Int`
     fn infer_numeric_op(&mut self, ty: &Type, span: Span) -> TypeResult<Type> {
-        let resolved = self.subst.apply(ty);
+        let resolved = self.solver.subst.apply(ty);
         match &resolved {
             Type::Int | Type::Float | Type::Var(_) => {
                 let constraint = TraitConstraint {
-                    trait_name: "Num".to_string(),
+                    trait_ref: self.registry.trait_ref(NUM_TRAIT),
                     type_args: vec![resolved.clone()],
                 };
                 self.want(constraint, span);
@@ -1129,11 +955,11 @@ impl TypeChecker {
     /// `fn f(x, y) => x ++ y` also types at `String`
     /// TODO(gtr): Might be a cleaner way to do this later
     fn infer_concat_op(&mut self, ty: &Type, span: Span) -> TypeResult<Type> {
-        let resolved = self.subst.apply(ty);
+        let resolved = self.solver.subst.apply(ty);
         match &resolved {
             Type::String | Type::List(_) | Type::Var(_) => {
                 let constraint = TraitConstraint {
-                    trait_name: "Concat".to_string(),
+                    trait_ref: self.registry.trait_ref(CONCAT_TRAIT),
                     type_args: vec![resolved.clone()],
                 };
                 self.want(constraint, span);
@@ -1143,16 +969,16 @@ impl TypeChecker {
         }
     }
 
-    pub fn fresh_type(&mut self) -> Type {
-        self.gen.fresh_type()
+    pub(crate) fn fresh_type(&mut self) -> Type {
+        self.solver.gen.fresh_type()
     }
 
-    pub fn fresh_var(&mut self) -> TypeVar {
-        self.gen.fresh()
+    pub(crate) fn fresh_var(&mut self) -> TypeVar {
+        self.solver.gen.fresh()
     }
 
     pub(crate) fn instantiate(&mut self, scheme: &Scheme, span: Span) -> (Type, Vec<Evidence>) {
-        let (ty, constraints) = self.gen.instantiate(scheme);
+        let (ty, constraints) = self.solver.gen.instantiate(scheme);
         let mut evidence = Vec::new();
         for constraint in constraints {
             let is_passed = self.registry.is_passed(&constraint);
@@ -1164,14 +990,8 @@ impl TypeChecker {
         (ty, evidence)
     }
 
-    pub fn finalize(&self, ty: &Type) -> Type {
-        self.subst.apply(ty)
-    }
-}
-
-impl Default for TypeChecker {
-    fn default() -> Self {
-        TypeChecker::new()
+    pub(crate) fn finalize(&self, ty: &Type) -> Type {
+        self.solver.subst.apply(ty)
     }
 }
 

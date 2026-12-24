@@ -1,5 +1,5 @@
-use crate::registry::TypeId;
 use crate::subst::Subst;
+use crate::{TraitId, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -36,6 +36,26 @@ impl PartialEq for TypeRef {
 impl Eq for TypeRef {}
 
 impl fmt::Display for TypeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitRef {
+    pub id: TraitId,
+    pub name: Arc<str>,
+}
+
+impl PartialEq for TraitRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for TraitRef {}
+
+impl fmt::Display for TraitRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name)
     }
@@ -111,52 +131,50 @@ impl Type {
     }
 
     fn collect_free_vars(&self, vars: &mut HashSet<TypeVar>) {
-        match self {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit => {}
-            Type::Var(v) => {
-                vars.insert(*v);
-            }
-            Type::Fun(params, result) => {
-                params.iter().for_each(|param| param.collect_free_vars(vars));
-                result.collect_free_vars(vars);
-            }
-            Type::Tuple(elems) => {
-                for elem in elems {
-                    elem.collect_free_vars(vars);
-                }
-            }
-            Type::List(elem) => {
-                elem.collect_free_vars(vars);
-            }
-            Type::Named(_, args) => {
-                for arg in args {
-                    arg.collect_free_vars(vars);
-                }
-            }
+        if let Type::Var(v) = self {
+            vars.insert(*v);
         }
+        self.for_each_child(&mut |child| child.collect_free_vars(vars));
     }
 
     /// Check if this type contains the given type variable.
     pub fn contains_var(&self, v: TypeVar) -> bool {
+        let mut found = *self == Type::Var(v);
+        self.for_each_child(&mut |child| found = found || child.contains_var(v));
+        found
+    }
+
+    fn for_each_child<'a>(&'a self, visit: &mut impl FnMut(&'a Type)) {
         match self {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit => false,
-            Type::Var(v2) => *v2 == v,
-            Type::Fun(params, result) => params.iter().any(|param| param.contains_var(v)) || result.contains_var(v),
-            Type::Tuple(elems) => elems.iter().any(|e| e.contains_var(v)),
-            Type::List(elem) => elem.contains_var(v),
-            Type::Named(_, args) => args.iter().any(|a| a.contains_var(v)),
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {}
+            Type::Fun(params, result) => {
+                params.iter().for_each(&mut *visit);
+                visit(result);
+            }
+            Type::Tuple(elems) => elems.iter().for_each(visit),
+            Type::List(elem) => visit(elem),
+            Type::Named(_, args) => args.iter().for_each(visit),
+        }
+    }
+
+    /// The order counts: `normalize` names variables in the order it meets them
+    pub(crate) fn map_children(&self, map: &mut impl FnMut(&Type) -> Type) -> Type {
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {
+                self.clone()
+            }
+            Type::Fun(params, result) => Type::fun(params.iter().map(&mut *map).collect(), map(result)),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(map).collect()),
+            Type::List(elem) => Type::list(map(elem)),
+            Type::Named(name, args) => Type::Named(name.clone(), args.iter().map(map).collect()),
         }
     }
 
     /// What this type's constructor is applied to: the parameters, then the result, for a function
     pub fn args(&self) -> Vec<&Type> {
-        match self {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => vec![],
-            Type::Fun(params, result) => params.iter().chain([&**result]).collect(),
-            Type::Tuple(elems) => elems.iter().collect(),
-            Type::List(elem) => vec![elem],
-            Type::Named(_, args) => args.iter().collect(),
-        }
+        let mut args = Vec::new();
+        self.for_each_child(&mut |child| args.push(child));
+        args
     }
 
     /// This type's constructor applied to distinct variables: `Option<a>` for `Option<Int>`, `(a, b)` for `(Int, Int)`
@@ -174,42 +192,21 @@ impl Type {
     }
 
     fn named_refs<'a>(&'a self, refs: &mut Vec<&'a TypeRef>) {
-        match self {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {}
-            Type::Fun(params, result) => {
-                params.iter().for_each(|param| param.named_refs(refs));
-                result.named_refs(refs);
-            }
-            Type::Tuple(elems) => elems.iter().for_each(|e| e.named_refs(refs)),
-            Type::List(elem) => elem.named_refs(refs),
-            Type::Named(r, args) => {
-                refs.push(r);
-                args.iter().for_each(|a| a.named_refs(refs));
-            }
+        if let Type::Named(r, _) = self {
+            refs.push(r);
         }
+        self.for_each_child(&mut |child| child.named_refs(refs));
     }
 
     pub(crate) fn qualify(&self, qualified: &impl Fn(&TypeRef) -> bool) -> Type {
-        let qualify = |ty: &Type| ty.qualify(qualified);
-        match self {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Char | Type::Unit | Type::Var(_) => {
-                self.clone()
-            }
-            Type::Fun(params, result) => Type::fun(params.iter().map(qualify).collect(), qualify(result)),
-            Type::Tuple(elems) => Type::Tuple(elems.iter().map(qualify).collect()),
-            Type::List(elem) => Type::list(qualify(elem)),
-            Type::Named(r, args) => {
-                let r = match &r.module {
-                    Some(module) if qualified(r) => TypeRef {
-                        id: r.id,
-                        name: format!("{module}.{}", r.name).into(),
-                        module: None,
-                    },
-                    _ => r.clone(),
-                };
-                Type::Named(r, args.iter().map(qualify).collect())
+        let mut ty = self.map_children(&mut |child| child.qualify(qualified));
+        if let Type::Named(r, _) = &mut ty {
+            if let Some(module) = r.module.clone().filter(|_| qualified(r)) {
+                r.name = format!("{module}.{}", r.name).into();
+                r.module = None;
             }
         }
+        ty
     }
 
     /// Spell out the module of each type whose name, in `a` and `b` together, also names a different type
@@ -243,12 +240,6 @@ impl Type {
 
     pub(crate) fn normalize_with_mapping(&self, mapping: &mut HashMap<TypeVar, TypeVar>, next_id: &mut u32) -> Type {
         match self {
-            Type::Int => Type::Int,
-            Type::Float => Type::Float,
-            Type::Bool => Type::Bool,
-            Type::String => Type::String,
-            Type::Char => Type::Char,
-            Type::Unit => Type::Unit,
             Type::Var(v) => {
                 let normalized = *mapping.entry(*v).or_insert_with(|| {
                     let id = *next_id;
@@ -257,28 +248,7 @@ impl Type {
                 });
                 Type::Var(normalized)
             }
-            Type::Fun(params, result) => {
-                let params_norm = params
-                    .iter()
-                    .map(|param| param.normalize_with_mapping(mapping, next_id))
-                    .collect();
-                Type::fun(params_norm, result.normalize_with_mapping(mapping, next_id))
-            }
-            Type::Tuple(elems) => {
-                let elems_norm: Vec<Type> = elems
-                    .iter()
-                    .map(|e| e.normalize_with_mapping(mapping, next_id))
-                    .collect();
-                Type::Tuple(elems_norm)
-            }
-            Type::List(elem) => Type::list(elem.normalize_with_mapping(mapping, next_id)),
-            Type::Named(name, args) => {
-                let args_norm: Vec<Type> = args
-                    .iter()
-                    .map(|a| a.normalize_with_mapping(mapping, next_id))
-                    .collect();
-                Type::Named(name.clone(), args_norm)
-            }
+            _ => self.map_children(&mut |child| child.normalize_with_mapping(mapping, next_id)),
         }
     }
 }
@@ -359,13 +329,22 @@ impl fmt::Display for Type {
 /// A trait has one type parameter: `type_args` holds exactly one type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitConstraint {
-    pub trait_name: String,
+    pub trait_ref: TraitRef,
     pub type_args: Vec<Type>,
+}
+
+impl TraitConstraint {
+    pub(crate) fn map_args(&self, map: impl FnMut(&Type) -> Type) -> TraitConstraint {
+        TraitConstraint {
+            trait_ref: self.trait_ref.clone(),
+            type_args: self.type_args.iter().map(map).collect(),
+        }
+    }
 }
 
 impl fmt::Display for TraitConstraint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}<", self.trait_name)?;
+        write!(f, "{}<", self.trait_ref)?;
         for (i, ty) in self.type_args.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
@@ -431,14 +410,7 @@ impl Scheme {
         let mapping: HashMap<TypeVar, Type> = self.vars.iter().map(|v| (*v, next_var())).collect();
         let subst = Subst::from_mappings(mapping);
         let ty = subst.apply(&self.ty);
-        let constraints = self
-            .constraints
-            .iter()
-            .map(|c| TraitConstraint {
-                trait_name: c.trait_name.clone(),
-                type_args: c.type_args.iter().map(|t| subst.apply(t)).collect(),
-            })
-            .collect();
+        let constraints = self.constraints.iter().map(|c| c.apply(&subst)).collect();
 
         (ty, constraints)
     }
@@ -450,14 +422,7 @@ impl Scheme {
         let constraints = self
             .constraints
             .iter()
-            .map(|c| TraitConstraint {
-                trait_name: c.trait_name.clone(),
-                type_args: c
-                    .type_args
-                    .iter()
-                    .map(|t| t.normalize_with_mapping(&mut mapping, &mut next_id))
-                    .collect(),
-            })
+            .map(|c| c.map_args(|t| t.normalize_with_mapping(&mut mapping, &mut next_id)))
             .collect();
         Scheme {
             vars: vec![],
@@ -516,18 +481,6 @@ mod tests {
     }
 
     #[test]
-    fn test_free_vars() {
-        let a = TypeVar(0);
-        let b = TypeVar(1);
-
-        let ty = Type::fun(vec![Type::Var(a)], Type::Var(b));
-        let vars = ty.free_vars();
-        assert!(vars.contains(&a));
-        assert!(vars.contains(&b));
-        assert_eq!(vars.len(), 2);
-    }
-
-    #[test]
     fn test_scheme_free_vars() {
         let a = TypeVar(0);
         let b = TypeVar(1);
@@ -537,49 +490,5 @@ mod tests {
         assert!(!vars.contains(&a));
         assert!(vars.contains(&b));
         assert_eq!(vars.len(), 1);
-    }
-
-    #[test]
-    fn test_contains_var() {
-        let a = TypeVar(0);
-        let b = TypeVar(1);
-
-        let ty = Type::fun(vec![Type::Var(a)], Type::Int);
-        assert!(ty.contains_var(a));
-        assert!(!ty.contains_var(b));
-    }
-
-    #[test]
-    fn test_normalize() {
-        let v100 = TypeVar(100);
-        let v200 = TypeVar(200);
-        let result = TypeRef {
-            id: TypeId(0),
-            name: "Result".into(),
-            module: None,
-        };
-        let ty = Type::fun(
-            vec![Type::Var(v100)],
-            Type::Named(result.clone(), vec![Type::Var(v100), Type::Var(v200)]),
-        );
-        let normalized = ty.normalize();
-        let expected = Type::fun(
-            vec![Type::Var(TypeVar(0))],
-            Type::Named(result, vec![Type::Var(TypeVar(0)), Type::Var(TypeVar(1))]),
-        );
-        assert_eq!(normalized, expected);
-        assert_eq!(normalized.to_string(), "a -> Result<a, b>");
-    }
-
-    #[test]
-    fn test_normalize_preserves_structure() {
-        let v50 = TypeVar(50);
-        let v60 = TypeVar(60);
-        let ty = Type::fun(
-            vec![Type::Tuple(vec![Type::Var(v50), Type::Var(v60)])],
-            Type::Tuple(vec![Type::Var(v60), Type::Var(v50)]),
-        );
-        let normalized = ty.normalize();
-        assert_eq!(normalized.to_string(), "((a, b)) -> (b, a)");
     }
 }

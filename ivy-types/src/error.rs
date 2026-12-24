@@ -6,8 +6,6 @@ use thiserror::Error;
 
 pub type TypeResult<T> = Result<T, TypeError>;
 
-pub type TypeErrorKind = TypeError;
-
 #[derive(Error, Debug, Clone, Diagnostic)]
 pub enum TypeWarning {
     #[error("unreachable pattern in `{name}`")]
@@ -216,12 +214,12 @@ impl fmt::Display for Provider {
     }
 }
 
-/// What an arity error counts
+/// What takes the arguments an arity error counts
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Takes {
-    CallArguments,
-    PatternArguments,
-    TypeArguments,
+    Call,
+    Pattern,
+    Type,
 }
 
 /// A second place an arity error points at
@@ -598,15 +596,6 @@ pub enum TypeError {
         earlier_span: Span,
     },
 
-    #[error("type annotation {annotated} doesn't match inferred type {inferred}")]
-    #[diagnostic(code(ivy::types::annotation_mismatch))]
-    AnnotationMismatch {
-        annotated: Type,
-        inferred: Type,
-        #[label("annotated as {annotated}, inferred {inferred}")]
-        span: Span,
-    },
-
     #[error("record `{record}` has {expected} field{}, but {found} {} provided", plural(*expected), was_were(*found))]
     #[diagnostic(code(ivy::types::record_field_count))]
     RecordFieldCount {
@@ -778,14 +767,14 @@ pub enum TypeError {
         existing_span: Span,
     },
 
-    #[error("ambiguous type: can't tell which `{}` instance to use", constraint.trait_name)]
+    #[error("ambiguous type: can't tell which `{}` instance to use", constraint.trait_ref)]
     #[diagnostic(
         code(ivy::types::ambiguous_constraint),
         help("annotate the type so it's concrete. example: `(expr : Int)` or `let x: [Int] = ...`")
     )]
     AmbiguousConstraint {
         constraint: TraitConstraint,
-        #[label("the type here is unresolved so the `{}` instance is ambiguous", constraint.trait_name)]
+        #[label("the type here is unresolved so the `{}` instance is ambiguous", constraint.trait_ref)]
         span: Span,
     },
 
@@ -965,68 +954,6 @@ impl fmt::Display for CycleFix {
 }
 
 impl TypeError {
-    /// Get the primary span associated with this error (for callers that need it).
-    pub fn span(&self) -> Span {
-        match self {
-            TypeError::Mismatch { span, .. }
-            | TypeError::InfiniteType { span, .. }
-            | TypeError::UndefinedVariable { span, .. }
-            | TypeError::UndefinedType { span, .. }
-            | TypeError::CyclicAlias { span, .. }
-            | TypeError::CyclicDefinition { span, .. }
-            | TypeError::UndefinedConstructor { span, .. }
-            | TypeError::ArityMismatch { span, .. }
-            | TypeError::ParameterCountMismatch { span, .. }
-            | TypeError::ClauseArityMismatch { span, .. }
-            | TypeError::MethodArityMismatch { span, .. }
-            | TypeError::NotCallable { span, .. }
-            | TypeError::SeveralHoles { span, .. }
-            | TypeError::NotARecord { span, .. }
-            | TypeError::UndefinedField { span, .. }
-            | TypeError::AmbiguousField { span, .. }
-            | TypeError::AssignInCondition { span }
-            | TypeError::ResultChainingUnsupported { span, .. }
-            | TypeError::UndefinedModule { span, .. }
-            | TypeError::ConstructorModuleClash { span, .. }
-            | TypeError::UndefinedModuleMember { span, .. }
-            | TypeError::NotIndexable { span, .. }
-            | TypeError::TupleIndexOutOfRange { span, .. }
-            | TypeError::TupleIndexNotLiteral { span }
-            | TypeError::PatternMismatch { span, .. }
-            | TypeError::OrPatternBindingMismatch { span, .. }
-            | TypeError::NonExhaustive { span, .. }
-            | TypeError::EmptyMatch { span }
-            | TypeError::DuplicateFieldPattern { span, .. }
-            | TypeError::DuplicateDefinition { span, .. }
-            | TypeError::DuplicateType { span, .. }
-            | TypeError::DuplicateValue { span, .. }
-            | TypeError::AnnotationMismatch { span, .. }
-            | TypeError::RecordFieldCount { span, .. }
-            | TypeError::MissingField { span, .. }
-            | TypeError::ModuleNotFound { span, .. }
-            | TypeError::CircularImport { span, .. }
-            | TypeError::ModuleIOError { span, .. }
-            | TypeError::ModuleParseError { span, .. }
-            | TypeError::NoImplFound { span, .. }
-            | TypeError::ImplSearchTooDeep { span, .. }
-            | TypeError::DefaultNeedsAnotherTrait { span, .. }
-            | TypeError::TraitTypeNotUsed { span, .. }
-            | TypeError::LetNeedsType { span, .. }
-            | TypeError::MethodNarrows { span, .. }
-            | TypeError::ImplNeedsWhere { span, .. }
-            | TypeError::ImplHeadTooSpecific { span, .. }
-            | TypeError::OverlappingImpls { span, .. }
-            | TypeError::AmbiguousConstraint { span, .. }
-            | TypeError::UnknownTrait { span, .. }
-            | TypeError::MethodSignatureMismatch { span, .. }
-            | TypeError::UnknownMethod { span, .. }
-            | TypeError::MissingMethod { span, .. }
-            | TypeError::MultiParamTraitUnsupported { span, .. }
-            | TypeError::BlanketImplUnsupported { span, .. } => *span,
-            TypeError::ModuleTypeError { inner, .. } => inner.span(),
-        }
-    }
-
     pub fn no_impl_found(trait_name: &str, ty: Type, span: Span) -> TypeError {
         TypeError::NoImplFound {
             trait_name: trait_name.to_string(),
@@ -1244,15 +1171,6 @@ impl TypeError {
         }
     }
 
-    pub fn annotation_mismatch(annotated: Type, inferred: Type, span: Span) -> TypeError {
-        let [annotated, inferred] = Type::normalize_together([annotated, inferred]);
-        TypeError::AnnotationMismatch {
-            annotated,
-            inferred,
-            span,
-        }
-    }
-
     pub fn record_field_count(record: &str, expected: usize, found: usize, span: Span) -> TypeError {
         TypeError::RecordFieldCount {
             record: record.to_string(),
@@ -1333,11 +1251,11 @@ impl TypeError {
 
 fn arity_sentence(takes: Takes, name: &str, expected: usize, found: usize) -> String {
     match takes {
-        Takes::CallArguments => format!(
+        Takes::Call => format!(
             "{name} takes {expected} argument{}, but this call gives it {found}",
             plural(expected)
         ),
-        Takes::PatternArguments | Takes::TypeArguments => format!(
+        Takes::Pattern | Takes::Type => format!(
             "{name} expects {expected} argument{}, but {found} {} provided",
             plural(expected),
             was_were(found)

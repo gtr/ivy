@@ -130,9 +130,10 @@ fn clause_refs<'a>(clause: &'a FnDecl, out: &mut Vec<&'a Ident>) {
     }
 }
 
-/// Group the value declarations at `value_idx` into strongly-connected components, returned dependency-first. A
-/// component of more than one definition holds only functions: a `let` in a cycle is an error
-pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> TypeResult<Vec<Vec<usize>>> {
+/// Group the value declarations among `decls` into strongly-connected components, returned dependency-first. A
+/// function is at its first clause. A component of more than one definition holds only functions: a `let` in a cycle
+/// is an error
+pub fn order_value_bindings(decls: &[Spanned<Decl>]) -> TypeResult<Vec<Vec<usize>>> {
     /// The shortest way from `start` back to itself through the nodes of `comp`
     fn shortest_cycle(start: usize, comp: &[usize], adj: &[Vec<usize>]) -> Option<Vec<usize>> {
         let mut reached_from: HashMap<usize, usize> = HashMap::new();
@@ -163,20 +164,19 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
         matches!(value, Expr::Lambda { .. })
     }
 
-    let mut node_decls: Vec<Vec<usize>> = Vec::new();
+    let mut node_decls: Vec<usize> = Vec::new();
     let mut node_refs: Vec<Vec<&Ident>> = Vec::new();
     let mut name_to_node: HashMap<&str, usize> = HashMap::new();
     let mut fn_node: HashMap<&str, usize> = HashMap::new();
 
-    for &i in value_idx {
-        match &decls[i].node {
+    for (i, decl) in decls.iter().enumerate() {
+        match &decl.node {
             Decl::Fn(fn_decl) => {
                 let nid = *fn_node.entry(&fn_decl.name.name).or_insert_with(|| {
-                    node_decls.push(Vec::new());
+                    node_decls.push(i);
                     node_refs.push(Vec::new());
                     node_decls.len() - 1
                 });
-                node_decls[nid].push(i);
                 name_to_node.insert(&fn_decl.name.name, nid);
                 clause_refs(fn_decl, &mut node_refs[nid]);
             }
@@ -188,7 +188,7 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
                 value,
             } => {
                 let nid = node_decls.len();
-                node_decls.push(vec![i]);
+                node_decls.push(i);
                 let mut refs = Vec::new();
                 expr_refs(&value.node, &mut Vec::new(), &mut refs);
                 node_refs.push(refs);
@@ -207,7 +207,7 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
                 methods,
                 span: _,
             } => {
-                node_decls.push(vec![i]);
+                node_decls.push(i);
                 let mut refs = Vec::new();
                 for method in methods {
                     clause_refs(&method.node, &mut refs);
@@ -221,7 +221,7 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
                 items,
                 span: _,
             } => {
-                node_decls.push(vec![i]);
+                node_decls.push(i);
                 let mut refs = Vec::new();
                 for item in items {
                     if let TraitItem::DefaultImpl(default) = item {
@@ -264,7 +264,7 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
     let adj: Vec<Vec<usize>> = uses.iter().map(|uses| uses.keys().copied().collect()).collect();
 
     let sccs = tarjan_scc(node_decls.len(), &adj);
-    let let_at = |node: usize| match &decls[node_decls[node][0]].node {
+    let let_at = |node: usize| match &decls[node_decls[node]].node {
         Decl::Let { pattern, value, .. } => Some((&pattern.node, &value.node)),
         _ => None,
     };
@@ -304,11 +304,8 @@ pub fn order_value_bindings(decls: &[Spanned<Decl>], value_idx: &[usize]) -> Typ
 
     Ok(sccs
         .into_iter()
-        .map(|mut comp| {
-            let mut indices: Vec<usize> = comp
-                .drain(..)
-                .flat_map(|node| node_decls[node].iter().copied())
-                .collect();
+        .map(|comp| {
+            let mut indices: Vec<usize> = comp.into_iter().map(|node| node_decls[node]).collect();
             indices.sort_unstable();
             indices
         })
@@ -452,8 +449,7 @@ mod tests {
 
     fn groups(code: &str) -> Result<Vec<Vec<usize>>, TypeError> {
         let decls = ivy_parse::parse(code).expect("parse failed").declarations;
-        let all: Vec<usize> = (0..decls.len()).collect();
-        order_value_bindings(&decls, &all)
+        order_value_bindings(&decls)
     }
 
     #[test]
@@ -545,6 +541,6 @@ mod tests {
             assert_eq!(&groups(&code).unwrap(), expected, "{code}");
         }
         let two_clauses = "fn both(value) => pick(value); fn pick(both) if both > 1 => both; fn pick(other) => both;";
-        assert_eq!(groups(two_clauses).unwrap(), [[0, 1, 2]]);
+        assert_eq!(groups(two_clauses).unwrap(), [[0, 1]]);
     }
 }
