@@ -1,0 +1,13 @@
+:type (fn (point) => point.x)
+:type (fn (value) => show(value))
+type Point = { x: Int, y: Int };
+let origin = Point { x = 3, y = 4 };
+fn total(point: Point) => point.x + point.y;
+total(origin);
+:type total(origin)
+:type missing
+total(origin) + 1;
+let mut cell = None;
+:type cell == Some(1)
+cell = Some("a");
+cell;

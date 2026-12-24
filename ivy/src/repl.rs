@@ -551,35 +551,8 @@ pub(crate) fn repl(no_prelude: bool) {
                                         };
 
                                         if let Some(expr) = expr {
-                                            let base = state.type_checker.constraints.len();
-                                            let result = state.type_checker.infer(expr, &state.type_env);
-                                            // Take the constraints this inference introduced, even on failure, so
-                                            // `:type` doesn't pollute session state
-                                            let raw: Vec<ivy_types::TraitConstraint> = state
-                                                .type_checker
-                                                .constraints
-                                                .drain(base..)
-                                                .map(|wanted| wanted.constraint)
-                                                .collect();
-                                            match result {
-                                                Ok(expr) => {
-                                                    let final_ty = state.type_checker.finalize(&expr.ty);
-                                                    let constraints = raw
-                                                        .iter()
-                                                        .map(|c| ivy_types::TraitConstraint {
-                                                            trait_name: c.trait_name.clone(),
-                                                            type_args: c
-                                                                .type_args
-                                                                .iter()
-                                                                .map(|t| state.type_checker.subst.apply(t))
-                                                                .collect(),
-                                                        })
-                                                        .collect();
-                                                    let scheme = ivy_types::Scheme::poly_with_constraints(
-                                                        vec![],
-                                                        constraints,
-                                                        final_ty,
-                                                    );
+                                            match state.type_checker.type_of(expr, &state.type_env) {
+                                                Ok(scheme) => {
                                                     println!(
                                                         "{}{}{} :: {}{}{}",
                                                         BLUE,

@@ -1,0 +1,50 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+:type (fn (point) => point.x)
+:type (fn (value) => show(value))
+type Point = { x: Int, y: Int };
+let origin = Point { x = 3, y = 4 };
+fn total(point: Point) => point.x + point.y;
+total(origin);
+:type total(origin)
+:type missing
+total(origin) + 1;
+let mut cell = None;
+:type cell == Some(1)
+cell = Some("a");
+cell;
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+(fn (point) => point.x) :: a -> b
+(fn (value) => show(value)) :: a -> String where Show<a>
+Point { x: 3, y: 4 }
+7
+total(origin) :: Int
+8
+None
+cell == Some(1) :: Bool
+Some(a)
+--- stderr
+ivy::types::undefined_variable
+
+  × undefined variable: missing
+   ╭─[<repl>:1:1]
+ 1 │ missing
+   · ───┬───
+   ·    ╰── 'missing' not found
+   ╰────
+  help: is `missing` defined in scope? check imports and spelling
+
+--- exit 0

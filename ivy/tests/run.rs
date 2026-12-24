@@ -108,6 +108,6 @@ programs![
     module_run_error, panic, panic_session, parameter_count_error, pattern_let_uses_itself, pipe_arity_error, pipes,
     qualified_modules, recursive_lambda, redeclared_type, redefined_constraints, redefined_function, redefined_let,
     refutable_let, refutable_parameter, rejected_input, repl_session, robot, runtime_error, same_named_types,
-    several_holes, string_module, todo, trait_dispatch, trait_type_anywhere, trait_type_not_used, type_error,
-    unreachable_arm, unwrap_none,
+    several_holes, string_module, todo, trait_dispatch, trait_type_anywhere, trait_type_not_used, type_command,
+    type_error, unreachable_arm, unwrap_none,
 ];
