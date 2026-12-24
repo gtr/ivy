@@ -23,7 +23,7 @@ use ivy_types::{Binding, MissingIn, TypeChecker, TypeEnv, TypeError};
 use ivy_utils::Builtin;
 
 use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings, Sources};
-use crate::driver::{file_dir, load_prelude, BLUE, GREEN, RESET};
+use crate::driver::{build_search_paths, file_dir, load_prelude, BLUE, GREEN, RESET};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -256,7 +256,7 @@ impl ReplState {
     fn new(no_prelude: bool) -> Self {
         let mut state = ReplState {
             interp: Interpreter::new(),
-            loader: ModuleLoader::new(ivy_utils::get_default_search_paths()),
+            loader: ModuleLoader::new(build_search_paths(env::current_dir().ok())),
             type_checker: TypeChecker::new(),
             type_env: TypeEnv::with_builtins(),
             sources: Sources::default(),
@@ -309,9 +309,7 @@ impl ReplState {
                 return;
             }
         };
-        if let Some(dir) = file_dir(path) {
-            self.loader.prepend_search_path(dir);
-        }
+        self.loader.set_search_paths(build_search_paths(file_dir(path)));
         match ivy_parse::parse(&source) {
             Ok(program) => match self.typecheck_and_evaluate(&program, &source, Some(path)) {
                 Outcome::Ran => {

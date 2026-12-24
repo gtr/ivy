@@ -1,6 +1,5 @@
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
 use crate::diagnostics::{print_eval_error, print_parse_error, print_type_error, print_warnings, SourceFile, Sources};
@@ -11,12 +10,10 @@ pub(crate) const GREEN: &str = "\x1b[32m";
 pub(crate) const BLUE: &str = "\x1b[36m";
 pub(crate) const RESET: &str = "\x1b[0m";
 
-const PRELUDE_FILE: &str = "lib/prelude.ivy";
-
 fn check_file(path: &str, source: &str, no_prelude: bool) {
     match ivy_parse::parse(source) {
         Ok(program) => {
-            let search_paths = build_search_paths(path);
+            let search_paths = build_search_paths(file_dir(path));
             let mut loader = ivy_parse::ModuleLoader::new(search_paths);
             let mut type_checker = ivy_types::TypeChecker::new();
             let mut type_env = ivy_types::TypeEnv::with_builtins();
@@ -62,7 +59,7 @@ pub(crate) fn run_file(path: &str, show_tree: bool, type_check: bool, no_prelude
             if show_tree {
                 println!("{:#?}", program);
             } else {
-                let search_paths = build_search_paths(path);
+                let search_paths = build_search_paths(file_dir(path));
                 let mut loader = ivy_parse::ModuleLoader::new(search_paths);
                 let mut type_checker = ivy_types::TypeChecker::new();
                 let mut type_env = ivy_types::TypeEnv::with_builtins();
@@ -135,17 +132,14 @@ pub(crate) fn format_files(args: &[String]) {
     }
 }
 
-/// Build search paths for a file, prepending its parent directory.
-fn build_search_paths(path: &str) -> Vec<PathBuf> {
-    let mut search_paths = ivy_utils::get_default_search_paths();
-    if let Some(dir) = file_dir(path) {
-        search_paths.insert(0, dir);
-    }
-    search_paths
+// TODO: stdlib modules' imports also search the user's folder. Once one stdlib module imports another, a user file
+// named like the imported module makes that import ambiguous
+pub(crate) fn build_search_paths(root: Option<PathBuf>) -> Vec<PathBuf> {
+    root.into_iter().chain([ivy_utils::stdlib_dir()]).collect()
 }
 
 pub(crate) fn file_dir(path: &str) -> Option<PathBuf> {
-    fs::canonicalize(Path::new(path).parent()?).ok()
+    Some(fs::canonicalize(path).ok()?.parent()?.to_path_buf())
 }
 
 /// Check the prelude; the interpreter runs it from the checker's modules. Returns its file name and text
@@ -154,20 +148,12 @@ pub(crate) fn load_prelude(
     type_env: &mut ivy_types::TypeEnv,
     loader: &mut ivy_parse::ModuleLoader,
 ) -> Option<SourceFile> {
-    let prelude_paths = [
-        env::current_dir().ok().map(|d| d.join(PRELUDE_FILE)),
-        env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(PRELUDE_FILE))),
-        env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().and_then(|d| d.parent().map(|d| d.join(PRELUDE_FILE)))),
-    ];
-    let Some(path) = prelude_paths.into_iter().flatten().find(|path| path.exists()) else {
-        eprintln!("{}", hints::missing_prelude(PRELUDE_FILE));
-        return None;
-    };
+    let path = ivy_utils::stdlib_dir().join("prelude.ivy");
     let filename = path.display().to_string();
+    if !path.exists() {
+        eprintln!("{}", hints::missing_prelude(&filename));
+        return None;
+    }
     let Ok(source) = fs::read_to_string(&path) else {
         eprintln!("warning: couldn't read the prelude at {filename}");
         return None;

@@ -1397,7 +1397,10 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::Int => {
                 let token = self.advance();
-                let value: i64 = token.lexeme.parse().unwrap();
+                let value: i64 = token
+                    .lexeme
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber { span: token.span })?;
                 let span = token.span;
                 Ok(Spanned::new(Expr::Lit(Literal::Int(value)), span))
             }
@@ -1646,7 +1649,10 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Int => {
                 let token = self.advance();
-                let value: i64 = token.lexeme.parse().unwrap();
+                let value: i64 = token
+                    .lexeme
+                    .parse()
+                    .map_err(|_| ParseError::InvalidNumber { span: token.span })?;
                 let span = token.span;
                 Ok(Spanned::new(Pattern::Lit(Literal::Int(value)), span))
             }

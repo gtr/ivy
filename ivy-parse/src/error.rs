@@ -49,7 +49,7 @@ pub enum ParseError {
     #[error("Invalid number literal")]
     #[diagnostic(code(ivy::lex::invalid_number))]
     InvalidNumber {
-        #[label("invalid number")]
+        #[label("too large for an Int")]
         span: Span,
     },
 

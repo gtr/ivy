@@ -1459,7 +1459,7 @@ fn check_inputs_with_modules(
         fs::write(dir.join(file), source).unwrap();
     }
     let (mut checker, mut env, mut loader) = with_prelude();
-    loader.prepend_search_path(dir.clone());
+    loader.set_search_paths(vec![dir.clone(), "../lib".into()]);
     let results = inputs
         .iter()
         .map(|input| {

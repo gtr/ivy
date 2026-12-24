@@ -58,5 +58,5 @@ pub fn module_member(module: &str, member: &str, suggestion: Option<&str>) -> St
 }
 
 pub fn missing_prelude(path: &str) -> String {
-    format!("warning: no prelude at {path}; run ivy from the repository root, or pass --no-prelude")
+    format!("warning: no prelude at {path}; set IVY_LIB to the standard library folder, or pass --no-prelude")
 }

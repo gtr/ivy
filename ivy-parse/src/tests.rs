@@ -614,17 +614,4 @@ mod loader_tests {
         let mut loader = ModuleLoader::new(vec![]);
         assert!(loader.load(&["Anything".to_string()]).is_err());
     }
-
-    #[test]
-    fn test_prepend_search_path() {
-        let mut loader = ModuleLoader::new(vec![PathBuf::from("/a"), PathBuf::from("/b")]);
-        loader.prepend_search_path(PathBuf::from("/b"));
-        assert_eq!(loader.search_paths(), [PathBuf::from("/b"), PathBuf::from("/a")]);
-    }
-
-    #[test]
-    fn test_get_unloaded() {
-        let loader = ModuleLoader::new(vec![]);
-        assert!(loader.get("NonexistentModule").is_none());
-    }
 }

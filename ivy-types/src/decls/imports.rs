@@ -45,12 +45,26 @@ fn check_import(
         return Err(TypeError::circular_import(&module_name, cycle, span));
     }
 
-    let parsed = loader.load(&path_strings).map_err(|e| match &e {
-        ivy_parse::ModuleLoadError::NotFound { .. } => TypeError::module_not_found(&module_name, span),
-        ivy_parse::ModuleLoadError::IoError { message, .. } => TypeError::module_io_error(&module_name, message, span),
-        ivy_parse::ModuleLoadError::ParseError { message, .. } => {
-            TypeError::module_parse_error(&module_name, message, span)
-        }
+    let parsed = loader.load(&path_strings).map_err(|e| match e {
+        ivy_parse::ModuleLoadError::NotFound { help, .. } => TypeError::module_not_found(&module_name, help, span),
+        ivy_parse::ModuleLoadError::Ambiguous { paths, .. } => TypeError::AmbiguousModule {
+            module: module_name.clone(),
+            files: paths.iter().map(|path| path.display().to_string()).collect(),
+            span,
+        },
+        ivy_parse::ModuleLoadError::IoError { message, .. } => TypeError::module_io_error(&module_name, &message, span),
+        ivy_parse::ModuleLoadError::ParseError {
+            path,
+            source,
+            message,
+            label,
+            span: error_span,
+        } => TypeError::module_type_error(
+            &module_name,
+            &path.to_string_lossy(),
+            &source,
+            TypeError::module_parse_error(&module_name, &message, &label, error_span),
+        ),
     })?;
 
     let module_program = parsed.program.clone();

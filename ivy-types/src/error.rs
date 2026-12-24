@@ -621,6 +621,17 @@ pub enum TypeError {
         module: String,
         #[label("module '{module}' not found")]
         span: Span,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("ambiguous module: {module}")]
+    #[diagnostic(code(ivy::types::ambiguous_module), help("found at {}", files.join(" and ")))]
+    AmbiguousModule {
+        module: String,
+        files: Vec<String>,
+        #[label("matches more than one file")]
+        span: Span,
     },
 
     #[error("circular import detected: {module}")]
@@ -646,7 +657,8 @@ pub enum TypeError {
     ModuleParseError {
         module: String,
         error: String,
-        #[label("parse error in module")]
+        label: String,
+        #[label("{label}")]
         span: Span,
     },
 
@@ -1188,10 +1200,11 @@ impl TypeError {
         }
     }
 
-    pub fn module_not_found(module: &str, span: Span) -> TypeError {
+    pub fn module_not_found(module: &str, help: Option<String>, span: Span) -> TypeError {
         TypeError::ModuleNotFound {
             module: module.to_string(),
             span,
+            help,
         }
     }
 
@@ -1231,10 +1244,11 @@ impl TypeError {
         }
     }
 
-    pub fn module_parse_error(module: &str, error: &str, span: Span) -> TypeError {
+    pub fn module_parse_error(module: &str, error: &str, label: &str, span: Span) -> TypeError {
         TypeError::ModuleParseError {
             module: module.to_string(),
             error: error.to_string(),
+            label: label.to_string(),
             span,
         }
     }
