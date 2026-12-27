@@ -8,13 +8,13 @@ println(map(fn (symbol, depth) => symbol, ["F", "G"]));
 --- stderr
 ivy::types::parameter_count_mismatch
 
-  × these function types take different numbers of arguments: expected a -> b,
-  │ found (c, d) -> c
+  × these function types take different numbers of arguments: expected `a ->
+  │ b`, found `(c, d) -> c`
    ╭─[ivy/tests/run/parameter_count_error.ivy:1:13]
  1 │ println(map(fn (symbol, depth) => symbol, ["F", "G"]));
    ·         ─┬─ ──────────────┬─────────────
-   ·          │                ╰── this has type (c, d) -> c
-   ·          ╰── expected a -> b because of this
+   ·          │                ╰── this is `(c, d) -> c`
+   ·          ╰── the `a -> b` comes from here
    ╰────
 
 --- exit 1

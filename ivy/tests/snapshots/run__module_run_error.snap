@@ -11,7 +11,7 @@ println(Faulty.fine);
 --- stderr
 ivy::eval::division_by_zero
 
-  × Division by zero
+  × division by zero
    ╭─[ivy/tests/run/faulty.ivy:4:18]
  3 │ pub let fine = 1;
  4 │ pub let broken = 1 / (fine - 1);

@@ -258,14 +258,14 @@ impl From<ArityNote> for miette::SourceSpan {
 
 #[derive(Error, Debug, Clone, Diagnostic)]
 pub enum TypeError {
-    #[error("type mismatch: expected {expected}, found {found}")]
+    #[error("type mismatch: expected `{expected}`, found `{found}`")]
     #[diagnostic(code(ivy::types::mismatch))]
     Mismatch {
         expected: Type,
         found: Type,
-        #[label(primary, "this has type {found}")]
+        #[label(primary, "this is `{found}`")]
         span: Span,
-        #[label("expected {expected} because of this")]
+        #[label("the `{expected}` comes from here")]
         expected_span: Option<Span>,
         #[help]
         help: Option<String>,
@@ -343,16 +343,16 @@ pub enum TypeError {
         note: Option<ArityNote>,
     },
 
-    #[error("these function types take different numbers of arguments: expected {expected}, found {found}")]
+    #[error("these function types take different numbers of arguments: expected `{expected}`, found `{found}`")]
     #[diagnostic(code(ivy::types::parameter_count_mismatch))]
     ParameterCountMismatch {
         expected: Type,
         found: Type,
         expected_count: usize,
         found_count: usize,
-        #[label(primary, "this has type {found}")]
+        #[label(primary, "this is `{found}`")]
         span: Span,
-        #[label("expected {expected} because of this")]
+        #[label("the `{expected}` comes from here")]
         expected_span: Option<Span>,
         #[help]
         help: Option<String>,
@@ -671,15 +671,20 @@ pub enum TypeError {
         inner: Box<TypeError>,
     },
 
-    #[error("trait `{trait_name}` is not implemented for type `{ty}`")]
+    #[error("`{ty}` has no `{trait_name}` impl")]
     #[diagnostic(
         code(ivy::types::no_impl_found),
-        help("implement it, example: `impl {trait_name} for {} {{ ... }}`", ty.general_form())
+        help("add `impl {trait_name} for {} {{ ... }}`", ty.general_form())
     )]
     NoImplFound {
         trait_name: String,
         ty: Type,
-        #[label("no `impl {trait_name} for {ty}` in scope")]
+        /// What the use asked for, when the missing impl is further down: `Show<[Color]>` needs `Show<Color>`
+        needed_by: Option<TraitConstraint>,
+        #[label("{}", match needed_by {
+            None => format!("this needs `{trait_name}<{ty}>`"),
+            Some(wanted) => format!("this needs `{wanted}`, which needs `{trait_name}<{ty}>`"),
+        })]
         span: Span,
     },
 
@@ -798,7 +803,7 @@ pub enum TypeError {
         span: Span,
     },
 
-    #[error("method `{method}` of trait `{trait_name}` has the wrong type: expected {expected}, found {found}")]
+    #[error("method `{method}` of trait `{trait_name}` has the wrong type: expected `{expected}`, found `{found}`")]
     #[diagnostic(code(ivy::types::method_signature_mismatch))]
     MethodSignatureMismatch {
         trait_name: String,
@@ -970,6 +975,7 @@ impl TypeError {
         TypeError::NoImplFound {
             trait_name: trait_name.to_string(),
             ty,
+            needed_by: None,
             span,
         }
     }

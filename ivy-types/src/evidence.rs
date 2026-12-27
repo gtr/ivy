@@ -31,7 +31,7 @@ pub(crate) struct Member {
 }
 
 enum Unsolved {
-    NoImpl,
+    NoImpl { missing: TraitConstraint },
     TooDeep,
 }
 
@@ -79,13 +79,19 @@ impl TypeChecker {
                 Ok(left)
             }
             Err(unsolved) => {
-                let TraitConstraint { trait_ref, type_args } = constraint.apply(&self.solver.subst);
-                let ty = type_args.first().map_or(Type::Unit, Type::normalize);
+                let wanted = constraint.apply(&self.solver.subst);
+                let ty_of =
+                    |constraint: &TraitConstraint| constraint.type_args.first().map_or(Type::Unit, Type::normalize);
                 Err(match unsolved {
-                    Unsolved::NoImpl => TypeError::no_impl_found(&trait_ref.name, ty, span),
+                    Unsolved::NoImpl { missing } => TypeError::NoImplFound {
+                        ty: ty_of(&missing),
+                        needed_by: (missing != wanted).then(|| wanted.map_args(Type::normalize)),
+                        trait_name: missing.trait_ref.to_string(),
+                        span,
+                    },
                     Unsolved::TooDeep => TypeError::ImplSearchTooDeep {
-                        trait_name: trait_ref.to_string(),
-                        ty,
+                        trait_name: wanted.trait_ref.to_string(),
+                        ty: ty_of(&wanted),
                         limit: IMPL_DEPTH_LIMIT,
                         span,
                     },
@@ -108,7 +114,7 @@ impl TypeChecker {
         }
         let constraint = constraint.apply(&self.solver.subst);
         let [ty] = &constraint.type_args[..] else {
-            return Err(Unsolved::NoImpl);
+            return Err(Unsolved::NoImpl { missing: constraint });
         };
         let trait_id = constraint.trait_ref.id;
         let is_passed = self.registry.is_passed(&constraint);
@@ -144,7 +150,7 @@ impl TypeChecker {
             }
             Evidence::Tuple { trait_id, elements }
         } else {
-            return Err(Unsolved::NoImpl);
+            return Err(Unsolved::NoImpl { missing: constraint });
         };
         Ok(is_passed.then_some(evidence))
     }

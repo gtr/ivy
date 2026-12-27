@@ -13,7 +13,7 @@ impl Distance for Option<b> {
 --- stderr
 ivy::parse::unexpected_token
 
-  × Unexpected token: expected pattern, found 'from'
+  × unexpected token: expected pattern, found 'from'
    ╭─[ivy/tests/run/impl_method_arity.ivy:1:33]
  1 │ trait Distance<a> { fn distance(from: a, to: a): Int; }
    ·                                 ──┬─

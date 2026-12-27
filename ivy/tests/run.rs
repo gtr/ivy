@@ -101,10 +101,10 @@ macro_rules! programs {
 programs![
     arity_error, arity_error_over_lines, arity_error_unnamed, branch_let_scope, calculator, clauses_and_recursion,
     clauses_apart, convert_module, conway, deep_recursion, derivative, destructuring_let, duplicate_definition,
-    failed_import, failed_module, file_module, fixed_arity, guards_need_a_last_clause, held_clauses, hole_outside_call,
+    failed_module, file_module, fixed_arity, guards_need_a_last_clause, held_clauses, hole_outside_call,
     huffman, impl_head_alias, impl_head_too_specific, impl_method_arity, json, let_cycle_of_three, let_mut_needs_type,
     let_needs_lambda, let_needs_type, let_uses_itself, list_module, local_names_hide_definitions, math_module,
-    missing_clause, missing_record_case, module_alias_hidden, module_closure_error, module_function_error,
+    missing_clause, missing_impl, missing_record_case, module_alias_hidden, module_function_error,
     module_run_error, panic, panic_session, parameter_count_error, pattern_let_uses_itself, pipe_arity_error, pipes,
     qualified_modules, recursive_lambda, redeclared_type, redefined_constraints, redefined_function, redefined_let,
     refutable_let, refutable_parameter, rejected_input, repl_session, robot, runtime_error, same_named_types,

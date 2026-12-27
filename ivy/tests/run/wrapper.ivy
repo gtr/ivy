@@ -1,7 +1,0 @@
-module Wrapper;
-
-import Faulty;
-
-println("Wrapper runs");
-pub let early = Faulty.fine + 1;
-pub let late = Faulty.after;

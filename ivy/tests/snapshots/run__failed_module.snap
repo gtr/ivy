@@ -6,6 +6,7 @@ expression: printed
 1 + 1;
 Faulty.after;
 Faulty.fine;
+:load ivy/tests/run/deep_recursion.ivy
 
 --- stdout
   _
@@ -20,10 +21,12 @@ Type :help for commands, :q to quit
 
 2
 1
+5000
+Loaded ivy/tests/run/deep_recursion.ivy (1 definition)
 --- stderr
 ivy::eval::division_by_zero
 
-  × Division by zero
+  × division by zero
    ╭─[ivy/tests/run/faulty.ivy:4:18]
  3 │ pub let fine = 1;
  4 │ pub let broken = 1 / (fine - 1);

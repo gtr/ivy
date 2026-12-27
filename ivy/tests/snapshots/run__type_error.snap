@@ -11,13 +11,13 @@ println(branch("two"));
 --- stderr
 ivy::types::mismatch
 
-  × type mismatch: expected Int, found String
+  × type mismatch: expected `Int`, found `String`
    ╭─[ivy/tests/run/type_error.ivy:4:16]
  3 │ println(branch(2));
  4 │ println(branch("two"));
    ·         ───┬── ──┬──
-   ·            │     ╰── this has type String
-   ·            ╰── expected Int because of this
+   ·            │     ╰── this is `String`
+   ·            ╰── the `Int` comes from here
    ╰────
 
 --- exit 1

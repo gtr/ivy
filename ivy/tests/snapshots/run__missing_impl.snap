@@ -1,0 +1,41 @@
+---
+source: ivy/tests/run.rs
+expression: printed
+---
+type Color = Red | Green;
+show(Red);
+show([Red]);
+
+--- stdout
+  _
+ (_)_   ___   _
+ | \ \ / / | | |
+ | |\ V /| |_| |
+ |_| \_/  \__, |
+          |___/ 
+
+Ivy - the friendly functional programming language
+Type :help for commands, :q to quit
+
+--- stderr
+ivy::types::no_impl_found
+
+  × `Color` has no `Show` impl
+   ╭─[<repl:2>:1:1]
+ 1 │ show(Red);
+   · ──┬─
+   ·   ╰── this needs `Show<Color>`
+   ╰────
+  help: add `impl Show for Color { ... }`
+
+ivy::types::no_impl_found
+
+  × `Color` has no `Show` impl
+   ╭─[<repl:3>:1:1]
+ 1 │ show([Red]);
+   · ──┬─
+   ·   ╰── this needs `Show<[Color]>`, which needs `Show<Color>`
+   ╰────
+  help: add `impl Show for Color { ... }`
+
+--- exit 0

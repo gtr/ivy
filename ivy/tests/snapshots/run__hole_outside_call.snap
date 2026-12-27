@@ -8,7 +8,7 @@ let pair = (1, _);
 --- stderr
 ivy::parse::unexpected_token
 
-  × Unexpected token: expected expression, found '_'
+  × unexpected token: expected expression, found '_'
    ╭─[ivy/tests/run/hole_outside_call.ivy:1:16]
  1 │ let pair = (1, _);
    ·                ┬

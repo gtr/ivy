@@ -232,6 +232,81 @@ fn test_a_mismatch_is_reported_where_the_expected_type_meets_the_expression() {
 }
 
 #[test]
+fn test_a_mismatch_points_at_the_wrong_operand_and_the_one_it_disagrees_with() {
+    let cases = [
+        ("let text = \"n\" ++ 3;", "3", "String", "Int", Some("\"n\"")),
+        (
+            "let lists = [1] ++ [\"one\"];",
+            "[\"one\"]",
+            "Int",
+            "String",
+            Some("[1]"),
+        ),
+        ("let list = [1, ..[\"one\"]];", "[\"one\"]", "Int", "String", Some("1")),
+        ("let sum = 1 + 2.5;", "2.5", "Int", "Float", Some("1")),
+        (
+            "fn addText(value) => value + \"one\";",
+            "\"one\"",
+            "Int",
+            "String",
+            None,
+        ),
+        ("let same = 1 == \"one\";", "\"one\"", "Int", "String", Some("1")),
+        ("let both = 1 and True;", "1", "Bool", "Int", None),
+        ("let opposite = not 1;", "1", "Bool", "Int", None),
+        ("let negative = -\"one\";", "\"one\"", "Int", "String", None),
+        ("let item = [2][\"one\"];", "\"one\"", "Int", "String", None),
+        (
+            "let changed = do { let mut count = 0; count = \"one\"; };",
+            "\"one\"",
+            "Int",
+            "String",
+            Some("count"),
+        ),
+    ];
+    for (code, wrong, expects, finds, because) in cases {
+        let error = check_program(code).expect_err(code);
+        let TypeError::Mismatch {
+            expected,
+            found,
+            span,
+            expected_span,
+            ..
+        } = &error
+        else {
+            panic!("{code}: {error:?}");
+        };
+        assert_eq!(
+            (expected.to_string(), found.to_string()),
+            (expects.to_string(), finds.to_string()),
+            "{code}"
+        );
+        assert_eq!(
+            (*span, *expected_span),
+            (at(code, wrong), because.map(|text| at(code, text))),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn test_a_missing_impl_names_the_type_that_lacks_it() {
+    let cases = [
+        ("show(Red)", None),
+        ("show([Red])", Some("Show<[Color]>")),
+        ("show((1, Red))", Some("Show<(Int, Color)>")),
+    ];
+    for (code, wanted) in cases {
+        let error = check_with_prelude(&format!("type Color = Red | Green;\nlet text = {code};")).expect_err(code);
+        let TypeError::NoImplFound { ty, needed_by, .. } = &error else {
+            panic!("{code}: {error:?}");
+        };
+        assert_eq!(ty.to_string(), "Color", "{code}");
+        assert_eq!(needed_by.as_ref().map(ToString::to_string).as_deref(), wanted, "{code}");
+    }
+}
+
+#[test]
 fn test_a_wrong_pipe_is_reported_as_a_call_given_its_input_last() {
     let add = "fn add(left: Int, right: Int) => left + right;\n";
     let code = format!("{add}let total = \"five\" |> add(1);");
@@ -478,7 +553,9 @@ fn test_a_clause_is_checked_against_what_its_function_is_expected_to_be() {
         "{error:?}"
     );
     assert!(
-        error.to_string().ends_with("expected (Int, Int) -> Int, found a -> a"),
+        error
+            .to_string()
+            .ends_with("expected `(Int, Int) -> Int`, found `a -> a`"),
         "{error}"
     );
 
@@ -530,6 +607,12 @@ fn test_a_mismatch_says_how_to_fix_what_it_can_tell() {
         ("fn five() => 5;\nlet number: String = five;", None),
         ("fn add(left: Int, right: Int) => left + right;\nlet curried: Int -> (Int -> Int) = add;", Some(hints::FUNCTION_RESULT)),
         ("let thunk: () -> Int = fn (unit) => 1;", Some(hints::NO_PARAMETERS)),
+        ("let sum = 1 + \"one\";", Some(hints::ADD_STRINGS)),
+        ("let sum = 1 + 2.5;", None),
+        ("let product = True * 2;", Some("`*` works on numbers")),
+        ("let text = \"n\" ++ 3;", Some(hints::CONCAT)),
+        ("let lists = [1] ++ [\"one\"];", None),
+        ("let both = 1 and True;", Some("`and` works on `Bool` values")),
         ("type Handler = { run: Int -> Int };\nfn add(left: Int, right: Int) => left + right;\nlet handler = Handler { run = add };", None),
     ];
     for (code, expected) in cases {
@@ -541,7 +624,7 @@ fn test_a_mismatch_says_how_to_fix_what_it_can_tell() {
     assert!(
         error
             .to_string()
-            .ends_with("expected Int -> Int, found (Int, Int) -> Int"),
+            .ends_with("expected `Int -> Int`, found `(Int, Int) -> Int`"),
         "{error}"
     );
 }
@@ -2123,7 +2206,7 @@ fn test_modules_own_their_types() {
         ("import A;\nlet column: Int = A.horizontal(A.origin());", Ok(())),
         (
             "import A;\nimport B;\nlet name = B.label(A.origin());",
-            Err("type mismatch: expected B.Point, found A.Point".to_string()),
+            Err("type mismatch: expected `B.Point`, found `A.Point`".to_string()),
         ),
         (
             "import B;\nfrom A import Point, size;\nfrom B import Point, size;\nfn describe(point: Point): String => B.label(point);",

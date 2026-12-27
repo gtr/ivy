@@ -20,6 +20,8 @@ pub const FUNCTION_RESULT: &str = "a function takes all its arguments at once: `
                                    `a -> (b -> c)` takes one and returns a function";
 pub const NO_PARAMETERS: &str =
     "`() -> c` takes no arguments: it is written `fn () => ...` and called with `()`. a function of a unit value is `(()) -> c`";
+pub const ADD_STRINGS: &str = "`+` works on numbers. to join strings, use `++`";
+pub const CONCAT: &str = "`++` joins two strings or two lists. use `show` to turn a value into a string";
 pub const NO_RETURN: &str = "ivy has no `return`; a function's value is its body";
 
 pub fn unexpected_char(ch: char) -> Option<&'static str> {

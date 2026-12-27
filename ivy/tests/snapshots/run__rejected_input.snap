@@ -94,12 +94,13 @@ ivy::types::non_exhaustive
 
 ivy::types::mismatch
 
-  × type mismatch: expected String, found Int
+  × type mismatch: expected `Int`, found `String`
    ╭─[<repl:3>:1:1]
  1 │ label(Some(1)) + 1;
-   · ─────────┬────────
-   ·          ╰── this has type Int
+   · ───────┬──────
+   ·        ╰── this is `String`
    ╰────
+  help: `+` works on numbers. to join strings, use `++`
 
 ivy::types::non_exhaustive
 

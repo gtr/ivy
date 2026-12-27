@@ -49,7 +49,7 @@ ivy::types::duplicate_definition
 
 ivy::eval::ill_typed
 
-  × Type mismatch at run time: expected 1 argument, found 2
+  × type mismatch at run time: expected 1 argument, found 2
    ╭─[<repl:9>:1:59]
  1 │ fn add(left, right) => left + right; fn useAdd(number) => add(number, 1);
    ·                                                           ───────┬──────

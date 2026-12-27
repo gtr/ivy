@@ -13,13 +13,12 @@ println("not reached");
 --- stderr
 ivy::eval::division_by_zero
 
-  × Division by zero
+  × division by zero
    ╭─[ivy/tests/run/ratio.ivy:3:47]
  2 │ 
  3 │ pub fn divide(total: Int, count: Int): Int => total / count;
    ·                                               ──────┬──────
    ·                                                     ╰── division by zero
- 4 │ 
    ╰────
 
   called from ivy/tests/run/module_function_error.ivy:4:14

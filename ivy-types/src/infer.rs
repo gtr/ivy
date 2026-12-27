@@ -24,6 +24,7 @@ use crate::unify::unify_with_subst;
 use crate::{Binding, DefId, LocalId, MissingIn, Scheme, Target, TypeChecker, TypeEnv, TypeError, TypeId, TypeResult};
 use ivy_syntax::{
     expr::{Expr, MatchArm, Param},
+    hints,
     pattern::Pattern,
     types::TypeExpr,
     BinOp, Ident, Literal, QualifiedName, Span, Spanned, UnaryOp,
@@ -278,9 +279,9 @@ impl TypeChecker {
                 }
             }
 
-            Expr::Binary { left, op, right } => self.infer_binary(left, op.node, right, env, span)?,
+            Expr::Binary { left, op, right } => self.infer_binary(left, op.node, right, env)?,
 
-            Expr::Unary { op, operand } => self.infer_unary(op.node, operand, env, span)?,
+            Expr::Unary { op, operand } => self.infer_unary(op.node, operand, env)?,
 
             Expr::Let {
                 is_mut,
@@ -292,7 +293,7 @@ impl TypeChecker {
                 (ir::ExprKind::Do(vec![stmt]), Type::Unit)
             }
 
-            Expr::Assign { target, value } => self.infer_assign(target, value, env, span)?,
+            Expr::Assign { target, value } => self.infer_assign(target, value, env)?,
 
             Expr::If {
                 condition,
@@ -445,41 +446,14 @@ impl TypeChecker {
         op: BinOp,
         right: &Spanned<Expr>,
         env: &TypeEnv,
-        span: Span,
     ) -> TypeResult<(ir::ExprKind, Type)> {
         let left_ir = self.infer(left, env)?;
         let right_ir = self.infer(right, env)?;
         let (left_ty, right_ty) = (&left_ir.ty, &right_ir.ty);
-
-        let ty = match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
-                self.infer_numeric_op(left_ty, span)?
-            }
-
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
-                Type::Bool
-            }
-
-            BinOp::And | BinOp::Or => {
-                unify_with_subst(left_ty, &Type::Bool, &mut self.solver.subst, left.span)?;
-                unify_with_subst(right_ty, &Type::Bool, &mut self.solver.subst, right.span)?;
-                Type::Bool
-            }
-
-            BinOp::Cons => {
-                let list_ty = Type::list(left_ty.clone());
-                unify_with_subst(right_ty, &list_ty, &mut self.solver.subst, right.span)?;
-                list_ty
-            }
-
-            BinOp::Concat => {
-                unify_with_subst(left_ty, right_ty, &mut self.solver.subst, span)?;
-                let resolved = self.solver.subst.apply(left_ty);
-                self.infer_concat_op(&resolved, span)?
-            }
-        };
+        let operands = [left_ty, right_ty].map(|ty| self.solver.subst.apply(ty));
+        let ty = self
+            .check_operands(op, (left_ty, left.span), (right_ty, right.span))
+            .map_err(|error| add_operand_help(error, op, &operands))?;
         let kind = ir::ExprKind::Binary {
             op,
             left: Box::new(left_ir),
@@ -488,22 +462,67 @@ impl TypeChecker {
         Ok((kind, ty))
     }
 
-    /// Infer the type of a unary expression.
-    fn infer_unary(
+    fn check_operands(
         &mut self,
-        op: UnaryOp,
-        operand: &Spanned<Expr>,
-        env: &TypeEnv,
-        span: Span,
-    ) -> TypeResult<(ir::ExprKind, Type)> {
+        op: BinOp,
+        (left_ty, left_span): (&Type, Span),
+        (right_ty, right_span): (&Type, Span),
+    ) -> TypeResult<Type> {
+        let same_as_left = Expected {
+            ty: left_ty,
+            because: Some(left_span),
+        };
+        let (operand_ty, operand_span) = match self.solver.subst.apply(left_ty) {
+            Type::Var(_) => (right_ty, right_span),
+            _ => (left_ty, left_span),
+        };
+
+        Ok(match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                let ty = self.infer_numeric_op(operand_ty, operand_span)?;
+                self.unify_expected(same_as_left, right_ty, right_span)?;
+                ty
+            }
+
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                self.unify_expected(same_as_left, right_ty, right_span)?;
+                Type::Bool
+            }
+
+            BinOp::And | BinOp::Or => {
+                self.unify_expected(Expected::of(&Type::Bool), left_ty, left_span)?;
+                self.unify_expected(Expected::of(&Type::Bool), right_ty, right_span)?;
+                Type::Bool
+            }
+
+            BinOp::Cons => {
+                let list_ty = Type::list(left_ty.clone());
+                let expected = Expected {
+                    ty: &list_ty,
+                    because: Some(left_span),
+                };
+                self.unify_expected(expected, right_ty, right_span)?;
+                list_ty
+            }
+
+            BinOp::Concat => {
+                let ty = self.infer_concat_op(operand_ty, operand_span)?;
+                self.unify_expected(same_as_left, right_ty, right_span)?;
+                ty
+            }
+        })
+    }
+
+    /// Infer the type of a unary expression.
+    fn infer_unary(&mut self, op: UnaryOp, operand: &Spanned<Expr>, env: &TypeEnv) -> TypeResult<(ir::ExprKind, Type)> {
         let operand_ir = self.infer(operand, env)?;
 
         let ty = match op {
             // Negation: Int -> Int or Float -> Float
-            UnaryOp::Neg => self.infer_numeric_op(&operand_ir.ty, span)?,
+            UnaryOp::Neg => self.infer_numeric_op(&operand_ir.ty, operand.span)?,
             // Not: Bool -> Bool
             UnaryOp::Not => {
-                unify_with_subst(&operand_ir.ty, &Type::Bool, &mut self.solver.subst, operand.span)?;
+                self.unify_expected(Expected::of(&Type::Bool), &operand_ir.ty, operand.span)?;
                 Type::Bool
             }
         };
@@ -566,11 +585,14 @@ impl TypeChecker {
         target: &Spanned<Expr>,
         value: &Spanned<Expr>,
         env: &TypeEnv,
-        span: Span,
     ) -> TypeResult<(ir::ExprKind, Type)> {
         let target_ir = self.infer(target, env)?;
         let value_ir = self.infer(value, env)?;
-        unify_with_subst(&target_ir.ty, &value_ir.ty, &mut self.solver.subst, span)?;
+        let expected = Expected {
+            ty: &target_ir.ty,
+            because: Some(target.span),
+        };
+        self.unify_expected(expected, &value_ir.ty, value.span)?;
         let kind = ir::ExprKind::Assign {
             target: Box::new(target_ir),
             value: Box::new(value_ir),
@@ -820,7 +842,7 @@ impl TypeChecker {
         let object_ir = self.infer(object, env)?;
         let index_ir = self.infer(index, env)?;
 
-        unify_with_subst(&index_ir.ty, &Type::Int, &mut self.solver.subst, index.span)?;
+        self.unify_expected(Expected::of(&Type::Int), &index_ir.ty, index.span)?;
 
         let resolved = self.solver.subst.apply(&object_ir.ty);
         let ty = match resolved {
@@ -997,6 +1019,23 @@ impl TypeChecker {
 
 pub(crate) fn substitute_type(ty: &Type, mapping: &HashMap<TypeVar, Type>) -> Type {
     Subst::from_mappings(mapping.clone()).apply(ty)
+}
+
+fn add_operand_help(mut error: TypeError, op: BinOp, operands: &[Type; 2]) -> TypeError {
+    let hint = match op {
+        BinOp::Add if operands.contains(&Type::String) => Some(hints::ADD_STRINGS.to_string()),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => operands
+            .iter()
+            .any(|ty| !matches!(ty, Type::Int | Type::Float | Type::Var(_)))
+            .then(|| format!("`{op}` works on numbers")),
+        BinOp::Concat if !matches!(operands, [Type::List(_), Type::List(_)]) => Some(hints::CONCAT.to_string()),
+        BinOp::And | BinOp::Or => Some(format!("`{op}` works on `Bool` values")),
+        _ => None,
+    };
+    if let TypeError::Mismatch { help, .. } = &mut error {
+        *help = help.take().or(hint);
+    }
+    error
 }
 
 fn add_expected_span(mut err: TypeError, because: ivy_syntax::Span) -> TypeError {

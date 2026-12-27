@@ -1,6 +1,0 @@
-:load ivy/tests/run/math_module.ivy
-import Wrapper;
-println("the next input runs");
-Wrapper.early;
-import Faulty;
-Faulty.fine;

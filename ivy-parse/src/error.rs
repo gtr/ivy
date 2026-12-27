@@ -11,7 +11,7 @@ pub type ParseResult<T> = Result<T, ParseError>;
 /// Parse errors.
 #[derive(Error, Debug, Diagnostic)]
 pub enum ParseError {
-    #[error("Unexpected token: expected {expected}, found {found}")]
+    #[error("unexpected token: expected {expected}, found {found}")]
     #[diagnostic(code(ivy::parse::unexpected_token))]
     UnexpectedToken {
         expected: String,
@@ -22,7 +22,7 @@ pub enum ParseError {
         help: Option<String>,
     },
 
-    #[error("Unexpected end of file")]
+    #[error("unexpected end of file")]
     #[diagnostic(code(ivy::parse::unexpected_eof))]
     UnexpectedEof {
         expected: String,
@@ -30,7 +30,7 @@ pub enum ParseError {
         span: Span,
     },
 
-    #[error("Unterminated {kind}")]
+    #[error("unterminated {kind}")]
     #[diagnostic(code(ivy::parse::unterminated))]
     Unterminated {
         kind: &'static str,
@@ -38,7 +38,7 @@ pub enum ParseError {
         start: Span,
     },
 
-    #[error("Invalid escape sequence: {sequence}")]
+    #[error("invalid escape sequence: {sequence}")]
     #[diagnostic(code(ivy::lex::invalid_escape))]
     InvalidEscape {
         sequence: String,
@@ -46,21 +46,21 @@ pub enum ParseError {
         span: Span,
     },
 
-    #[error("Invalid number literal")]
+    #[error("invalid number literal")]
     #[diagnostic(code(ivy::lex::invalid_number))]
     InvalidNumber {
         #[label("too large for an Int")]
         span: Span,
     },
 
-    #[error("Invalid character literal")]
+    #[error("invalid character literal")]
     #[diagnostic(code(ivy::lex::invalid_char))]
     InvalidChar {
         #[label("invalid character")]
         span: Span,
     },
 
-    #[error("Unexpected character: {ch}")]
+    #[error("unexpected character: {ch}")]
     #[diagnostic(code(ivy::lex::unexpected_char))]
     UnexpectedChar {
         ch: char,
@@ -70,7 +70,7 @@ pub enum ParseError {
         help: Option<String>,
     },
 
-    #[error("A trait method signature needs a type for each parameter")]
+    #[error("a trait method signature needs a type for each parameter")]
     #[diagnostic(
         code(ivy::parse::untyped_signature_parameter),
         help("write the type after the name: `fn show(value: a): String;`")
@@ -80,10 +80,10 @@ pub enum ParseError {
         span: Span,
     },
 
-    #[error("Invalid pattern in binding")]
+    #[error("invalid pattern in binding")]
     #[diagnostic(
         code(ivy::parse::invalid_pattern),
-        help("Only identifiers, tuples, lists, and record patterns can appear in bindings")
+        help("only identifiers, tuples, lists, and record patterns can appear in bindings")
     )]
     InvalidPattern {
         #[label("this is not a valid pattern")]
@@ -104,28 +104,28 @@ impl ParseError {
 /// Lex error (separate from parse errors for the two-phase approach).
 #[derive(Error, Debug, Diagnostic)]
 pub enum LexError {
-    #[error("Unterminated string literal")]
+    #[error("unterminated string literal")]
     #[diagnostic(code(ivy::lex::unterminated_string))]
     UnterminatedString {
         #[label("string started here")]
         start: Span,
     },
 
-    #[error("Unterminated character literal")]
+    #[error("unterminated character literal")]
     #[diagnostic(code(ivy::lex::unterminated_char))]
     UnterminatedChar {
         #[label("char started here")]
         start: Span,
     },
 
-    #[error("Unterminated block comment")]
+    #[error("unterminated block comment")]
     #[diagnostic(code(ivy::lex::unterminated_comment))]
     UnterminatedComment {
         #[label("comment started here")]
         start: Span,
     },
 
-    #[error("Invalid escape sequence: \\{ch}")]
+    #[error("invalid escape sequence: \\{ch}")]
     #[diagnostic(code(ivy::lex::invalid_escape))]
     InvalidEscape {
         ch: char,
@@ -133,7 +133,7 @@ pub enum LexError {
         span: Span,
     },
 
-    #[error("Unexpected character: '{ch}'")]
+    #[error("unexpected character: '{ch}'")]
     #[diagnostic(code(ivy::lex::unexpected_char))]
     UnexpectedChar {
         ch: char,

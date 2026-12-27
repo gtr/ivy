@@ -2,3 +2,4 @@
 1 + 1;
 Faulty.after;
 Faulty.fine;
+:load ivy/tests/run/deep_recursion.ivy

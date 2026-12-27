@@ -23,14 +23,14 @@ pub struct CallSite {
 /// What a checked program can still fail with, then `IllTyped` for what the checker normally rules out
 #[derive(Error, Debug, Diagnostic)]
 pub enum EvalError {
-    #[error("Division by zero")]
+    #[error("division by zero")]
     #[diagnostic(code(ivy::eval::division_by_zero))]
     DivisionByZero {
         #[label("division by zero")]
         span: Span,
     },
 
-    #[error("Index out of bounds: {index} (length {length})")]
+    #[error("index out of bounds: {index} (length {length})")]
     #[diagnostic(code(ivy::eval::index_out_of_bounds), help("valid indices are 0..{length}"))]
     IndexOutOfBounds {
         index: i64,
@@ -55,7 +55,7 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("Pattern match failed: no matching clause")]
+    #[error("pattern match failed: no matching clause")]
     #[diagnostic(
         code(ivy::eval::match_failed),
         help("the checker saw these patterns cover every case, and this value still matched none. one known gap does that: a value made before its type was redeclared")
@@ -65,7 +65,7 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("Value error: {message}")]
+    #[error("value error: {message}")]
     #[diagnostic(code(ivy::eval::value_error))]
     ValueError {
         message: String,
@@ -73,7 +73,7 @@ pub enum EvalError {
         span: Span,
     },
 
-    #[error("File error: {message}")]
+    #[error("file error: {message}")]
     #[diagnostic(code(ivy::eval::file_error))]
     FileError {
         message: String,
@@ -101,7 +101,7 @@ pub enum EvalError {
     },
 
     // TODO(gtr): the checker should reject assigning to an immutable name. today it is a run error
-    #[error("Cannot assign to immutable binding: {name}")]
+    #[error("cannot assign to immutable binding: {name}")]
     #[diagnostic(code(ivy::eval::immutable_assignment))]
     ImmutableAssignment {
         name: String,
@@ -110,7 +110,7 @@ pub enum EvalError {
     },
 
     /// A top-level name whose `let` failed in an earlier input, or hasn't run yet
-    #[error("Undefined variable: {name}")]
+    #[error("undefined variable: {name}")]
     #[diagnostic(
         code(ivy::eval::undefined_variable),
         help("`{name}` has no value: its `let` failed or hasn't run yet")
@@ -136,7 +136,7 @@ pub enum EvalError {
     /// Reached through the gap its help names or a bug in the checker
     // TODO(gtr): redefining a name in the REPL with another type doesn't check the functions that already use it. they
     // run as they were checked and land here or give a wrong answer
-    #[error("Type mismatch at run time: expected {expected}, found {found}")]
+    #[error("type mismatch at run time: expected {expected}, found {found}")]
     #[diagnostic(
         code(ivy::eval::ill_typed),
         help("the checker accepted this program, and it still went wrong here. one known gap does that: a name or type redefined in the REPL while older code or values still use the old one. anything else is a bug in ivy, not in your program")
